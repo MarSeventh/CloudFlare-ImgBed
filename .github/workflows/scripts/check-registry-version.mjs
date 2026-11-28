@@ -2,7 +2,7 @@ import { appendFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { readBuildManifest } from './prepare-registry-package.mjs';
+import { readBuildManifest, validateBuildManifest } from './build-manifest.mjs';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const defaultRoot = resolve(dirname(scriptPath), '../../..');
@@ -27,6 +27,8 @@ export function buildRegistryVersionUrl(registryUrl, manifest) {
 }
 
 export async function inspectRegistryVersion(manifest, options = {}) {
+  validateBuildManifest(manifest);
+  if (manifest.dirty) throw new Error('Cannot publish or match a dirty build.');
   const fetchImplementation = options.fetchImplementation || globalThis.fetch;
   if (typeof fetchImplementation !== 'function') {
     throw new Error('A Fetch API implementation is required.');
@@ -61,9 +63,19 @@ export async function inspectRegistryVersion(manifest, options = {}) {
     );
   }
 
-  const publishedBuild = metadata?.sanyueBuild;
+  let publishedBuild;
+  try {
+    publishedBuild = validateBuildManifest(metadata?.sanyueBuild);
+  } catch {
+    return createResult(manifest, 'conflict');
+  }
   if (publishedBuild?.commit === manifest.commit
-    && publishedBuild?.frontendDistSha256 === manifest.frontendDistSha256) {
+    && publishedBuild.frontendDistSha256 === manifest.frontendDistSha256
+    && publishedBuild.packageName === manifest.packageName
+    && publishedBuild.packageVersion === manifest.packageVersion
+    && metadata.name === manifest.packageName
+    && metadata.version === manifest.packageVersion
+    && publishedBuild.dirty === false) {
     return createResult(manifest, 'matched');
   }
   return createResult(manifest, 'conflict');

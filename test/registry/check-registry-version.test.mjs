@@ -18,7 +18,7 @@ const manifest = {
   version: '2.7.8',
   commit,
   buildId: commit.slice(0, 20),
-  packageVersion: `2.7.8-commit.${commit.slice(0, 20)}`,
+  packageVersion: `2.7.8-commit.g${commit.slice(0, 20)}`,
   dirty: false,
   frontendDistSha256: 'b'.repeat(64),
 };
@@ -95,7 +95,7 @@ test('skips a published version with the same full commit and digest', async (co
   const fixture = await createFixture(context);
   const registry = await createRegistryServer((request, response) => {
     response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify({ sanyueBuild: manifest }));
+    response.end(JSON.stringify({ name: manifest.packageName, version: manifest.packageVersion, sanyueBuild: manifest }));
   });
   context.after(registry.close);
 
@@ -113,6 +113,7 @@ test('fails when an exact published version has a different identity', async (co
   const registry = await createRegistryServer((request, response) => {
     response.setHeader('content-type', 'application/json');
     response.end(JSON.stringify({
+      name: manifest.packageName, version: manifest.packageVersion,
       sanyueBuild: {
         ...manifest,
         frontendDistSha256: 'c'.repeat(64),
@@ -134,4 +135,17 @@ test('fails when an exact published version has a different identity', async (co
   assert.match(githubOutput, /^registry_status=conflict$/m);
   assert.match(githubOutput, /^should_publish=false$/m);
   assert.match(githubOutput, /^should_skip=false$/m);
+});
+
+test('rejects a short-SHA collision even when the digest and short package version match', async context => {
+  const fixture = await createFixture(context);
+  const registry = await createRegistryServer((request, response) => {
+    response.setHeader('content-type', 'application/json');
+    response.end(JSON.stringify({
+      name: manifest.packageName, version: manifest.packageVersion,
+      sanyueBuild: { ...manifest, commit: manifest.commit.slice(0, 20) + 'f'.repeat(20) },
+    }));
+  });
+  context.after(registry.close);
+  await assert.rejects(runCheckScript(fixture, registry.registryUrl), /different commit or/);
 });

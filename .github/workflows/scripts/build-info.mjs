@@ -5,14 +5,13 @@ import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promise
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createPackageVersion, validateBusinessVersion, validateBuildManifest } from './build-manifest.mjs';
 
 const execFileAsync = promisify(execFile);
 const SCRIPT_PATH = fileURLToPath(import.meta.url);
 const DEFAULT_ROOT = resolve(dirname(SCRIPT_PATH), '../../..');
 const MANIFEST_NAME = '.sanyue-build.json';
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
-const SHA256_PATTERN = /^[0-9a-f]{64}$/;
-const VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
 
 function comparePaths(left, right) {
     if (left < right) return -1;
@@ -33,14 +32,6 @@ function normalizeCommit(value) {
         throw new Error('Build commit must be a complete 40-character Git SHA.');
     }
     return commit;
-}
-
-function normalizeVersion(value) {
-    const version = String(value || '').trim();
-    if (!VERSION_PATTERN.test(version)) {
-        throw new Error('Business version must use the stable x.y.z format.');
-    }
-    return version;
 }
 
 async function runGit(root, args) {
@@ -122,28 +113,12 @@ export async function hashFrontendDist(frontendDirectory) {
     return hash.digest('hex');
 }
 
-export function validateBuildInfo(buildInfo) {
-    if (buildInfo.schemaVersion !== 1) throw new Error('Unsupported build manifest schema.');
-    if (!buildInfo.packageName || typeof buildInfo.packageName !== 'string') {
-        throw new Error('Build package name is required.');
-    }
-    normalizeVersion(buildInfo.version);
-    const commit = normalizeCommit(buildInfo.commit);
-    if (buildInfo.buildId !== commit.slice(0, 20)) throw new Error('Build ID does not match the full commit.');
-    if (buildInfo.packageVersion !== `${buildInfo.version}-commit.${buildInfo.buildId}`) {
-        throw new Error('Package version does not match the build identity.');
-    }
-    if (typeof buildInfo.dirty !== 'boolean') throw new Error('Build dirty flag must be a boolean.');
-    if (!SHA256_PATTERN.test(buildInfo.frontendDistSha256)) {
-        throw new Error('frontend-dist digest must be a lowercase SHA-256 value.');
-    }
-    return buildInfo;
-}
+export const validateBuildInfo = validateBuildManifest;
 
 export async function createBuildInfo(options = {}) {
     const root = resolve(options.root || DEFAULT_ROOT);
     const packageJson = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
-    const version = normalizeVersion(options.version || packageJson.version);
+    const version = validateBusinessVersion(options.version ?? packageJson.version);
     const commit = await resolveCommit(root, options);
     const buildId = commit.slice(0, 20);
     const buildInfo = {
@@ -152,7 +127,7 @@ export async function createBuildInfo(options = {}) {
         version,
         commit,
         buildId,
-        packageVersion: `${version}-commit.${buildId}`,
+        packageVersion: createPackageVersion(version, commit),
         dirty: await resolveDirty(root, options),
         frontendDistSha256: await hashFrontendDist(join(root, 'frontend-dist')),
     };

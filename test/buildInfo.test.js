@@ -26,10 +26,18 @@ describe('build identity', () => {
         assert.equal(buildInfo.version, '2.7.8');
         assert.equal(buildInfo.commit, COMMIT);
         assert.equal(buildInfo.buildId, COMMIT.slice(0, 20));
-        assert.equal(buildInfo.packageVersion, `2.7.8-commit.${COMMIT.slice(0, 20)}`);
+        assert.equal(buildInfo.packageVersion, `2.7.8-commit.g${COMMIT.slice(0, 20)}`);
         assert.equal(buildInfo.frontendDistSha256.length, 64);
         assert.equal(buildInfo.dirty, false);
         assert.equal(validateBuildInfo(buildInfo), buildInfo);
+    });
+
+    it('keeps numeric SHA prefixes valid by using a non-numeric SemVer identifier', async () => {
+        const numericCommit = '00000000000000000123' + 'a'.repeat(20);
+        const info = await createBuildInfo({ root, commit: numericCommit, dirty: false, env: {} });
+        assert.equal(info.buildId, numericCommit.slice(0, 20));
+        assert.equal(info.packageVersion, '2.7.8-commit.g00000000000000000123');
+        assert.equal(validateBuildInfo(info), info);
     });
 
     it('hashes paths and contents deterministically while excluding its own manifest', async () => {
@@ -55,7 +63,7 @@ describe('build identity', () => {
         assert.equal(result.status, 0, result.stderr);
         const manifest = JSON.parse(readFileSync(join(root, 'frontend-dist', '.sanyue-build.json'), 'utf8'));
         assert.equal(manifest.commit, COMMIT);
-        assert.equal(manifest.packageVersion, `2.7.8-commit.${COMMIT.slice(0, 20)}`);
+        assert.equal(manifest.packageVersion, `2.7.8-commit.g${COMMIT.slice(0, 20)}`);
         const outputs = readFileSync(outputPath, 'utf8');
         assert.match(outputs, /^version=2\.7\.8$/m);
         assert.match(outputs, new RegExp(`^commit=${COMMIT}$`, 'm'));
@@ -67,9 +75,11 @@ describe('build identity', () => {
             createBuildInfo({ root, commit: COMMIT.slice(0, 12), dirty: false, env: {} }),
             /complete 40-character Git SHA/,
         );
-        await assert.rejects(
-            createBuildInfo({ root, commit: COMMIT, version: '2.7.8-beta.1', dirty: false, env: {} }),
-            /stable x\.y\.z format/,
-        );
+        for (const version of ['2.7.8-beta.1', '02.7.8', '2.07.8', '2.7.08', ' 2.7.8 ']) {
+            await assert.rejects(
+                createBuildInfo({ root, commit: COMMIT, version, dirty: false, env: {} }),
+                /stable x\.y\.z format/,
+            );
+        }
     });
 });
