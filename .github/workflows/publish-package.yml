@@ -1,0 +1,122 @@
+name: Publish Registry Package
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Use the official registry without setup-node's token-based npmrc.
+env:
+  NPM_CONFIG_REGISTRY: https://registry.npmjs.org/
+
+# The maintainer bootstraps the package with interactive 2FA, then authorizes this
+# workflow as an npm Trusted Publisher with both publish and dist-tag permissions.
+# No NPM_TOKEN is used. Node >=22.14 and npm >=11.21 are required for OIDC dist-tags.
+jobs:
+  publish-package:
+    if: github.repository == 'MarSeventh/CloudFlare-ImgBed' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: npm-build-${{ github.repository }}-${{ github.sha }}
+      cancel-in-progress: false
+    outputs:
+      package_version: ${{ steps.build_info.outputs.package_version }}
+      commit: ${{ steps.build_info.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '^22.14.0'
+          package-manager-cache: false
+
+      - name: Install OIDC-capable npm CLI
+        run: npm install --global npm@11.21.0 --ignore-scripts
+
+      - name: Generate build manifest
+        id: build_info
+        run: >-
+          node .github/workflows/scripts/build-info.mjs
+          --manifest "$RUNNER_TEMP/build-manifest.json"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Check exact Registry version
+        id: registry_check
+        run: >-
+          node .github/workflows/scripts/check-registry-version.mjs
+          --manifest "$RUNNER_TEMP/build-manifest.json"
+          --github-output "$GITHUB_OUTPUT"
+
+      - name: Pack and verify frontend distribution
+        id: archive
+        if: steps.registry_check.outputs.should_publish == 'true'
+        run: bash .github/workflows/scripts/pack-registry-package.sh "$RUNNER_TEMP" --github-output "$GITHUB_OUTPUT"
+
+      - name: Publish exact version with a temporary build tag
+        if: steps.registry_check.outputs.should_publish == 'true'
+        env:
+          ARCHIVE_PATH: ${{ steps.archive.outputs.archive_path }}
+        run: npm publish "$ARCHIVE_PATH" --access public --tag build --ignore-scripts
+
+      - name: Report matching Registry version
+        if: steps.registry_check.outputs.should_skip == 'true'
+        run: echo 'The exact version matches; the assets tag will still be checked.'
+
+  update-assets:
+    needs: publish-package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    # All readers/writers of assets in this workflow share one lock. Queued jobs
+    # need not run FIFO: each checks fresh main history and all published builds.
+    concurrency:
+      group: npm-assets-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - name: Checkout current main history
+        uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '^22.14.0'
+          package-manager-cache: false
+
+      - name: Install OIDC-capable npm CLI
+        run: npm install --global npm@11.21.0 --ignore-scripts
+
+      - name: Refresh main and select the newest published build
+        id: assets
+        env:
+          REQUIRED_VERSION: ${{ needs.publish-package.outputs.package_version }}
+          REQUIRED_COMMIT: ${{ needs.publish-package.outputs.commit }}
+        run: |
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          node .github/workflows/scripts/select-assets-version.mjs \
+            --required-version "$REQUIRED_VERSION" \
+            --required-commit "$REQUIRED_COMMIT" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Update assets through OIDC
+        if: steps.assets.outputs.should_update == 'true'
+        env:
+          PACKAGE_SPEC: ${{ steps.assets.outputs.package_spec }}
+        run: npm dist-tag add "$PACKAGE_SPEC" assets

@@ -26,6 +26,15 @@ describe('Worker deployment config', function () {
         return { ...result, toml: existsSync(output) ? readFileSync(output, 'utf8').replace(/\r\n/g, '\n') : null };
     }
 
+    it('keeps former build identity names available to fork WORKER_VARS', () => {
+        const names = ['APP_VERSION', 'APP_COMMIT_SHA', 'APP_BUILD_ID', 'APP_BUILD_DIRTY', 'ASSET_PACKAGE_VERSION', 'FRONTEND_DIST_SHA256'];
+        const vars = Object.fromEntries(names.map(name => [name, 'fork-custom-value']));
+        const result = generate(undefined, { WORKER_VARS: JSON.stringify(vars) });
+        assert.equal(result.status, 0, result.stderr);
+        for (const name of names) assert.ok(result.toml.includes('"' + name + '" = "fork-custom-value"'));
+        assert.equal(result.stdout.includes('fork-custom-value'), false);
+    });
+
     it('preserves the default config when the extra config is absent or empty', () => {
         const baseline = generate();
         assert.equal(baseline.status, 0, baseline.stderr);

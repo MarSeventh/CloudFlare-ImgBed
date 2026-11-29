@@ -39,8 +39,33 @@ jobs:
       - name: Run regression tests
         run: npm test
 
+      - name: Test Registry package tooling
+        run: npm run test:registry
+
       - name: Check server module imports
         run: npm run test:server
 
       - name: Build Pages Functions
         run: npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build
+
+  registry-archive:
+    name: Verify frontend npm archive (read-only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '^22.14.0'
+          package-manager-cache: false
+
+      - name: Install the same npm CLI as publication
+        run: npm install --global npm@11.21.0 --ignore-scripts
+
+      - name: Pack and verify frontend distribution
+        run: |
+          node .github/workflows/scripts/build-info.mjs --manifest "$RUNNER_TEMP/build-manifest.json"
+          bash .github/workflows/scripts/pack-registry-package.sh "$RUNNER_TEMP"

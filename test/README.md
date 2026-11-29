@@ -11,11 +11,12 @@ Use Node.js 22 and the repository's existing Mocha setup from the main repositor
 ```sh
 npm ci
 npm test
+npm run test:registry
 npm run test:server
 npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build
 ```
 
-`npm test` requires neither a running server nor cloud credentials. Tests use isolated in-memory databases and storage doubles. Worker configuration tests run a copy of the generator in a temporary directory and remove it after each test. They do not read or write application data in `data/` or contact real storage services.
+`npm test` and `npm run test:registry` require neither a running server nor cloud credentials. Tests use isolated in-memory databases and storage doubles. Worker configuration tests run a copy of the generator in a temporary directory and remove it after each test. Registry tests use temporary Git repositories, a local HTTP server, injected Registry responses and the system tar command; they do not publish packages or contact the public Registry. The checks do not read or write application data in `data/` or contact real storage services.
 
 Run a single module or filter by a test name:
 
@@ -27,15 +28,19 @@ npm test -- test/update.test.js
 npm test -- test/update.test.js --grep "rename"
 ```
 
-The current Mocha entry point automatically loads `.js` test files directly inside `test/`. Files in `helpers/` are not standalone suites; `smoke/serverImports.mjs`, `smoke/workerEntry.mjs` and `smoke/serverHeaders.mjs` run separately through `npm run test:server`. When adding suites in subdirectories, update test discovery and confirm CI finds them.
+The current Mocha entry point automatically loads `.js` test files directly inside `test/`. Files in `helpers/` are not standalone suites; `smoke/serverImports.mjs`, `smoke/workerEntry.mjs` and `smoke/serverHeaders.mjs` run separately through `npm run test:server`. Registry packaging tests use Node's test runner through `npm run test:registry`. When adding suites in subdirectories, update test discovery and confirm CI finds them.
 
 ## Module overview
 
 | Module | Test file | Production entry points | Covered behavior |
 | --- | --- | --- | --- |
+| Build identity | [buildInfo.test.js](buildInfo.test.js) | `.github/workflows/scripts/build-info.mjs`, `.github/workflows/scripts/build-manifest.mjs` | Shared strict SemVer/manifest validation, including leading-zero versions and numeric SHA prefixes; complete commit and 20-character build ID mapping; deterministic frontend asset digest excluding the generated manifest; manifest and GitHub Actions output generation |
+| Registry package publication | [prepare-registry-package.test.mjs](registry/prepare-registry-package.test.mjs), [check-registry-version.test.mjs](registry/check-registry-version.test.mjs) | `.github/workflows/scripts/prepare-registry-package.mjs`, `.github/workflows/scripts/check-registry-version.mjs` | Shared fixed build-manifest schema; frontend-only staging whitelist, minimal package metadata, source/staged digest validation and hidden manifest inclusion; rejection of existing staging directories without deleting their contents; exact Registry-version handling for unpublished, matching and conflicting builds (including short-SHA collisions) without contacting the public Registry |
+| Assets tag ordering | [assets-tag.test.mjs](registry/assets-tag.test.mjs) | `.github/workflows/scripts/select-assets-version.mjs` | Git first-parent order rather than version/date/completion order; late old builds cannot roll back assets; repair after a successful publish and failed tag update; stale Registry views and off-main builds fail closed |
+| Registry archive validation | [archive.test.mjs](registry/archive.test.mjs) | `.github/workflows/scripts/verify-registry-archive.mjs` | Real tar fixture entry/asset-byte and semantic package metadata validation, hidden manifest inclusion and rejection of extra backend files, missing files or changed bytes; only a verified archive produces a path for the publish step. Fixtures use tar and a simulated pack result, not npm publish |
 | Upload | [upload.test.js](upload.test.js) | `functions/upload/` | Upload permissions and IP blocking; directory cleanup and original-name collision avoidance; R2/S3/WebDAV types and metadata; Telegram special formats and compression settings; R2/S3 multipart initialization, upload and completion; HuggingFace direct upload and commit; opt-in object responses and default arrays for ordinary uploads and R2/S3 chunk completion, including URL/expiry fields and unchanged authentication errors |
 | Upload format restrictions | [uploadFormat.test.js](uploadFormat.test.js), [upload.test.js](upload.test.js) | `utils/uploadFormat.js`, `api/manage/sysConfig/upload.js`, `functions/upload/` | Disabled defaults; whitelist/blacklist, case normalization, compound suffixes and extensionless files; settings validation and preservation during channel saves; ordinary upload rejection before storage, allowed uploads, chunk initialization and existing-session checks, HuggingFace URL/commit rejection, with MIME unable to override filename rules |
-| Worker deployment configuration | [workerConfig.test.js](workerConfig.test.js) | `deploy/worker/generate-toml.js` | Default output preservation; root scalars, nested tables and escaping; bindings, variables, secrets and cleanup Cron preservation; managed-key, array, null and invalid JSON/number/Unicode rejection before output; custom values excluded from generator logs |
+| Worker deployment configuration | [workerConfig.test.js](workerConfig.test.js) | `deploy/worker/generate-toml.js` | Default output preservation; root scalars, nested tables and escaping; bindings, variables, secrets and cleanup Cron preservation; fork compatibility for custom variables named APP_VERSION, APP_COMMIT_SHA, APP_BUILD_ID, APP_BUILD_DIRTY, ASSET_PACKAGE_VERSION and FRONTEND_DIST_SHA256; managed-key, array, null and invalid JSON/number/Unicode rejection before output; custom values excluded from generator logs |
 | Reading and querying | [read.test.js](read.test.js) | `functions/file/`, `api/manage/list.js`, `random/` | R2 GET/HEAD/Range and response types; invalid IDs and missing records; external redirects; administrator preview permissions and private caching; listing directory boundaries, pagination, recursion, counts, search and type filters; random-image `content=` compatibility |
 | Deletion | [delete.test.js](delete.test.js) | `api/manage/delete/` | R2 deletion and idempotency, including native KV missing-record responses; single/batch/folder deletion removing the current KV expiry marker after the file record, preserving markers on storage/record failure and completing index updates on marker-delete failure; single/batch/folder existence results and missing-record index cleanup; partial failures with file and index preservation on storage errors; actual S3 object keys; batch-ID normalization, deduplication and limits; index updates and cache invalidation |
 | Duplicate scan | [dedupScan.test.js](dedupScan.test.js) | `api/manage/dedup/scan` | Node capability probe; read-only content grouping and earliest valid timestamp selection; corrupt/missing index and record handling; duplicate index IDs; pending/concurrent index changes; partial reports; actual byte limits and stream cancellation; deadlines covering storage reads and hashing; release of late storage responses even when timers and the wall clock disagree |
@@ -89,7 +94,7 @@ Isolated loading cannot detect every module-resolution issue. CI therefore also 
 4. Where practical, include a regression that fails before the fix and passes afterward. Retain assertions for previously correct behavior; avoid testing only the new branch or reproducing implementation logic in assertions.
 5. Create independent state and restore modified globals. Do not use real credentials, production data, arbitrary fixed delays or external network dependencies. Clean up timer tasks so they cannot hold the process open.
 6. **Update this README in the same PR**: module overview, coverage limits and affected helper descriptions. Changes to entry points, dependencies or execution also require updated commands and CI configuration.
-7. Run the affected module, then `npm test` and `npm run test:server`. Also build Pages Functions when changing shared production modules, imports or build behavior. Report actual results and unverified environments in the PR.
+7. Run the affected module, then `npm test`, `npm run test:registry` and `npm run test:server`. Also build Pages Functions when changing shared production modules, imports or build behavior. Report actual results and unverified environments in the PR.
 
 ## CI
 
@@ -97,7 +102,13 @@ The main repository's `.github/workflows/regression.yml` runs on PRs targeting `
 
 1. Installs dependencies from the lockfile.
 2. Runs `npm test`.
-3. Runs `npm run test:server`.
-4. Builds Pages Functions.
+3. Runs `npm run test:registry`.
+4. Runs `npm run test:server`.
+5. Builds Pages Functions.
+
+A separate read-only job packs the checked-out `frontend-dist/` with the same npm CLI and
+`.github/workflows/scripts/pack-registry-package.sh` as publication. It verifies the actual
+`.tgz` file list, asset bytes, build manifest and package metadata. It runs without project
+dependencies, publish credentials or OIDC write permission; it cannot publish or update `assets`.
 
 The runner reports test counts; this document maintains functional scope rather than a fixed numeric pass criterion. CI supports code review. Changes that need real channel or deployment validation should describe that verification in the PR.
