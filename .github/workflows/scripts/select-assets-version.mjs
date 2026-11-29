@@ -72,9 +72,17 @@ export async function planAssetsUpdate(options) {
   }
   const packagePath = encodeURIComponent(options.packageName);
   const wait = options.wait ?? sleep;
+  const now = options.now ?? (() => performance.now());
+  const deadline = now() + 10 * 60_000;
+  let delay = 2000;
   let visibilityError;
-  for (const delay of [0, 2000, 4000, 8000]) {
-    if (delay) await wait(delay);
+  while (true) {
+    if (visibilityError) {
+      const remaining = deadline - now();
+      if (remaining <= 0) throw new Error(`${visibilityError} after 10 minutes; retry the tag job.`);
+      await wait(Math.min(delay, remaining));
+      delay = Math.min(delay * 2, 60_000);
+    }
     // npm uses write=true to request fresh package metadata before a registry write.
     const packument = await fetchJson(`${packagePath}?write=true`);
     if (!packument?.versions || !Object.hasOwn(packument.versions, options.requiredVersion)) {
@@ -96,7 +104,6 @@ export async function planAssetsUpdate(options) {
     }
     return selectAssetsVersion({ ...options, versions: packument.versions, currentVersion: tags.assets });
   }
-  throw new Error(`${visibilityError}; retry the tag job.`);
 }
 
 async function main() {

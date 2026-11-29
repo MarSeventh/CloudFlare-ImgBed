@@ -92,21 +92,28 @@ test('retries fresh package and tag lookups until the published versions are vis
   const c = published(newest);
   const config = options([a, b, c], b, c);
   const delays = [];
+  let elapsed = 0;
   let lookups = 0;
   const result = await planAssetsUpdate({
     ...config,
-    wait: async delay => delays.push(delay),
+    now: () => elapsed,
+    wait: async delay => {
+      delays.push(delay);
+      elapsed += delay;
+    },
     fetchImplementation: async url => {
       if (url.pathname.endsWith('/dist-tags')) return Response.json({ assets: b.version });
       assert.equal(url.searchParams.get('write'), 'true');
       lookups++;
       if (lookups === 1) return new Response(null, { status: 404 });
       if (lookups === 2) return Response.json({ versions: { [a.version]: a } });
-      if (lookups === 3) return Response.json({ versions: { [c.version]: c } });
+      if (elapsed < 252_000) return Response.json({ versions: { [c.version]: c } });
       return Response.json({ versions: config.versions });
     },
   });
-  assert.deepEqual(delays, [2000, 4000, 8000]);
+  assert.deepEqual(delays.slice(0, 3), [2000, 4000, 8000]);
+  assert.equal(Math.max(...delays), 60_000);
+  assert.ok(elapsed >= 252_000 && elapsed < 312_000);
   assert.equal(result.packageVersion, c.version);
   assert.equal(result.shouldUpdate, true);
 });
@@ -115,17 +122,25 @@ test('fails closed for persistently stale registry views, invalid identity and o
   const a = published(older);
   const b = published(newer);
   const config = options([a], b, a);
+  let elapsed = 0;
+  const clock = {
+    now: () => elapsed,
+    wait: async delay => { elapsed += delay; },
+  };
   await assert.rejects(planAssetsUpdate({
     ...config,
-    wait: async () => {},
+    ...clock,
     fetchImplementation: async url => new Response(JSON.stringify(
       String(url).includes('/dist-tags') ? { assets: b.version } : { versions: config.versions },
     )),
-  }), /views disagree/);
+  }), /views disagree.*after 10 minutes/);
+  assert.equal(elapsed, 600_000);
+  elapsed = 0;
   await assert.rejects(planAssetsUpdate({
-    ...options([a, b], a, b), wait: async () => {},
+    ...options([a, b], a, b), ...clock,
     fetchImplementation: async () => new Response(JSON.stringify({ versions: config.versions })),
-  }), /not visible/);
+  }), /not visible.*after 10 minutes/);
+  assert.equal(elapsed, 600_000);
   assert.throws(() => selectAssetsVersion(options([published(offMain)])), /not on the current main/);
   assert.throws(() => selectAssetsVersion(options([{ ...a, sanyueBuild: { ...a.sanyueBuild, dirty: true } }])), /Invalid published/);
   assert.throws(() => selectAssetsVersion(options([{ ...a, sanyueBuild: { ...a.sanyueBuild, packageVersion: b.version } }])), /packageVersion/);
