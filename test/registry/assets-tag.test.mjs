@@ -86,18 +86,45 @@ test('publish succeeded but tagging failed: rerun validates the existing build a
   assert.equal((await planAssetsUpdate({ ...config, fetchImplementation })).shouldUpdate, false);
 });
 
-test('fails closed for stale registry views, invalid identity and off-main completed builds', async () => {
+test('retries fresh package and tag lookups until the published versions are visible', async () => {
+  const a = published(older);
+  const b = published(newer);
+  const c = published(newest);
+  const config = options([a, b, c], b, c);
+  const delays = [];
+  let lookups = 0;
+  const result = await planAssetsUpdate({
+    ...config,
+    wait: async delay => delays.push(delay),
+    fetchImplementation: async url => {
+      if (url.pathname.endsWith('/dist-tags')) return Response.json({ assets: b.version });
+      assert.equal(url.searchParams.get('write'), 'true');
+      lookups++;
+      if (lookups === 1) return new Response(null, { status: 404 });
+      if (lookups === 2) return Response.json({ versions: { [a.version]: a } });
+      if (lookups === 3) return Response.json({ versions: { [c.version]: c } });
+      return Response.json({ versions: config.versions });
+    },
+  });
+  assert.deepEqual(delays, [2000, 4000, 8000]);
+  assert.equal(result.packageVersion, c.version);
+  assert.equal(result.shouldUpdate, true);
+});
+
+test('fails closed for persistently stale registry views, invalid identity and off-main completed builds', async () => {
   const a = published(older);
   const b = published(newer);
   const config = options([a], b, a);
   await assert.rejects(planAssetsUpdate({
     ...config,
+    wait: async () => {},
     fetchImplementation: async url => new Response(JSON.stringify(
       String(url).includes('/dist-tags') ? { assets: b.version } : { versions: config.versions },
     )),
   }), /views disagree/);
   await assert.rejects(planAssetsUpdate({
-    ...options([a, b], a, b), fetchImplementation: async () => new Response(JSON.stringify({ versions: config.versions })),
+    ...options([a, b], a, b), wait: async () => {},
+    fetchImplementation: async () => new Response(JSON.stringify({ versions: config.versions })),
   }), /not visible/);
   assert.throws(() => selectAssetsVersion(options([published(offMain)])), /not on the current main/);
   assert.throws(() => selectAssetsVersion(options([{ ...a, sanyueBuild: { ...a.sanyueBuild, dirty: true } }])), /Invalid published/);

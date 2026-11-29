@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { appendFile, readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { validateBuildManifest } from './build-manifest.mjs';
@@ -65,23 +66,37 @@ export async function planAssetsUpdate(options) {
       headers: { accept: 'application/json', 'cache-control': 'no-cache' },
       signal: AbortSignal.timeout(15_000),
     });
+    if (response.status === 404) return null;
     if (!response.ok) throw new Error(`Registry lookup failed: ${response.status} ${path}`);
     return response.json();
   }
   const packagePath = encodeURIComponent(options.packageName);
-  const packument = await fetchJson(packagePath);
-  if (!packument.versions || !Object.hasOwn(packument.versions, options.requiredVersion)) {
-    throw new Error('The completed package is not visible in the Registry yet; retry the tag job.');
+  const wait = options.wait ?? sleep;
+  let visibilityError;
+  for (const delay of [0, 2000, 4000, 8000]) {
+    if (delay) await wait(delay);
+    // npm uses write=true to request fresh package metadata before a registry write.
+    const packument = await fetchJson(`${packagePath}?write=true`);
+    if (!packument?.versions || !Object.hasOwn(packument.versions, options.requiredVersion)) {
+      visibilityError = 'The completed package is not visible in the Registry yet';
+      continue;
+    }
+    const tags = await fetchJson(`-/package/${packagePath}/dist-tags`);
+    if (tags === null) {
+      visibilityError = 'The package dist-tags are not visible in the Registry yet';
+      continue;
+    }
+    if (typeof tags !== 'object' || Array.isArray(tags)
+      || (tags.assets !== undefined && typeof tags.assets !== 'string')) {
+      throw new Error('Registry returned invalid dist-tags.');
+    }
+    if (tags.assets && !Object.hasOwn(packument.versions, tags.assets)) {
+      visibilityError = 'Registry views disagree about the current assets version';
+      continue;
+    }
+    return selectAssetsVersion({ ...options, versions: packument.versions, currentVersion: tags.assets });
   }
-  const tags = await fetchJson(`-/package/${packagePath}/dist-tags`);
-  if (!tags || typeof tags !== 'object' || Array.isArray(tags)
-    || (tags.assets !== undefined && typeof tags.assets !== 'string')) {
-    throw new Error('Registry returned invalid dist-tags.');
-  }
-  if (tags.assets && !Object.hasOwn(packument.versions, tags.assets)) {
-    throw new Error('Registry views disagree about the current assets version; retry the tag job.');
-  }
-  return selectAssetsVersion({ ...options, versions: packument.versions, currentVersion: tags.assets });
+  throw new Error(`${visibilityError}; retry the tag job.`);
 }
 
 async function main() {
