@@ -9,11 +9,24 @@ async function fixture() {
     const { sqlite, db } = await sqliteDatabase();
     const config = { webDAV: { enabled: true, username: 'dav-user', password: 'test-password', internalToken: 'internal-test-token' } };
     const renamed = [];
+    const files = new Map();
+    const reads = [];
     const route = await loadFunction('functions/dav/[[path]].js', {
         fetchOthersConfig: async () => config,
         getDatabase: () => db,
     }, {
         fetch: async (url, init) => {
+            if (new URL(url).pathname.startsWith('/file/')) {
+                reads.push({ url, method: init.method });
+                const body = files.get(decodeURIComponent(new URL(url).pathname.slice(6)));
+                if (!body) return new Response('Not Found', { status: 404 });
+                return new Response(init.method === 'HEAD' ? null : body, {
+                    headers: { 'Content-Length': String(body.length), 'Content-Type': 'image/png', ETag: '"test-image"', 'Last-Modified': 'Mon, 01 Dec 2025 00:00:00 GMT' },
+                });
+            }
+            if (new URL(url).pathname === '/api/manage/list') {
+                return Response.json({ files: [], directories: [] });
+            }
             assert.ok(new URL(url).pathname.startsWith('/api/manage/rename/'));
             assert.equal(init.headers.Authorization, 'Bearer internal-test-token');
             renamed.push({ url, body: JSON.parse(init.body) });
@@ -30,7 +43,7 @@ async function fixture() {
             : middleware.onRequest[index]({ ...context, next: () => run(index + 1) });
         return run(0);
     }
-    return { sqlite, db, config, renamed, call };
+    return { sqlite, db, config, renamed, files, reads, call };
 }
 
 describe('WebDAV browser access', () => {
@@ -53,21 +66,21 @@ describe('WebDAV browser access', () => {
         for (const header of ['authorization', 'content-type', 'depth', 'destination', 'overwrite', 'if-match']) {
             assert.ok(allowed.includes(header), header);
         }
-        for (const method of ['GET', 'PUT', 'DELETE', 'PROPFIND', 'MOVE', 'MKCOL']) {
+        for (const method of ['GET', 'HEAD', 'PUT', 'DELETE', 'PROPFIND', 'MOVE', 'MKCOL']) {
             assert.ok(response.headers.get('Access-Control-Allow-Methods').split(', ').includes(method), method);
         }
         assert.equal(response.headers.get('DAV'), '1');
         assert.equal(response.body, null);
     });
 
-    for (const method of ['GET', 'PUT', 'DELETE', 'PROPFIND', 'MOVE', 'MKCOL']) {
+    for (const method of ['GET', 'HEAD', 'PUT', 'DELETE', 'PROPFIND', 'MOVE', 'MKCOL']) {
         it(`keeps ${method} protected and exposes the authentication error to the browser`, async () => {
             const response = await dav.call(method);
             assert.equal(response.status, 401);
             assert.equal(response.headers.get('WWW-Authenticate'), 'Basic realm="WebDAV"');
             assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
             assert.ok(response.headers.get('Access-Control-Expose-Headers').includes('WWW-Authenticate'));
-            assert.equal(await response.text(), 'Authorization required');
+            assert.equal(await response.text(), method === 'HEAD' ? '' : 'Authorization required');
         });
     }
 
@@ -87,6 +100,46 @@ describe('WebDAV browser access', () => {
         assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
         assert.match(response.headers.get('Content-Type'), /application\/xml/);
         assert.match(await response.text(), /<D:href>\/dav\/<\/D:href>/);
+    });
+
+    it('checks an existing file with HEAD without requesting its download body', async () => {
+        dav.files.set('blobs/ab/image', new Uint8Array([0, 1, 255]));
+        const head = await dav.call('HEAD', '/dav/blobs/ab/image', { Authorization: credentials });
+        assert.equal(head.status, 200);
+        assert.equal(head.body, null);
+        assert.equal(head.headers.get('Content-Length'), '3');
+        assert.equal(head.headers.get('Access-Control-Allow-Origin'), '*');
+        assert.deepEqual(dav.reads, [{ url: 'https://img.test/file/blobs/ab/image', method: 'HEAD' }]);
+        const get = await dav.call('GET', '/dav/blobs/ab/image', { Authorization: credentials });
+        for (const name of ['Content-Length', 'Content-Type', 'ETag', 'Last-Modified']) {
+            assert.equal(head.headers.get(name), get.headers.get(name), name);
+        }
+        assert.deepEqual(new Uint8Array(await get.arrayBuffer()), new Uint8Array([0, 1, 255]));
+    });
+
+    it('returns a bodyless 404 for a missing file checked with HEAD', async () => {
+        const response = await dav.call('HEAD', '/dav/blobs/ab/missing', { Authorization: credentials });
+        assert.equal(response.status, 404);
+        assert.equal(response.body, null);
+        assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+    });
+
+    it('omits the directory listing body for HEAD requests', async () => {
+        const response = await dav.call('HEAD', '/dav/', { Authorization: credentials });
+        assert.equal(response.status, 200);
+        assert.equal(response.body, null);
+        assert.match(response.headers.get('Content-Type'), /text\/html/);
+    });
+
+    it('retains disabled-service and invalid-credential checks for HEAD', async () => {
+        const invalid = await dav.call('HEAD', '/dav/image.png', { Authorization: `Basic ${btoa('dav-user:wrong')}` });
+        assert.equal(invalid.status, 403);
+        assert.equal(invalid.body, null);
+        dav.config.webDAV.enabled = false;
+        const disabled = await dav.call('HEAD', '/dav/image.png', { Authorization: credentials });
+        assert.equal(disabled.status, 403);
+        assert.equal(disabled.body, null);
+        assert.deepEqual(dav.reads, []);
     });
 
     it('keeps authentication optional when no credentials are configured', async () => {
@@ -112,6 +165,16 @@ describe('WebDAV browser access', () => {
         assert.equal(response.headers.get('ETag'), '"image"');
         assert.equal(response.headers.get('Content-Range'), 'bytes 0-2/10');
         assert.equal(response.headers.get('Cache-Control'), 'private');
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([0, 1, 255]));
+    });
+
+    it('adds CORS without mutating immutable fetch response headers', async () => {
+        const original = await fetch('data:application/octet-stream;base64,AAH/');
+        assert.throws(() => original.headers.set('X-Test', 'value'), TypeError);
+        const response = await dav.call('GET', '/dav/image.png', {}, () => original);
+        assert.equal(response.body, original.body);
+        assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+        assert.equal(original.headers.get('Access-Control-Allow-Origin'), null);
         assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([0, 1, 255]));
     });
 

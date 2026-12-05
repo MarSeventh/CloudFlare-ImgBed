@@ -1,6 +1,6 @@
 import { checkDatabaseConfig } from '../utils/middleware';
 
-const methods = 'OPTIONS, GET, PUT, DELETE, PROPFIND, MOVE, MKCOL';
+const methods = 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MOVE, MKCOL';
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': methods,
@@ -21,11 +21,15 @@ async function cors(context) {
         response = new Response('Internal server error', { status: 500 });
     }
 
-    const result = new Response(response.body, response);
+    const headers = new Headers(response.headers);
     for (const [name, value] of Object.entries(corsHeaders)) {
-        result.headers.set(name, value);
+        headers.set(name, value);
     }
-    return result;
+    return new Response(context.request.method === 'HEAD' ? null : response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers,
+    });
 }
 
 export const onRequest = [cors, checkDatabaseConfig];
