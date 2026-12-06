@@ -211,6 +211,7 @@ const output = `/**
 ${imports}
 // --- Worker Cache 与定时任务 ---
 import { maybeServeFromCache } from './workerCache.js';
+import { serveAssetCdn } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 import { runExpiryCleanupJob } from '../../functions/utils/fileExpiryService.js';
 
@@ -293,7 +294,8 @@ export default {
 
         if (!matched) {
             if (env.ASSETS) {
-                return withProjectHeaders(await env.ASSETS.fetch(request));
+                const asset = await serveAssetCdn({ request, env, data: { serverRuntime: 'worker' } });
+                return withProjectHeaders(asset ?? await env.ASSETS.fetch(request));
             }
             return withProjectHeaders(new Response('Not Found', { status: 404 }));
         }

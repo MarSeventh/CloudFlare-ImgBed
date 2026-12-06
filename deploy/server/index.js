@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getConnInfo } from '@hono/node-server/conninfo';
+import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, readdirSync, statSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
@@ -15,6 +16,7 @@ import { SqliteD1 } from './sqliteD1.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
 import { startExpiryCleanupTimer } from './expiryCleanup.js';
+import { serveAssetCdn } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 
 const NativeResponse = globalThis.Response;
@@ -127,6 +129,12 @@ function createEnv() {
         IMAGE_PROCESSOR: dockerImageProcessor,
     };
 }
+
+const nodeRuntime = {
+    serverRuntime: 'node',
+    fetchAssetUpstream: originalFetch, // The registry lookup must not enter the self-origin proxy.
+    readAssetBuild: async () => JSON.parse(await readFile(join(ROOT_DIR, 'frontend-dist', '.sanyue-build.json'), 'utf8')),
+};
 
 // ==================== Functions 路由解析 ====================
 
@@ -317,7 +325,7 @@ async function handleFunctionRequest(originalRequest, pathname) {
             }
         },
         next: null, // 由 executeChain 设置
-        data: { serverRuntime: 'node' },
+        data: { ...nodeRuntime },
     };
 
     // 执行中间件链和处理函数
@@ -376,7 +384,11 @@ app.all('*', async (c, next) => {
         }
     }
 
-    // 不是 function 路径，继续到静态文件
+    // Keep Functions and uploads outside the frontend asset path.
+    if (!isFunctionPath(pathname)) {
+        const asset = await serveAssetCdn({ request: c.req.raw, env: createEnv(), data: nodeRuntime });
+        if (asset) return asset;
+    }
     await next();
 });
 

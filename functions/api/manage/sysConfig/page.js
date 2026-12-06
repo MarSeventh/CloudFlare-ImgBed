@@ -1,4 +1,5 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { assetCdnAvailability, assetCdnSettings, isAssetCdnProvider } from '../../../utils/assetCdn.js';
 
 export async function onRequest(context) {
     // 页面设置相关，GET方法读取设置，POST方法保存设置
@@ -15,11 +16,15 @@ export async function onRequest(context) {
 
     // GET读取设置
     if (request.method === 'GET') {
-        const settings = await getPageConfig(db, env)
+        const stored = JSON.parse(await db.get('manage@sysConfig@page') || '{}');
+        const settings = await getPageConfig(db, env, stored);
+        const availability = await assetCdnAvailability(context, stored.assetCdnPin);
+        settings.config.push(...assetCdnSettings(availability, stored.assetCdnProvider));
 
         return new Response(JSON.stringify(settings), {
             headers: {
                 'content-type': 'application/json',
+                'cache-control': 'no-store',
             },
         })
     }
@@ -27,11 +32,37 @@ export async function onRequest(context) {
     // POST保存设置
     if (request.method === 'POST') {
         const body = await request.json()
-        const previousSettings = await getPageConfig(db, env)
+        const stored = JSON.parse(await db.get('manage@sysConfig@page') || '{}');
+        const previousSettings = await getPageConfig(db, env, stored);
+        // Accept only the form controls, never a client-supplied build pin or upstream URL.
+        delete body.assetCdnPin;
+        delete body.assetCdnProvider;
+        const toggle = body.config?.find(item => item.id === 'assetCdn');
+        const provider = body.config?.find(item => item.id === 'assetCdnProvider');
+        // Store the preference separately from the pin so disabling the CDN or saving from an
+        // older client does not discard it. Changing providers never selects a different build.
+        if (provider && !isAssetCdnProvider(provider.value)) {
+            return new Response('Invalid asset CDN provider', { status: 400 });
+        }
+        if (provider) body.assetCdnProvider = provider.value;
+        else if (Object.hasOwn(stored, 'assetCdnProvider')) body.assetCdnProvider = stored.assetCdnProvider;
+        if (toggle || provider) body.config = body.config.filter(item => item.id !== 'assetCdn' && item.id !== 'assetCdnProvider');
+        if (toggle) {
+            if (typeof toggle.value !== 'boolean') return new Response('Invalid asset CDN setting', { status: 400 });
+            if (toggle.value) {
+                const result = await assetCdnAvailability(context, stored.assetCdnPin, true);
+                if (!result.available) return new Response('No matching official frontend build', { status: 409 });
+                body.assetCdnPin = { mode: result.mode, build: result.build };
+            }
+        } else if (stored.assetCdnPin) {
+            body.assetCdnPin = stored.assetCdnPin;
+        }
         const settings = processAnnouncementInfo(body, previousSettings)
 
         // 写入数据库
         await db.put('manage@sysConfig@page', JSON.stringify(settings))
+        delete settings.assetCdnPin;
+        delete settings.assetCdnProvider;
 
         return new Response(JSON.stringify(settings), {
             headers: {
@@ -42,11 +73,10 @@ export async function onRequest(context) {
 
 }
 
-export async function getPageConfig(db, env) {
+export async function getPageConfig(db, env, stored) {
     const settings = {}
     // 读取数据库中的设置
-    const settingsStr = await db.get('manage@sysConfig@page')
-    const settingsKV = settingsStr ? JSON.parse(settingsStr) : {}
+    const settingsKV = stored ?? JSON.parse(await db.get('manage@sysConfig@page') || '{}');
 
     if (Number.isFinite(Number(settingsKV.announcementRefreshAt))) {
         settings.announcementRefreshAt = Number(settingsKV.announcementRefreshAt)

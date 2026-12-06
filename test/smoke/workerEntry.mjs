@@ -53,6 +53,28 @@ const asset = await call('/css/app.css');
 assert.equal(asset.headers.get('Content-Type'), 'text/css');
 assert.equal(asset.headers.get('Cache-Control'), 'public, max-age=3600');
 assert.equal(await asset.text(), 'body { color: red; }');
+// A verified pin must affect the actual Worker static branch. Local preview vars forwarded to a
+// deployed Worker must have no effect, even when the manifest cannot identify an official build.
+const build = { schemaVersion: 1, packageName: 'cloudflare-imgbed', version: '2.7.9',
+    commit: 'a'.repeat(40), buildId: 'a'.repeat(20), packageVersion: '2.7.9-commit.g' + 'a'.repeat(20),
+    dirty: false, frontendDistSha256: 'b'.repeat(64) };
+let pin = { mode: 'strict', build };
+let provider;
+env.img_url = { get: async () => JSON.stringify({ assetCdnPin: pin, assetCdnProvider: provider }) };
+env.ASSETS = { fetch: async input => new URL(input.url ?? input).pathname === '/.sanyue-build.json'
+    ? Response.json(build) : new Response('local asset') };
+const redirect = await call('/js/app.js?private=1');
+assert.equal(redirect.status, 302);
+assert.equal(redirect.headers.get('Location'), 'https://cdn.jsdelivr.net/npm/cloudflare-imgbed@' + build.packageVersion + '/frontend-dist/js/app.js');
+provider = 'zstatic';
+const logo = await call('/img/logo.png');
+assert.equal(logo.status, 200);
+assert.equal(logo.headers.get('Location'), null);
+assert.equal(await logo.text(), 'local asset');
+pin = { mode: 'preview', build };
+env.ASSET_CDN_DEV_MODE = 'preview'; env.SANYUE_LOCAL_PAGES_DEV = '1';
+assert.equal(await (await call('/js/app.js')).text(), 'local asset');
+delete env.ASSET_CDN_DEV_MODE; delete env.SANYUE_LOCAL_PAGES_DEV; delete env.img_url;
 delete env.ASSETS;
 
 // Permanent file: cached publicly, then given an expiry, then due
