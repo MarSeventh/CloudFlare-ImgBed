@@ -16,7 +16,7 @@ import { SqliteD1 } from './sqliteD1.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
 import { startExpiryCleanupTimer } from './expiryCleanup.js';
-import { serveAssetCdn } from '../../functions/utils/assetCdn.js';
+import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 
 const NativeResponse = globalThis.Response;
@@ -384,12 +384,10 @@ app.all('*', async (c, next) => {
         }
     }
 
-    // Keep Functions and uploads outside the frontend asset path.
-    if (!isFunctionPath(pathname)) {
-        const asset = await serveAssetCdn({ request: c.req.raw, env: createEnv(), data: nodeRuntime });
-        if (asset) return asset;
-    }
     await next();
+    if (!isFunctionPath(pathname) && c.res) {
+        c.res = await injectAssetCdnHtml({ request: c.req.raw, env: createEnv(), data: nodeRuntime }, c.res);
+    }
 });
 
 // 静态文件服务
