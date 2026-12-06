@@ -238,11 +238,11 @@ async function handleDelete(request, env) {
             headers: await getApiHeaders(env)
         });
         const result = await response.json();
-        if (result.success) {
+        if (response.ok && result.success && !result.failed?.length) {
             return new Response(null, { status: 204 }); // No Content
         } else {
             console.error('Delete API error:', JSON.stringify(result));
-            return new Response(`Deletion failed: ${result.error || 'API error'}`, { status: 500 });
+            return new Response(`Deletion failed: ${result.error || (result.failed?.length ? 'Some files could not be deleted' : 'API error')}`, { status: 500 });
         }
     } catch (error) {
         console.error('Delete operation failed:', error.stack);
@@ -386,7 +386,8 @@ async function handleMove(request, env, context) {
                     method: 'DELETE',
                     headers: await getApiHeaders(env)
                 });
-                if (!deleteResponse.ok) {
+                const result = await deleteResponse.json();
+                if (!deleteResponse.ok || !result.success || result.failed?.length) {
                     return new Response('Failed to delete existing destination folder', { status: 500 });
                 }
             }

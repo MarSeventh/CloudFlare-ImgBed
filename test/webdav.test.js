@@ -9,6 +9,7 @@ async function fixture() {
     const { sqlite, db } = await sqliteDatabase();
     const config = { webDAV: { enabled: true, username: 'dav-user', password: 'test-password', internalToken: 'internal-test-token' } };
     const renamed = [];
+    const deletions = { success: true, failed: [] };
     const files = new Map();
     const reads = [];
     const route = await loadFunction('functions/dav/[[path]].js', {
@@ -27,6 +28,7 @@ async function fixture() {
             if (new URL(url).pathname === '/api/manage/list') {
                 return Response.json({ files: [], directories: [] });
             }
+            if (new URL(url).pathname.startsWith('/api/manage/delete/')) return Response.json(deletions);
             assert.ok(new URL(url).pathname.startsWith('/api/manage/rename/'));
             assert.equal(init.headers.Authorization, 'Bearer internal-test-token');
             renamed.push({ url, body: JSON.parse(init.body) });
@@ -43,7 +45,7 @@ async function fixture() {
             : middleware.onRequest[index]({ ...context, next: () => run(index + 1) });
         return run(0);
     }
-    return { sqlite, db, config, renamed, files, reads, call };
+    return { sqlite, db, config, renamed, files, reads, deletions, call };
 }
 
 describe('WebDAV browser access', () => {
@@ -222,4 +224,16 @@ describe('WebDAV browser access', () => {
         assert.equal(await dav.db.get(source), 'source');
         assert.equal(await dav.db.get(target), 'existing destination');
     });
+
+    it('reports partially failed directory deletion and stops overwriting the directory', async () => {
+        await dav.db.put('target/existing.png', 'existing');
+        dav.deletions.failed.push('existing.png');
+        const failed = await dav.call('DELETE', '/dav/target/', { Authorization: credentials });
+        assert.equal(failed.status, 500);
+        assert.match(await failed.text(), /Some files could not be deleted/);
+        const move = await dav.call('MOVE', '/dav/source/', { Authorization: credentials, Destination: 'https://img.test/dav/target/', Overwrite: 'T' });
+        assert.equal(move.status, 500);
+        assert.equal(dav.renamed.length, 0);
+    });
+
 });
