@@ -63,6 +63,10 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: npm ci --workspace=@cloudflare-imgbed/common --workspace=@cloudflare-imgbed/worker --omit=dev
 
+      - name: Generate frontend build manifest
+        if: steps.check.outputs.skip != 'true'
+        run: node .github/workflows/scripts/build-info.mjs --write-manifest
+
       - name: Generate worker routes
         if: steps.check.outputs.skip != 'true'
         run: node deploy/worker/generate-routes.js

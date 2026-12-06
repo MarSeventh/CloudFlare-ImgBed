@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -68,6 +68,18 @@ describe('build identity', () => {
         assert.match(outputs, /^version=2\.7\.8$/m);
         assert.match(outputs, new RegExp(`^commit=${COMMIT}$`, 'm'));
         assert.match(outputs, /^dirty=false$/m);
+    });
+
+    it('allows dev without Git metadata, removes an obsolete manifest, and keeps release generation strict', () => {
+        const path = join(root, 'frontend-dist', '.sanyue-build.json');
+        writeFileSync(path, '{"stale":true}');
+        const env = { ...process.env, GIT_CEILING_DIRECTORIES: tmpdir() };
+        for (const key of ['APP_COMMIT_SHA', 'GITHUB_SHA', 'CF_PAGES_COMMIT_SHA', 'WORKERS_CI_COMMIT_SHA']) delete env[key];
+        const run = mode => spawnSync(process.execPath,
+            [resolve('.github/workflows/scripts/build-info.mjs'), '--root', root, mode], { env, encoding: 'utf8' });
+        assert.equal(run('--write-manifest').status, 1);
+        assert.equal(run('--local-dev').status, 0);
+        assert.equal(existsSync(path), false);
     });
 
     it('rejects abbreviated commits and unstable business versions', async () => {

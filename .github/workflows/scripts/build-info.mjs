@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { appendFile, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -156,6 +156,10 @@ function parseArguments(args) {
     const options = { env: process.env, root: DEFAULT_ROOT };
     for (let index = 0; index < args.length; index += 1) {
         const argument = args[index];
+        if (argument === '--local-dev') {
+            options.localDev = true;
+            continue;
+        }
         if (argument === '--write-manifest') {
             options.writeManifest = true;
             continue;
@@ -177,8 +181,18 @@ function parseArguments(args) {
 async function main() {
     const options = parseArguments(process.argv.slice(2));
     const root = resolve(options.root);
-    const buildInfo = await createBuildInfo({ ...options, root });
-    if (options.writeManifest || options.manifest) {
+    let buildInfo;
+    try {
+        buildInfo = await createBuildInfo({ ...options, root });
+    } catch (error) {
+        // An archive may not have Git metadata. Only the local launcher may continue without
+        // an identity; do not let an old generated manifest enable strict CDN accidentally.
+        if (!options.localDev || options.githubOutput || options.manifest || options.writeManifest) throw error;
+        await rm(join(root, 'frontend-dist', MANIFEST_NAME), { force: true });
+        console.warn('Local build identity unavailable; strict CDN is disabled.');
+        return;
+    }
+    if (options.localDev || options.writeManifest || options.manifest) {
         const manifestPath = resolve(root, options.manifest || join('frontend-dist', MANIFEST_NAME));
         await writeBuildManifest(manifestPath, buildInfo);
     }
