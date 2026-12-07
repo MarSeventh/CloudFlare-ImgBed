@@ -378,6 +378,51 @@ describe('frontend asset CDN', () => {
         assert.deepEqual(calls, []);
     });
 
+    it('supports local-only ASSET_CDN_DEV_BASE offline for testing unpublished frontend builds', async () => {
+        Object.assign(env, { SANYUE_LOCAL_PAGES_DEV: '1', ASSET_CDN_DEV_BASE: 'http://127.0.0.1:9000/' });
+        local = null;
+        online = false;
+
+        const option = await setting(await admin());
+        assert.deepEqual([option.value, option.fixed], [false, false]);
+        assert.match(option.tooltip, /http:\/\/127\.0\.0\.1:9000/);
+        assert.equal(await resolveAssetCdnConfig(ctx('/')), null);
+        assert.equal((await toggle(true)).status, 200);
+        assert.deepEqual(calls, []);
+
+        const jsdelivrHtml = await (await renderSpa('/')).text();
+        assert.deepEqual(extractInjectedCdn(jsdelivrHtml), {
+            base: 'http://127.0.0.1:9000',
+            images: true,
+        });
+
+        // Provider image support flag still takes effect in local-base mode so ZStatic can be tested locally.
+        assert.equal((await select('zstatic')).status, 200);
+        const zstaticHtml = await (await renderSpa('/dashboard')).text();
+        assert.deepEqual(extractInjectedCdn(zstaticHtml), {
+            base: 'http://127.0.0.1:9000',
+            images: false,
+        });
+
+        // Removing ASSET_CDN_DEV_BASE or running outside local Pages dev must never honor the local-base pin.
+        for (const [nodeEnv, runtime, marker, devBase] of [
+            ['production', undefined, '1', 'http://127.0.0.1:9000'],
+            ['development', 'worker', '1', 'http://127.0.0.1:9000'],
+            ['development', 'node', '1', 'http://127.0.0.1:9000'],
+            ['development', undefined, undefined, 'http://127.0.0.1:9000'],
+            ['development', undefined, '1', ''],
+            ['development', undefined, '1', 'javascript:alert(1)'],
+            ['development', undefined, '1', 'http://127.0.0.1:9000/?q=1'],
+        ]) {
+            process.env.NODE_ENV = nodeEnv;
+            data.serverRuntime = runtime;
+            env.SANYUE_LOCAL_PAGES_DEV = marker;
+            env.ASSET_CDN_DEV_BASE = devBase;
+            assert.equal(await resolveAssetCdnConfig(ctx('/')), null);
+        }
+        assert.deepEqual(calls, []);
+    });
+
     it('never injects into API, uploaded HTML files, static HTML, non-marker HTML, HEAD or POST responses', async () => {
         assert.equal((await admin({ config: [], assetCdnPin: { mode: 'strict', build: b } })).status, 200);
         assert.equal(JSON.parse(await db.get(key)).assetCdnPin, undefined);

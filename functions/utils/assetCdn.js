@@ -99,11 +99,41 @@ async function localBuild(context) {
     }
 }
 
-function assetCdnMode(context) {
+function isLocalPagesDev(context) {
     // Wrangler substitutes NODE_ENV at bundle time. Only the local Pages dev launcher supplies
-    // the second binding; neither production env vars nor a localhost Host header enable preview.
-    return process.env.NODE_ENV === 'development' && !context.data?.serverRuntime
-        && context.env.SANYUE_LOCAL_PAGES_DEV === '1' && context.env.ASSET_CDN_DEV_MODE === 'preview'
+    // the second binding; neither production env vars nor a localhost Host header enable dev modes.
+    return process.env.NODE_ENV === 'development'
+        && !context.data?.serverRuntime
+        && context.env.SANYUE_LOCAL_PAGES_DEV === '1';
+}
+
+function localDevCdnBase(context) {
+    if (!isLocalPagesDev(context)) {
+        return null;
+    }
+    const raw = typeof context.env.ASSET_CDN_DEV_BASE === 'string'
+        ? context.env.ASSET_CDN_DEV_BASE.trim()
+        : '';
+    if (!raw) {
+        return null;
+    }
+    try {
+        const parsed = new URL(raw);
+        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+            || parsed.username || parsed.password || parsed.search || parsed.hash) {
+            return null;
+        }
+        return parsed.href.replace(/\/+$/, '');
+    } catch {
+        return null;
+    }
+}
+
+function assetCdnMode(context) {
+    if (localDevCdnBase(context)) {
+        return 'local-base';
+    }
+    return isLocalPagesDev(context) && context.env.ASSET_CDN_DEV_MODE === 'preview'
         ? 'preview' : 'strict';
 }
 
@@ -139,6 +169,15 @@ async function activePin(context, pin, mode) {
 // Called by the authenticated settings route, not by public userConfig. A preview GET must not resolve the tag.
 export async function assetCdnAvailability(context, pin, enabling = false) {
     const mode = assetCdnMode(context);
+    if (mode === 'local-base') {
+        const devBase = localDevCdnBase(context);
+        return {
+            mode,
+            devBase,
+            enabled: pin?.mode === 'local-base',
+            available: Boolean(devBase),
+        };
+    }
     const active = await activePin(context, pin, mode);
     if (active) {
         return { mode, build: active, enabled: true, available: true };
@@ -161,9 +200,19 @@ export async function assetCdnAvailability(context, pin, enabling = false) {
     return { mode, enabled: false, available: false };
 }
 
-export function assetCdnSettings({ mode, enabled, available }, providerId = defaultProvider) {
+export function assetCdnSettings({ mode, devBase, enabled, available }, providerId = defaultProvider) {
     const common = { category: '全局设置', category_en: 'Global Settings', fixed: !available };
     const validProvider = isAssetCdnProvider(providerId);
+    const toggleTooltip = mode === 'local-base'
+        ? `本地模拟 CDN：开启并保存后前端直连本地调试地址（${devBase}），用于联调未发布的前端产物；关闭该端口可验证自动回退。`
+        : mode === 'preview'
+            ? '本地预览：开启并保存时锁定最新发布的官方 CDN 资源；页面 HTML 使用当前部署，静态资源由前端直连 CDN 并在失败时自动回退本站。'
+            : '仅当本次部署与官方已发布构建完全匹配时可开启；开启后前端直连 CDN 加载静态资源，失败时自动回退本站。';
+    const toggleTooltipEn = mode === 'local-base'
+        ? `Local mock CDN: enabling and saving serves frontend assets directly from ${devBase} for testing unpublished builds; stop that server to test automatic fallback.`
+        : mode === 'preview'
+            ? 'Local preview: enabling and saving pins the latest official release for CDN assets. The entry HTML comes from this deployment, and static assets fall back to this site on load failure.'
+            : 'Requires a matching official build. Frontend loads static assets directly from the selected CDN and falls back to this site on failure.';
     return [{
         ...common,
         id: 'assetCdn',
@@ -172,12 +221,8 @@ export function assetCdnSettings({ mode, enabled, available }, providerId = defa
         label_en: 'Frontend asset CDN',
         default: false,
         value: enabled && validProvider,
-        tooltip: mode === 'preview'
-            ? '本地预览：开启并保存时锁定最新发布的官方 CDN 资源；页面 HTML 使用当前部署，静态资源由前端直连 CDN 并在失败时自动回退本站。'
-            : '仅当本次部署与官方已发布构建完全匹配时可开启；开启后前端直连 CDN 加载静态资源，失败时自动回退本站。',
-        tooltip_en: mode === 'preview'
-            ? 'Local preview: enabling and saving pins the latest official release for CDN assets. The entry HTML comes from this deployment, and static assets fall back to this site on load failure.'
-            : 'Requires a matching official build. Frontend loads static assets directly from the selected CDN and falls back to this site on failure.',
+        tooltip: toggleTooltip,
+        tooltip_en: toggleTooltipEn,
     }, {
         ...common,
         id: 'assetCdnProvider',
@@ -206,7 +251,18 @@ export async function resolveAssetCdnConfig(context) {
             return null;
         }
         const provider = providers[assetCdnProvider];
-        const build = await activePin(context, assetCdnPin, assetCdnMode(context));
+        const mode = assetCdnMode(context);
+        if (mode === 'local-base') {
+            const devBase = localDevCdnBase(context);
+            if (!devBase || assetCdnPin?.mode !== 'local-base') {
+                return null;
+            }
+            return {
+                base: devBase,
+                images: provider.supportsImages !== false,
+            };
+        }
+        const build = await activePin(context, assetCdnPin, mode);
         if (!build) {
             return null;
         }
