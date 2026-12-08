@@ -57,6 +57,7 @@ import * as uploadHuggingfaceGetUploadUrl from '../../functions/upload/huggingfa
 import * as apiChannels from '../../functions/api/channels.js';
 import * as apiDirectoryTree from '../../functions/api/directoryTree.js';
 import * as apiFetchRes from '../../functions/api/fetchRes.js';
+import * as apiMcp from '../../functions/api/mcp.js';
 import * as apiUserConfig from '../../functions/api/userConfig.js';
 import * as random_index from '../../functions/random/index.js';
 import * as upload_index from '../../functions/upload/index.js';
@@ -118,6 +119,7 @@ const routes = [
     { path: '/api/channels', module: apiChannels, middlewares: [mw_root, mw_api] },
     { path: '/api/directoryTree', module: apiDirectoryTree, middlewares: [mw_root, mw_api] },
     { path: '/api/fetchRes', module: apiFetchRes, middlewares: [mw_root, mw_api] },
+    { path: '/api/mcp', module: apiMcp, middlewares: [mw_root, mw_api] },
     { path: '/api/userConfig', module: apiUserConfig, middlewares: [mw_root, mw_api] },
     { path: '/random', module: random_index, middlewares: [mw_root, mw_random] },
     { path: '/upload', module: upload_index, middlewares: [mw_root, mw_upload] },
