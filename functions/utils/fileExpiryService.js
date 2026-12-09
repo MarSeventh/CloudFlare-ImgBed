@@ -16,7 +16,7 @@
 import { getDatabase } from './databaseAdapter.js';
 import { fetchOthersConfig, fetchUploadConfig } from './sysConfig.js';
 import { batchRemoveFilesFromIndex } from './indexManager.js';
-import { deleteStoredFile } from '../api/manage/delete/[[path]].js';
+import { countStorageDeleteRequests, deleteStoredFile } from '../api/manage/delete/[[path]].js';
 import {
     EXPIRY_MARKER_PREFIX, resolveExpiresAt, getExpiresAt, buildExpiryMarkerKey, parseExpiryMarkerKey, isMissingRecord
 } from './fileExpiryHelpers.js';
@@ -90,12 +90,16 @@ export async function trackFileExpiry(db, fileId, metadata) {
  * 付费计划可通过环境变量 EXPIRY_CLEANUP_SUBREQUESTS 调大
  */
 export function getCleanupBatchSize(env, usingMarkers) {
+    const perFile = usingMarkers ? SUBREQUESTS_PER_FILE_KV : SUBREQUESTS_PER_FILE;
+    return Math.max(1, Math.floor((getSubrequestBudget(env) - FIXED_SUBREQUESTS) / perFile));
+}
+
+// Manual deletion also limits Discord delete requests by this allowance, so it is exported
+export function getSubrequestBudget(env) {
     const configured = Number(env.EXPIRY_CLEANUP_SUBREQUESTS);
-    const budget = Number.isFinite(configured) && configured > FIXED_SUBREQUESTS
+    return Number.isFinite(configured) && configured > FIXED_SUBREQUESTS
         ? configured
         : DEFAULT_SUBREQUEST_BUDGET;
-    const perFile = usingMarkers ? SUBREQUESTS_PER_FILE_KV : SUBREQUESTS_PER_FILE;
-    return Math.max(1, Math.floor((budget - FIXED_SUBREQUESTS) / perFile));
 }
 
 async function listDueFiles(db, cutoff, limit) {
@@ -236,11 +240,36 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
         return { deleted: 0, failed: failed + targets.length, hasMore };
     }
 
+    // A batch is estimated at one storage request per file; a Discord chunked file needs one per chunk, and rate-limit
+    // retries send more. Each file's Discord deletion uses at most the one request reserved for it plus what's left of the
+    // batch's allowance; when a chunked file doesn't fit, send nothing, retry later, and handle the following files as usual.
+    // Entry points that pass limit (Docker) have no subrequest limit, so no limit is applied
+    const perFile = usingMarkers ? SUBREQUESTS_PER_FILE_KV : SUBREQUESTS_PER_FILE;
+    let spareRequests = limit === undefined
+        ? Math.max(0, getSubrequestBudget(env) - FIXED_SUBREQUESTS - due.length * perFile)
+        : Infinity;
+
     let deleted = 0;
     for (const target of targets) {
+        let requestBudget;
+        if (target.record && spareRequests !== Infinity) {
+            if (countStorageDeleteRequests(target.record) - 1 > spareRequests) {
+                console.warn(`Expired file ${target.fileId} needs more storage requests than this cleanup has left, retrying later`);
+                failed++;
+                await deferRetry(db, target, now);
+                continue;
+            }
+            requestBudget = { remaining: spareRequests };
+        }
         try {
             if (target.record) {
-                if (!await deleteStoredFile(env, target.fileId, target.record)) {
+                const storageDeleted = await deleteStoredFile(env, target.fileId, target.record, { requestBudget });
+                if (requestBudget) {
+                    // When a file actually used more than its reserved one request, take the extra from what's left
+                    // (unused chunk reservations were given back)
+                    spareRequests = requestBudget.remaining;
+                }
+                if (!storageDeleted) {
                     throw new Error('storage channel reported a failed deletion');
                 }
                 if (!await deleteRecordIfUnchanged(db, target)) {

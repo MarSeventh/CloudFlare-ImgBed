@@ -461,6 +461,102 @@ describe('file expiry', () => {
                 assert.deepEqual(purges, []);
             });
 
+            describe('Discord chunked files and the request budget', () => {
+                const chunkList = (first, count) => JSON.stringify(Array.from({ length: count }, (_, index) => ({ index, messageId: `${first + index}` })));
+                let previousFetch;
+                afterEach(() => { globalThis.fetch = previousFetch; });
+
+                // Real deletion route and Discord client; Discord HTTP answers 204 unless replies names the message
+                async function discordCleanup(db, budget, replies = {}) {
+                    const { DiscordAPI } = await import('../functions/utils/storage/discordAPI.js');
+                    const objects = new Map();
+                    const deletion = await loadFunction('functions/api/manage/delete/[[path]].js', {
+                        getDatabase: () => db, DiscordAPI,
+                        resolveDiscordCredentials: async (db, env, metadata) => ({ botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId }),
+                    });
+                    const env = { ...r2(objects), ...(budget && { EXPIRY_CLEANUP_SUBREQUESTS: String(budget) }) };
+                    const loaded = await loadCleanup(db, env, {
+                        deleteStoredFile: deletion.deleteStoredFile, countStorageDeleteRequests: deletion.countStorageDeleteRequests,
+                    });
+                    const requests = [];
+                    previousFetch = globalThis.fetch;
+                    globalThis.fetch = async (url) => {
+                        const messageId = new URL(url).pathname.split('/').pop();
+                        requests.push(messageId);
+                        const [status, body] = replies[messageId]?.shift() ?? [204];
+                        return new Response(body && JSON.stringify(body), { status });
+                    };
+                    return { ...loaded, requests };
+                }
+
+                async function seedR2(db, ...ids) {
+                    for (const [id, expiresAt] of ids) {
+                        await db.put(id, '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: expiresAt } });
+                    }
+                }
+
+                it('keeps ordinary files deletable when the configured budget is below one batch share', async () => {
+                    const { db } = await sqliteDatabase();
+                    await seedR2(db, ['photo.png', NOW - HOUR]);
+                    await db.put('message.png', '', { metadata: { Channel: 'Discord', DiscordMessageId: '900', ExpiresAt: NOW - HOUR } });
+                    const { service, context, requests } = await discordCleanup(db, 4);
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: true });
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: true });
+                    assert.deepEqual(requests, ['900']);
+                    assert.equal(await db.getWithMetadata('photo.png'), null);
+                    assert.equal(await db.getWithMetadata('message.png'), null);
+                });
+
+                it('defers a chunked file that does not fit without calling Discord and still deletes the later files', async () => {
+                    const { db } = await sqliteDatabase();
+                    // Budget 15 leaves 12 after the fixed cost: four due files at 3 each and no spare requests
+                    await db.put('huge.png', chunkList(1000, 20), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 20, ExpiresAt: NOW - 4 * HOUR } });
+                    await seedR2(db, ['b.png', NOW - 3 * HOUR], ['c.png', NOW - 2 * HOUR], ['d.png', NOW - HOUR]);
+                    const { service, context, requests } = await discordCleanup(db, 15);
+
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 3, failed: 1, hasMore: true });
+                    assert.deepEqual(requests, []);
+                    assert.notEqual(await db.getWithMetadata('huge.png'), null);
+                    for (const id of ['b.png', 'c.png', 'd.png']) assert.equal(await db.getWithMetadata(id), null);
+                });
+
+                it('counts rate-limit retries against the spare budget so later files keep their share', async () => {
+                    const { db } = await sqliteDatabase();
+                    // Three due files leave 3 spare requests: the chunked file may send at most 1 + 3, and retries
+                    // cannot use the request held for its last message, so it stops after one retry of 1001
+                    await db.put('big.png', chunkList(1000, 3), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 3, ExpiresAt: NOW - 3 * HOUR } });
+                    await seedR2(db, ['c.png', NOW - 2 * HOUR], ['e.png', NOW - HOUR]);
+                    const limited = () => [429, { retry_after: 0 }];
+                    const { service, context, requests } = await discordCleanup(db, 15, {
+                        1000: [limited(), [204]], 1001: [limited(), limited(), limited()],
+                    });
+
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 2, failed: 1, hasMore: false });
+                    assert.deepEqual(requests, ['1000', '1000', '1001']);
+                    assert.notEqual(await db.getWithMetadata('big.png'), null);
+                    assert.equal(await db.getWithMetadata('c.png'), null);
+                    assert.equal(await db.getWithMetadata('e.png'), null);
+                });
+
+                it('defers a chunked file that cannot fit the budget without calling Discord', async () => {
+                    const { db } = await sqliteDatabase();
+                    await db.put('huge.png', chunkList(1000, 20), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 20, ExpiresAt: NOW - HOUR } });
+                    const { service, context, requests } = await discordCleanup(db, 15);
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 0, failed: 1, hasMore: false });
+                    assert.deepEqual(requests, []);
+                    assert.notEqual(await db.getWithMetadata('huge.png'), null);
+                });
+
+                it('does not limit chunk messages when the caller sets the batch size (Docker)', async () => {
+                    const { db } = await sqliteDatabase();
+                    await db.put('huge.png', chunkList(1000, 60), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 60, ExpiresAt: NOW - HOUR } });
+                    const { service, context, requests } = await discordCleanup(db);
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW, limit: 100 }), { deleted: 1, failed: 0, hasMore: false });
+                    assert.equal(requests.length, 60);
+                    assert.equal(await db.getWithMetadata('huge.png'), null);
+                });
+            });
+
             it('waits out the grace period after expiry before deleting', async () => {
                 const { db } = await sqliteDatabase();
                 const objects = new Map([['recent.png', 'content']]);

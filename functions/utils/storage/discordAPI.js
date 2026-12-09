@@ -1,3 +1,8 @@
+// How many times a rate-limited message delete is retried and the longest acceptable wait (seconds);
+// chunked files delete several messages in a row
+const DELETE_RATE_LIMIT_RETRIES = 2;
+const MAX_DELETE_RETRY_AFTER_SECONDS = 5;
+
 /**
  * Discord API 封装类
  * 用于上传文件到 Discord 频道并获取文件
@@ -165,14 +170,36 @@ export class DiscordAPI {
      * 删除消息（用于删除文件）
      * @param {string} channelId - 频道 ID
      * @param {string} messageId - 消息 ID
+     * @param {{remaining: number}} [requestBudget] - optional allowance for rate-limit retries: the caller counts the
+     *   first request, each retry takes one, and when it runs out there are no more retries and it counts as a failure
      * @returns {Promise<boolean>} 是否删除成功
      */
-    async deleteMessage(channelId, messageId) {
+    async deleteMessage(channelId, messageId, requestBudget) {
         try {
-            const response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
-                method: 'DELETE',
-                headers: this.defaultHeaders
-            });
+            let response;
+            for (let attempt = 0; ; attempt++) {
+                if (requestBudget && attempt > 0) {
+                    if (requestBudget.remaining <= 0) return false;
+                    requestBudget.remaining--;
+                }
+                response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
+                    method: 'DELETE',
+                    headers: this.defaultHeaders
+                });
+                // When rate-limited, wait Discord's retry_after (seconds) and retry; with no valid wait, too long a wait,
+                // or no retries left, count as a failure
+                if (response.status !== 429 || attempt >= DELETE_RATE_LIMIT_RETRIES) break;
+                const limit = await response.clone().json().catch(() => null);
+                // Accept only a numeric retry_after in the body or a non-empty numeric Retry-After header;
+                // other values (booleans, strings etc.) aren't retried
+                const bodyDelay = limit?.retry_after;
+                const headerDelay = response.headers.get('Retry-After')?.trim();
+                const retryAfter = bodyDelay !== undefined && bodyDelay !== null
+                    ? (typeof bodyDelay === 'number' ? bodyDelay : NaN)
+                    : (headerDelay ? Number(headerDelay) : NaN);
+                if (!(retryAfter >= 0 && retryAfter <= MAX_DELETE_RETRY_AFTER_SECONDS)) break;
+                await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
+            }
 
             // Discord 删除成功返回 204 No Content
             if (response.status === 204 || response.ok) {
