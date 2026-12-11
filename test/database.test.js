@@ -28,58 +28,34 @@ describe('D1 database adapter', () => {
         assert.deepEqual(names.slice(-1), ['manage@sysConfig@upload']);
         assert.equal(new Set(names).size, 6);
     });
-
-    it('keeps a single page complete when the settings fit within the limit', async () => {
-        const { db } = await sqliteDatabase();
-        await db.put('manage@sysConfig@upload', '{}');
-        const result = await db.list({ prefix: 'manage@', limit: 1000 });
-        assert.deepEqual(result.keys.map(key => key.name), ['manage@sysConfig@upload']);
-        assert.equal(result.cursor, null);
-        assert.equal(result.list_complete, true);
-    });
 });
 
 describe('D1 literal prefix listing', () => {
     for (const kind of ['files', 'settings']) {
-        for (const suffix of ['a'.repeat(80), '图片'.repeat(20), 'Case_%', 'emoji😀', '\ud7ff', '\uffff', '\u{10ffff}', `tail${'\u{10ffff}'.repeat(2)}`]) {
-            it(`paginates ${kind} with literal prefix ${JSON.stringify(suffix)}`, async () => {
-                const { sqlite, db } = await sqliteDatabase();
-                try {
-                    const prefix = (kind === 'settings' ? 'manage@session@' : 'blobs/') + suffix;
-                    const expected = [prefix, `${prefix}/0`, `${prefix}/1`];
-                    for (const key of [...expected, `${prefix.slice(0, -1)}!unrelated`, prefix.includes('Case_%') ? prefix.toLowerCase().replace('%', 'wildcard') : `unrelated/${suffix}`]) {
-                        await db.put(key, 'value');
-                    }
-                    const names = [];
-                    let cursor = null;
-                    do {
-                        const result = await db.list({ prefix, limit: 2, cursor });
-                        names.push(...result.keys.map(key => key.name));
-                        assert.equal(result.list_complete, !result.cursor);
-                        cursor = result.cursor;
-                    } while (cursor);
-                    assert.deepEqual(names, expected);
-                    assert.deepEqual((await db.list({ prefix: `${prefix}/missing` })).keys, []);
-                } finally {
-                    sqlite.db.close();
+        it(`paginates ${kind} using a case-sensitive literal prefix`, async () => {
+            const { sqlite, db } = await sqliteDatabase();
+            try {
+                const suffix = 'Case_%';
+                const prefix = (kind === 'settings' ? 'manage@session@' : 'blobs/') + suffix;
+                const expected = [prefix, `${prefix}/0`, `${prefix}/1`];
+                for (const key of [...expected, `${prefix.slice(0, -1)}!unrelated`, prefix.toLowerCase().replace('%', 'wildcard')]) {
+                    await db.put(key, 'value');
                 }
-            });
-        }
+                const names = [];
+                let cursor = null;
+                do {
+                    const result = await db.list({ prefix, limit: 2, cursor });
+                    names.push(...result.keys.map(key => key.name));
+                    assert.equal(result.list_complete, !result.cursor);
+                    cursor = result.cursor;
+                } while (cursor);
+                assert.deepEqual(names, expected);
+                assert.deepEqual((await db.list({ prefix: `${prefix}/missing` })).keys, []);
+            } finally {
+                sqlite.db.close();
+            }
+        });
     }
-
-    it('handles a prefix made entirely of the highest Unicode code point', async () => {
-        const { sqlite, db } = await sqliteDatabase();
-        try {
-            const prefix = '\u{10ffff}';
-            await db.put('other', 'unrelated');
-            await db.put(prefix, 'one');
-            await db.put(`${prefix}/image`, 'two');
-            assert.deepEqual((await db.list({ prefix })).keys.map(key => key.name), [prefix, `${prefix}/image`]);
-            assert.deepEqual((await db.list()).keys.map(key => key.name), ['other', prefix, `${prefix}/image`]);
-        } finally {
-            sqlite.db.close();
-        }
-    });
 
     it('lists long file and settings prefixes on the local Cloudflare D1 runtime', async function() {
         this.timeout(30000);

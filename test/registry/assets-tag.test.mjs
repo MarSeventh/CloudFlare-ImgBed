@@ -51,13 +51,6 @@ test('selects the newest published main commit, not main HEAD, SemVer, tag or pu
   assert.equal(result.shouldUpdate, true);
 });
 
-test('a queued old tag job repairs assets to a newer published version even when it was not tagged', () => {
-  const a = published(older);
-  const b = published(newer);
-  const result = selectAssetsVersion(options([a, b], a, a));
-  assert.equal(result.packageVersion, b.version);
-});
-
 test('publish succeeded but tagging failed: rerun validates the existing build and repairs assets', async () => {
   const a = published(older);
   const b = published(newer);

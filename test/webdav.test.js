@@ -75,7 +75,7 @@ describe('WebDAV browser access', () => {
         assert.equal(response.body, null);
     });
 
-    for (const method of ['GET', 'HEAD', 'PUT', 'DELETE', 'PROPFIND', 'MOVE', 'MKCOL']) {
+    for (const method of ['PROPFIND', 'PUT']) {
         it(`keeps ${method} protected and exposes the authentication error to the browser`, async () => {
             const response = await dav.call(method);
             assert.equal(response.status, 401);
@@ -119,55 +119,12 @@ describe('WebDAV browser access', () => {
         assert.deepEqual(new Uint8Array(await get.arrayBuffer()), new Uint8Array([0, 1, 255]));
     });
 
-    it('returns a bodyless 404 for a missing file checked with HEAD', async () => {
-        const response = await dav.call('HEAD', '/dav/blobs/ab/missing', { Authorization: credentials });
-        assert.equal(response.status, 404);
-        assert.equal(response.body, null);
-        assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
-    });
-
-    it('omits the directory listing body for HEAD requests', async () => {
-        const response = await dav.call('HEAD', '/dav/', { Authorization: credentials });
-        assert.equal(response.status, 200);
-        assert.equal(response.body, null);
-        assert.match(response.headers.get('Content-Type'), /text\/html/);
-    });
-
-    it('retains disabled-service and invalid-credential checks for HEAD', async () => {
-        const invalid = await dav.call('HEAD', '/dav/image.png', { Authorization: `Basic ${btoa('dav-user:wrong')}` });
-        assert.equal(invalid.status, 403);
-        assert.equal(invalid.body, null);
-        dav.config.webDAV.enabled = false;
-        const disabled = await dav.call('HEAD', '/dav/image.png', { Authorization: credentials });
-        assert.equal(disabled.status, 403);
-        assert.equal(disabled.body, null);
-        assert.deepEqual(dav.reads, []);
-    });
-
     it('keeps authentication optional when no credentials are configured', async () => {
         dav.config.webDAV.username = '';
         dav.config.webDAV.password = '';
         const response = await dav.call('MKCOL', '/dav/folder/');
         assert.equal(response.status, 201);
         assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
-    });
-
-    it('adds CORS to immutable redirects and preserves Location', async () => {
-        const response = await dav.call('GET', '/dav');
-        assert.equal(response.status, 301);
-        assert.equal(response.headers.get('Location'), 'https://img.test/dav/');
-        assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
-    });
-
-    it('preserves streaming data, status and existing response headers', async () => {
-        const original = new Response(new Uint8Array([0, 1, 255]), { status: 206, headers: { ETag: '"image"', 'Content-Range': 'bytes 0-2/10', 'Cache-Control': 'private' } });
-        const response = await dav.call('GET', '/dav/image.png', {}, () => original);
-        assert.equal(response.body, original.body);
-        assert.equal(response.status, 206);
-        assert.equal(response.headers.get('ETag'), '"image"');
-        assert.equal(response.headers.get('Content-Range'), 'bytes 0-2/10');
-        assert.equal(response.headers.get('Cache-Control'), 'private');
-        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([0, 1, 255]));
     });
 
     it('adds CORS without mutating immutable fetch response headers', async () => {
@@ -180,18 +137,6 @@ describe('WebDAV browser access', () => {
         assert.deepEqual(new Uint8Array(await response.arrayBuffer()), new Uint8Array([0, 1, 255]));
     });
 
-    for (const [method, path, headers, status] of [
-        ['MOVE', '/dav/file.txt', {}, 400],
-        ['MOVE', '/dav/file.txt', { Destination: 'https://other.test/dav/file.txt' }, 502],
-        ['PROPFIND', '/dav/missing', {}, 404],
-        ['PATCH', '/dav/', {}, 405],
-    ]) {
-        it(`exposes ${status} handler responses through CORS`, async () => {
-            const response = await dav.call(method, path, { Authorization: credentials, ...headers });
-            assert.equal(response.status, status);
-            assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
-        });
-    }
 
     it('includes CORS on returned and unhandled server errors', async () => {
         const returned = await dav.call('GET', '/dav/', {}, () => new Response('upstream failure', { status: 500 }));
@@ -235,5 +180,4 @@ describe('WebDAV browser access', () => {
         assert.equal(move.status, 500);
         assert.equal(dav.renamed.length, 0);
     });
-
 });

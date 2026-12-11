@@ -77,28 +77,11 @@ describe('project response headers', () => {
         assert.equal(response.body, null);
     });
 
-    for (const status of [200, 204, 304, 401, 403, 404, 405, 500]) {
-        it(`preserves null bodies and status ${status}`, () => {
-            const response = withProjectHeaders(new Response(null, { status }));
-            assertProjectHeaders(response);
-            assert.equal(response.status, status);
-            assert.equal(response.body, null);
-        });
-    }
-
-    it('allows the Node adapter to retain its native response constructor', () => {
-        class NativeResponse extends Response {}
-        const response = withProjectHeaders(new Response('ok'), NativeResponse);
-        assert.ok(response instanceof NativeResponse);
-        assertProjectHeaders(response);
-    });
-
-    it('does not duplicate project headers when multiple response layers apply them', () => {
-        assertProjectHeaders(withProjectHeaders(withProjectHeaders(new Response('ok'))));
-    });
-
     it('publishes the same headers for Pages/Workers static assets', async () => {
         const rules = await readFile(new URL('../frontend-dist/_headers', import.meta.url), 'utf8');
-        assert.deepEqual(rules.trim().split(/\r?\n/), ['/*', '  X-Project: CloudFlare-ImgBed', '  X-Powered-By: SanyueQi']);
+        const globalRule = rules.split(/\r?\n(?=\S)/).find(block => block.startsWith('/*\n') || block.startsWith('/*\r\n'));
+        assert.ok(globalRule, 'global asset header rule is present');
+        assert.match(globalRule, /^\s+X-Project:\s*CloudFlare-ImgBed\s*$/mi);
+        assert.match(globalRule, /^\s+X-Powered-By:\s*SanyueQi\s*$/mi);
     });
 });

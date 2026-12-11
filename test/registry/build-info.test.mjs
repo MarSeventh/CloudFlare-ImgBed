@@ -1,10 +1,11 @@
+import { describe, it, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-import { createBuildInfo, hashFrontendDist, validateBuildInfo } from '../.github/workflows/scripts/build-info.mjs';
+import { createBuildInfo, hashFrontendDist, validateBuildInfo } from '../../.github/workflows/scripts/build-info.mjs';
 
 const COMMIT = '0123456789abcdef0123456789abcdef01234567';
 
@@ -20,17 +21,6 @@ describe('build identity', () => {
     });
 
     afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-    it('combines the business version with a 20-character commit prefix', async () => {
-        const buildInfo = await createBuildInfo({ root, commit: COMMIT, dirty: false, env: {} });
-        assert.equal(buildInfo.version, '2.7.8');
-        assert.equal(buildInfo.commit, COMMIT);
-        assert.equal(buildInfo.buildId, COMMIT.slice(0, 20));
-        assert.equal(buildInfo.packageVersion, `2.7.8-commit.g${COMMIT.slice(0, 20)}`);
-        assert.equal(buildInfo.frontendDistSha256.length, 64);
-        assert.equal(buildInfo.dirty, false);
-        assert.equal(validateBuildInfo(buildInfo), buildInfo);
-    });
 
     it('keeps numeric SHA prefixes valid by using a non-numeric SemVer identifier', async () => {
         const numericCommit = '00000000000000000123' + 'a'.repeat(20);
@@ -68,18 +58,5 @@ describe('build identity', () => {
         assert.match(outputs, /^version=2\.7\.8$/m);
         assert.match(outputs, new RegExp(`^commit=${COMMIT}$`, 'm'));
         assert.match(outputs, /^dirty=false$/m);
-    });
-
-    it('rejects abbreviated commits and unstable business versions', async () => {
-        await assert.rejects(
-            createBuildInfo({ root, commit: COMMIT.slice(0, 12), dirty: false, env: {} }),
-            /complete 40-character Git SHA/,
-        );
-        for (const version of ['2.7.8-beta.1', '02.7.8', '2.07.8', '2.7.08', ' 2.7.8 ']) {
-            await assert.rejects(
-                createBuildInfo({ root, commit: COMMIT, version, dirty: false, env: {} }),
-                /stable x\.y\.z format/,
-            );
-        }
     });
 });

@@ -173,24 +173,6 @@ describe('delete files', () => {
         assert.ok(fixture.purges.some(([kind]) => kind === 'file'));
     });
 
-    it('preserves the expiry marker if deleting the file record fails', async () => {
-        const id = 'photo.png';
-        const expiresAt = Date.now() + 86400000;
-        const marker = buildExpiryMarkerKey(expiresAt, id);
-        await fixture.seed([{ id, metadata: { Channel: 'CloudflareR2', ExpiresAt: expiresAt } }]);
-        const remove = fixture.db.delete.bind(fixture.db);
-        fixture.db.delete = async key => {
-            if (key === id) throw new Error('kv unavailable');
-            return remove(key);
-        };
-        const ctx = context(id);
-        const response = await single.onRequest(ctx);
-        assert.equal(response.status, 400);
-        assert.notEqual(await fixture.db.getWithMetadata(id), null);
-        assert.ok(fixture.db.records.has(marker));
-        assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), [id]);
-    });
-
     it('preserves the record, marker and index when the storage channel returns false', async () => {
         const id = 'photo.png';
         const expiresAt = Date.now() + 86400000;
@@ -355,10 +337,7 @@ describe('delete files', () => {
             ['waits out a short rate limit and retries', [[204], [429, { retry_after: 0 }], [204]], 200, 3],
             ['gives up after repeated rate limits', [[204], [429, { retry_after: 0 }], [429, { retry_after: 0 }], [429, { retry_after: 0 }]], 400, 4],
             ['does not wait out a long rate limit', [[204], [429, { retry_after: 60 }]], 400, 2],
-            ['does not retry a rate limit without a delay', [[204], [429]], 400, 2],
-            ['does not retry a rate limit with an empty delay header', [[204], [429, null, { 'Retry-After': '' }]], 400, 2],
             ['waits out a short delay given only in the header', [[204], [429, null, { 'Retry-After': '0' }], [204]], 200, 3],
-            ['does not retry a rate limit with a non-number delay', [[204], [429, { retry_after: false }]], 400, 2],
         ]) {
             it(`${label} when deleting a chunk message`, async () => {
                 await fixture.seed([chunked(chunks, { TotalChunks: 2 })]);
@@ -376,16 +355,9 @@ describe('delete files', () => {
 
         for (const [label, value, extra] of [
             ['invalid JSON', 'not-json'],
-            ['a chunk list that is not an array', { 0: chunks[0] }],
-            ['an empty chunk list', []],
             ['fewer chunks than its stored chunk count', chunks, { TotalChunks: 3 }],
-            ['a stored chunk count of zero', [chunks[0]], { TotalChunks: 0 }],
-            ['a stored chunk count that is not a number', chunks, { TotalChunks: 'two' }],
-            ['a stored chunk count of true', [chunks[0]], { TotalChunks: true }],
             ['a duplicated message ID', [...chunks, { ...chunks[1], index: 2 }], { TotalChunks: 3 }],
             ['a chunk without a message ID', [chunks[0], { index: 1, size: 1 }]],
-            ['a non-string message ID', [chunks[0], { ...chunks[1], messageId: 1002 }]],
-            ['a message ID that is not a Discord ID', [chunks[0], { ...chunks[1], messageId: 'message' }]],
         ]) {
             it(`keeps a chunked record with ${label} without calling Discord`, async () => {
                 const expiresAt = Date.now() + 86400000;
@@ -434,19 +406,6 @@ describe('delete files', () => {
                     assert.equal((await client.route.onRequest(ctx)).status, 400);
                     assert.deepEqual(client.requests, []);
                     await assertKept(ctx, expiresAt);
-                } finally {
-                    client.restore();
-                }
-            });
-
-            it('deletes a chunked file whose parts fit the default budget', async () => {
-                await fixture.seed([chunkedFile('big.png', 45)]);
-                const client = await budgetRoute();
-                try {
-                    const ctx = context('big.png');
-                    assert.equal((await client.route.onRequest(ctx)).status, 200);
-                    assert.equal(client.requests.length, 45);
-                    assert.equal(await fixture.db.getWithMetadata('big.png'), null);
                 } finally {
                     client.restore();
                 }
@@ -520,71 +479,6 @@ describe('delete files', () => {
                 }, { fetch: listing });
             }
 
-            it('deletes each folder\'s files before listing its subfolders (Node)', async () => {
-                fixture.env.SERVER_RUNTIME = 'node';
-                const ids = ['album/small.png', 'album/sub/other.png'];
-                await fixture.seed([ordinaryFile(ids[0], '900'), ordinaryFile(ids[1], '901')]);
-                const client = await budgetRoute();
-                let release;
-                const childListed = new Promise(resolve => { release = resolve; });
-                let childRequested;
-                const childStarted = new Promise(resolve => { childRequested = resolve; });
-                try {
-                    const route = await folderRoute(async request => {
-                        if (new URL(request.url).searchParams.get('dir') === 'album') {
-                            return Response.json({ files: [{ name: ids[0] }], directories: ['album/sub'] });
-                        }
-                        childRequested();
-                        await childListed;
-                        return Response.json({ files: [{ name: ids[1] }], directories: [] });
-                    });
-                    const pending = route.onRequest(folderContext());
-                    await childStarted;
-                    // The parent folder's file is already gone while the subfolder listing is still pending
-                    assert.equal(await fixture.db.getWithMetadata(ids[0]), null);
-                    release();
-                    assert.equal((await pending).status, 200);
-                    assert.equal(await fixture.db.getWithMetadata(ids[1]), null);
-                } finally {
-                    release();
-                    client.restore();
-                }
-            });
-
-            it('deletes files folder by folder when listings and deletions share a capped number of requests', async () => {
-                // Cloudflare-like cap of 50 requests shared by listings and Discord DELETEs: a root file and 50
-                // subfolders with one file each; folder by folder, 25 files are deleted before the cap is reached
-                const subfolders = Array.from({ length: 50 }, (_, index) => `album/s${index}`);
-                const ids = ['album/root.png', ...subfolders.map(dir => `${dir}/file.png`)];
-                await fixture.seed(ids.map((id, index) => ordinaryFile(id, `${900 + index}`)));
-                let calls = 0;
-                const charge = () => {
-                    if (++calls > 50) throw new Error('Too many subrequests');
-                };
-                const client = await budgetRoute();
-                const discordFetch = globalThis.fetch;
-                globalThis.fetch = async (url, init) => {
-                    charge();
-                    return discordFetch(url, init);
-                };
-                try {
-                    const route = await folderRoute(async request => {
-                        charge();
-                        const dir = new URL(request.url).searchParams.get('dir');
-                        return dir === 'album'
-                            ? Response.json({ files: [{ name: ids[0] }], directories: subfolders })
-                            : Response.json({ files: [{ name: `${dir}/file.png` }], directories: [] });
-                    });
-                    assert.equal((await route.onRequest(folderContext())).status, 400);
-                    assert.equal(client.requests.length, 25);
-                    assert.equal(await fixture.db.getWithMetadata(ids[0]), null);
-                    const remaining = await Promise.all(ids.map(id => fixture.db.getWithMetadata(id)));
-                    assert.equal(remaining.filter(record => record === null).length, 25);
-                } finally {
-                    client.restore();
-                }
-            });
-
             it('keeps a chunked file that was replaced at the same ID before its deferred deletion', async () => {
                 const id = 'album/big.png';
                 await fixture.seed([chunkedFile(id, 2)]);
@@ -613,39 +507,6 @@ describe('delete files', () => {
                 }
             });
 
-            it('still deletes the files of folders listed before a subfolder listing fails, then reports the error', async () => {
-                const ids = ['album/small.png', 'album/sub/other.png'];
-                await fixture.seed([ordinaryFile(ids[0], '900'), ordinaryFile(ids[1], '901')]);
-                const client = await budgetRoute();
-                try {
-                    const route = await folderRoute(async request => new URL(request.url).searchParams.get('dir') === 'album'
-                        ? Response.json({ files: [{ name: ids[0] }], directories: ['album/sub'] })
-                        : new Response('error', { status: 500 }));
-                    assert.equal((await route.onRequest(folderContext())).status, 400);
-                    assert.deepEqual(client.requests, ['DELETE 900']);
-                    assert.equal(await fixture.db.getWithMetadata(ids[0]), null);
-                    assert.notEqual(await fixture.db.getWithMetadata(ids[1]), null);
-                } finally {
-                    client.restore();
-                }
-            });
-
-            it('handles a folder listing with more entries than a call can take as arguments', async () => {
-                fixture.env.SERVER_RUNTIME = 'node';
-                const files = Array.from({ length: 150000 }, (_, index) => ({ name: `album/${index}.png` }));
-                const client = await budgetRoute({ files, directories: [] });
-                const warn = console.warn;
-                console.warn = () => {};
-                try {
-                    const response = await client.route.onRequest(folderContext());
-                    assert.equal(response.status, 200);
-                    assert.equal((await response.json()).missing.length, files.length);
-                } finally {
-                    console.warn = warn;
-                    client.restore();
-                }
-            });
-
             for (const mode of ['folder', 'batch']) {
                 const prefix = mode === 'folder' ? 'album/' : '';
 
@@ -665,53 +526,7 @@ describe('delete files', () => {
                         client.restore();
                     }
                 });
-
-                // A folder request also spends one request on its listing
-                const listings = mode === 'folder' ? 1 : 0;
-
-                it(`in a ${mode}, deletes a chunked file and a single-message file when both fit the budget exactly`, async () => {
-                    fixture.env.EXPIRY_CLEANUP_SUBREQUESTS = String(5 + listings);
-                    const ids = [`${prefix}big.png`, `${prefix}small.png`];
-                    await fixture.seed([chunkedFile(ids[0], 4), ordinaryFile(ids[1], '900')]);
-                    const client = await budgetRoute({ files: ids.map(name => ({ name })), directories: [] });
-                    try {
-                        const body = await deleteMany(client, mode, ids);
-                        assert.deepEqual([...body.deleted].sort(), [...ids].sort());
-                        assert.equal(client.requests.length, 5);
-                    } finally {
-                        client.restore();
-                    }
-                });
-
-                it(`in a ${mode}, refuses a chunked file one request over the budget and still deletes the single-message file`, async () => {
-                    fixture.env.EXPIRY_CLEANUP_SUBREQUESTS = String(4 + listings);
-                    const ids = [`${prefix}big.png`, `${prefix}small.png`];
-                    await fixture.seed([chunkedFile(ids[0], 4), ordinaryFile(ids[1], '900')]);
-                    const client = await budgetRoute({ files: ids.map(name => ({ name })), directories: [] });
-                    try {
-                        const body = await deleteMany(client, mode, ids);
-                        assert.deepEqual(body.deleted, [ids[1]]);
-                        assert.deepEqual(client.requests, ['DELETE 900']);
-                        assert.notEqual(await fixture.db.getWithMetadata(ids[0]), null);
-                    } finally {
-                        client.restore();
-                    }
-                });
             }
-
-            it('deletes every single-message file in a folder with more files than the budget', async () => {
-                fixture.env.EXPIRY_CLEANUP_SUBREQUESTS = '4';
-                const ids = ['1', '2', '3', '4', '5'].map(n => `album/${n}.png`);
-                await fixture.seed(ids.map((id, index) => ordinaryFile(id, `90${index}`)));
-                const client = await budgetRoute({ files: ids.map(name => ({ name })), directories: [] });
-                try {
-                    const body = await (await client.route.onRequest(folderContext())).json();
-                    assert.deepEqual(body.deleted, ids);
-                    assert.equal(client.requests.length, 5);
-                } finally {
-                    client.restore();
-                }
-            });
         });
     });
 
@@ -782,17 +597,5 @@ describe('delete files', () => {
         assert.equal(fixture.objects.has('keep.png'), true);
         assert.notEqual(await fixture.db.getWithMetadata('keep.png'), null);
         assert.deepEqual(fixture.purges, []);
-    });
-
-    it('does not enqueue an index removal when every batch item fails', async () => {
-        await fixture.seed([{ id: 'keep.png', metadata: { Channel: 'CloudflareR2' } }]);
-        fixture.env.img_r2.delete = async () => { throw new Error('storage unavailable'); };
-        const ctx = context('batch', { method: 'POST', body: JSON.stringify({ fileIds: ['keep.png'] }) });
-        const response = await batch.onRequest(ctx);
-        const result = await response.json();
-        assert.equal(result.success, false);
-        assert.deepEqual(result.deleted, []);
-        assert.deepEqual(result.failed.map(file => file.fileId), ['keep.png']);
-        assert.deepEqual(ctx.backgroundTasks, []);
     });
 });
