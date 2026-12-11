@@ -179,7 +179,10 @@ async function serveFileContent(context, db, imgRecord, fileId, encodedFileName,
 
         try {
             const response = await fetch(imgRecord.metadata?.ExternalLink);
-            if (!response.ok) return response;
+            if (!response.ok) {
+                await response.body?.cancel();
+                return new Response('Error: Failed to fetch external image', { status: response.status });
+            }
 
             const headers = new Headers(response.headers);
             setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));

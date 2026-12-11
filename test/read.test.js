@@ -132,6 +132,28 @@ describe('read and list files', () => {
         }
     });
 
+    it('uses the MIME type sent to the browser for files without stored type metadata', async () => {
+        const route = await loadFunction('functions/file/[[path]].js', {
+            ...mocks, ...fileTools, ...imageTransform,
+            fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
+        });
+        await db.put('legacy', '', { metadata: { Channel: 'CloudflareR2' } });
+        for (const method of ['GET', 'HEAD']) {
+            for (const [type, disposition] of [['text/html; charset=utf-8', 'attachment'], ['image/png', 'inline']]) {
+                const ctx = context('https://test/file/legacy');
+                ctx.params = { path: 'legacy' };
+                ctx.request = new Request(ctx.url, { method });
+                const metadata = { size: 1, writeHttpMetadata(headers) { headers.set('Content-Type', type); } };
+                ctx.env.img_r2 = { head: async () => metadata, get: async () => ({ ...metadata, body: 'x' }) };
+                const response = await route.onRequest(ctx);
+                assert.equal(response.status, 200);
+                assert.equal(response.headers.get('Content-Type'), type);
+                assert.equal(response.headers.get('Content-Disposition').split(';')[0], disposition);
+                assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
+            }
+        }
+    });
+
     it('preserves GET/HEAD/Range response behavior and Content-Type parameters without historical inference', async () => {
         const route = await loadFunction('functions/file/[[path]].js', {
             ...mocks, ...fileTools, ...imageTransform,
