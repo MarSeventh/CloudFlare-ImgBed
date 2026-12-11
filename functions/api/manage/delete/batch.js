@@ -1,6 +1,6 @@
 import { batchRemoveFilesFromIndex } from '../../../utils/indexManager.js';
 import { mapConcurrent, normalizeBatchFileIds } from '../../../utils/deleteBatch.js';
-import { deleteFile } from './[[path]].js';
+import { createDeleteRequestBudget, deleteFile } from './[[path]].js';
 
 const MAX_BATCH_SIZE = 500;
 const DELETE_CONCURRENCY = 10;
@@ -24,10 +24,11 @@ export async function onRequest(context) {
             return jsonResponse({ success: false, error: 'fileIds is required' }, 400);
         }
         const url = new URL(context.request.url);
+        const requestBudget = createDeleteRequestBudget(context.env, fileIds.length);
         const results = await mapConcurrent(fileIds, DELETE_CONCURRENCY, async (fileId) => {
             try {
                 const cdnUrl = `${url.origin}/file/${fileId.split('/').map(encodeURIComponent).join('/')}`;
-                const result = await deleteFile(context.env, fileId, cdnUrl, url);
+                const result = await deleteFile(context.env, fileId, cdnUrl, url, { requestBudget });
                 const success = !!(result && result.deleted);
                 return { fileId, success, existed: !!(result && result.existed), error: success ? '' : 'Delete file failed' };
             } catch (err) {
