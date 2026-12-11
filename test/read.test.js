@@ -144,13 +144,16 @@ describe('read and list files', () => {
                 ctx.env.img_r2 = {};
                 ctx.request = new Request(ctx.url, { method, headers: range ? { Range: 'bytes=0-1' } : {} });
                 ctx.params = { path: 'photo.jpg' };
+                ctx.env.img_r2.head = async () => ({ size: 6, writeHttpMetadata() {} });
                 ctx.env.img_r2.get = async (id, options) => ({
                     body: new Response(range ? 'so' : 'source').body,
                     size: 6,
                     range: options?.range,
                     writeHttpMetadata(headers) { headers.set('Content-Type', 'application/octet-stream'); },
                 });
+                if (method === 'HEAD') ctx.env.img_r2.get = () => assert.fail('HEAD opened the file body');
                 const response = await route.onRequest(ctx);
+                if (method === 'HEAD') assert.equal(response.headers.get('Content-Length'), '6');
                 assert.equal(response.status, range ? 206 : 200);
                 assert.equal(response.headers.get('Content-Type'), expected);
                 assert.equal(await response.text(), method === 'HEAD' ? '' : range ? 'so' : 'source');

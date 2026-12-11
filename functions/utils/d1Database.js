@@ -8,6 +8,18 @@ class D1Database {
     }
 }
 
+// D1 的 LIKE 模式最多 50 字节；按 Unicode 码点计算前缀范围，保持字面匹配并使用主键索引。
+function getPrefixUpperBound(prefix) {
+    const chars = Array.from(prefix);
+    while (chars.length) {
+        const last = chars.pop().codePointAt(0);
+        if (last < 0x10ffff) {
+            return chars.join('') + String.fromCodePoint(last === 0xd7ff ? 0xe000 : last + 1);
+        }
+    }
+    return null;
+}
+
 // ==================== 文件操作 ====================
 
 /**
@@ -96,8 +108,13 @@ D1Database.prototype.listFiles = function(options) {
     var params = [];
     
     if (prefix) {
-        query += ' WHERE id LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE id >= ?';
+        params.push(prefix);
+        const upper = getPrefixUpperBound(prefix);
+        if (upper !== null) {
+            query += ' AND id < ?';
+            params.push(upper);
+        }
     }
     
     if (cursor) {
@@ -243,8 +260,13 @@ D1Database.prototype.listSettings = function(options) {
     var params = [];
 
     if (prefix) {
-        query += ' WHERE key LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE key >= ?';
+        params.push(prefix);
+        const upper = getPrefixUpperBound(prefix);
+        if (upper !== null) {
+            query += ' AND key < ?';
+            params.push(upper);
+        }
     }
 
     // 与 listFiles 一致返回 cursor，否则超过 limit 的键（如大量会话）会让后面的设置永远读不到

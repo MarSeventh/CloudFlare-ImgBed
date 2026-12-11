@@ -21,6 +21,7 @@ const objects = new Map();
 const env = {
     img_d1: sqlite,
     img_r2: {
+        async head(id) { return objects.has(id) ? { size: 1, writeHttpMetadata() {} } : null; },
         async get(id) { return objects.has(id) ? { body: new Response(objects.get(id)).body, size: 1, writeHttpMetadata() {} } : null; },
         async delete(id) { objects.delete(id); },
     },

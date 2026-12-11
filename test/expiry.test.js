@@ -236,7 +236,7 @@ describe('file expiry', () => {
         });
 
         function r2Env(reads = []) {
-            return { img_r2: { async get(id) { reads.push(id); return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } };
+            return { img_r2: { async head(id) { reads.push(id); return { size: 1, writeHttpMetadata() {} }; }, async get(id) { reads.push(id); return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } };
         }
 
         function request(id, { method = 'GET', headers = {}, env = r2Env() } = {}) {
@@ -316,7 +316,7 @@ describe('file expiry', () => {
         async function fetchFile(id, method = 'GET') {
             const context = createContext(`https://test/file/${id}`, {
                 method, params: { path: id },
-                env: { img_r2: { async get() { storageReads++; return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } },
+                env: { img_r2: { async head() { storageReads++; return { size: 1, writeHttpMetadata() {} }; }, async get() { storageReads++; return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } },
             });
             const ctx = { waitUntil: promise => tasks.push(promise) };
             const response = await maybeServeFromCache(context.request, ctx,

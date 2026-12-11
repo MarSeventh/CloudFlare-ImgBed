@@ -19,16 +19,21 @@ export class LocalR2Storage {
         return join(this.basePath, key);
     }
 
+    async head(key) {
+        const filePath = this._filePath(key);
+        if (!existsSync(filePath)) return null;
+        return { size: statSync(filePath).size, httpMetadata: {}, writeHttpMetadata() {} };
+    }
+
     /**
      * 获取文件（模拟 R2 的 get 方法）
      * 支持 Range 请求
      */
     async get(key, options) {
         const filePath = this._filePath(key);
-        if (!existsSync(filePath)) return null;
-
-        const stats = statSync(filePath);
-        const size = stats.size;
+        const metadata = await this.head(key);
+        if (!metadata) return null;
+        const { size } = metadata;
         let body;
         let range;
 
@@ -44,15 +49,7 @@ export class LocalR2Storage {
             body = Readable.toWeb(nodeStream);
         }
 
-        return {
-            body,
-            size,
-            range,
-            httpMetadata: {},
-            writeHttpMetadata(headers) {
-                // 本地存储不设置额外的 HTTP 元数据
-            }
-        };
+        return { ...metadata, body, range };
     }
 
     /**

@@ -489,18 +489,44 @@ export class HuggingFaceAPI {
             })
         ].join('\n');
 
-        const response = await fetch(url, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${this.token}`,
-                'Content-Type': 'application/x-ndjson'
-            },
-            body
-        });
+        for (let attempt = 0; ; attempt++) {
+            let response;
+            try {
+                response = await fetch(url, {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${this.token}`,
+                        'Content-Type': 'application/x-ndjson'
+                    },
+                    body
+                });
+            } catch (error) {
+                if (!(error instanceof TypeError) || attempt === 3) throw error;
+                await new Promise(resolve => setTimeout(resolve, 1000 * 2 ** attempt));
+                continue;
+            }
 
-        // 只有 EntryNotFound 表示文件已不存在，删除的目的已经达到（与 WebDAV 删除一致）；
-        // 仓库或分支不存在（RepoNotFound、RevisionNotFound）等其他 404 仍按失败处理
-        return response.ok || (response.status === 404 && response.headers.get('X-Error-Code') === 'EntryNotFound');
+            const status = response.status;
+            const errorCode = response.headers.get('X-Error-Code');
+            // 已经删除的对象可安全重试；仓库或分支不存在仍视为失败。
+            if (response.ok || (status === 404 && errorCode === 'EntryNotFound')) {
+                await response.body?.cancel();
+                return true;
+            }
+            const retryAfter = response.headers.get('Retry-After');
+            const reset = response.headers.get('RateLimit')?.match(/\bt=(\d+)/)?.[1];
+            await response.body?.cancel();
+            if (attempt === 3 || (status !== 409 && status !== 429 && status < 500)) {
+                console.warn('HuggingFace delete rejected:', status, errorCode || 'unknown');
+                return false;
+            }
+            const wait = retryAfter === null ? Number(reset) * 1000
+                : /^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000
+                    : Date.parse(retryAfter) - Date.now();
+            if (wait > 30000) return false;
+            const delay = Number.isFinite(wait) ? Math.max(1000, wait) : 1000 * 2 ** attempt;
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
     }
 
     /**
