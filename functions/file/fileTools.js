@@ -54,32 +54,17 @@ export const FILE_CACHE_CONTROL = {
     NO_STORE: 'private, no-store, max-age=0',
 };
 
-// 浏览器会直接渲染并执行脚本的活动内容类型，不能以内联方式返回
-const ACTIVE_CONTENT_TYPES = new Set([
-    'image/svg+xml',
-    'text/html',
-    'application/xhtml+xml',
-    'text/xml',
-    'application/xml',
-]);
-
-export function applyFileContentPolicy(headers) {
-    const type = (headers.get('Content-Type') || '').split(';')[0].trim().toLowerCase();
-    if (ACTIVE_CONTENT_TYPES.has(type)) {
-        const disposition = headers.get('Content-Disposition') || '';
-        const parameters = disposition.indexOf(';');
-        headers.set('Content-Disposition', 'attachment' + (parameters < 0 ? '' : disposition.slice(parameters)));
-    }
-    headers.set('X-Content-Type-Options', 'nosniff');
-}
-
+// 公共响应头设置函数
 export function setCommonHeaders(headers, encodedFileName, fileType, cacheControl = FILE_CACHE_CONTROL.PUBLIC) {
     headers.set('Content-Disposition', `inline; filename="${encodedFileName}"; filename*=UTF-8''${encodedFileName}`);
     headers.set('Access-Control-Allow-Origin', '*');
     headers.set('Accept-Ranges', 'bytes');
     headers.set('Vary', 'Range');
-    headers.set('Content-Type', fileType || headers.get('Content-Type') || 'application/octet-stream');
-    applyFileContentPolicy(headers);
+
+    if (fileType) {
+        headers.set('Content-Type', fileType);
+    }
+
     headers.set('Cache-Control', cacheControl || FILE_CACHE_CONTROL.PUBLIC);
 }
 
@@ -97,7 +82,6 @@ export function handleHeadRequest(headers, etag = null) {
     // 复制关键头部
     responseHeaders.set('Content-Length', headers.get('Content-Length') || '0');
     responseHeaders.set('Content-Type', headers.get('Content-Type') || 'application/octet-stream');
-    responseHeaders.set('X-Content-Type-Options', 'nosniff');
     responseHeaders.set('Content-Disposition', headers.get('Content-Disposition') || 'inline');
     responseHeaders.set('Access-Control-Allow-Origin', headers.get('Access-Control-Allow-Origin') || '*');
     responseHeaders.set('Accept-Ranges', headers.get('Accept-Ranges') || 'bytes');

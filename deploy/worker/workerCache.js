@@ -1,5 +1,3 @@
-import { applyFileContentPolicy } from '../../functions/file/fileTools.js';
-
 /**
  * Worker Cache：按业务代码返回的 Cache-Control 缓存完整 GET 响应
  * 由 generate-routes.js 生成的 Worker 入口引用；单独成模块便于测试实际缓存路径
@@ -99,11 +97,6 @@ export async function maybeServeFromCache(request, ctx, producer, isCachedServab
             console.warn('Failed to drop stale Worker cache entry:', error.message);
         }));
     } else if (cachedResponse) {
-        if (isCachedServable) {
-            const file = new Response(request.method === 'HEAD' ? null : cachedResponse.body, cachedResponse);
-            applyFileContentPolicy(file.headers);
-            return file;
-        }
         return request.method === 'HEAD'
             ? responseFromHeadCache(cachedResponse)
             : cachedResponse;

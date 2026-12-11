@@ -83,20 +83,6 @@ for (const method of ['GET', 'HEAD']) {
     assert.equal((await call('/file/photo.png', method)).status, 404, method);
 }
 
-// Existing cache entries must receive the same content policy as fresh file responses.
-await setFile('diagram.svg', { FileType: 'image/svg+xml' });
-const fresh = await call('/file/diagram.svg');
-assert.match(fresh.headers.get('Content-Disposition'), /^attachment;/);
-const legacy = entries.get('https://img.test/file/diagram.svg');
-legacy.headers.set('Content-Disposition', 'inline; filename="diagram.svg"');
-legacy.headers.delete('X-Content-Type-Options');
-for (const method of ['GET', 'HEAD']) {
-    const response = await call('/file/diagram.svg', method);
-    assert.equal(response.headers.get('Content-Disposition'), 'attachment; filename="diagram.svg"');
-    assert.equal(response.headers.get('X-Content-Type-Options'), 'nosniff');
-    assert.equal(await response.text(), method === 'HEAD' ? '' : 'x');
-}
-
 // Scheduled cleanup removes files past the grace period
 await setFile('old.png', { ExpiresAt: Date.now() - HOUR });
 const tasks = [];
