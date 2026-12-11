@@ -23,6 +23,26 @@ describe('fetchRes SSRF protection', () => {
         return mod.onRequest({ request, env, data: {} });
     }
 
+    it('applies the IPv4 policy to all representations of a mapped address', async () => {
+        const { isPrivateHostname } = await loadFunction('functions/api/fetchRes.js');
+        const cases = [
+            ['172.15.255.255', false],
+            ['172.16.0.0', true],
+            ['172.31.255.255', true],
+            ['172.32.0.0', false],
+            ['192.0.2.25', false],
+        ];
+        for (const [ipv4, blocked] of cases) {
+            const dotted = `::ffff:${ipv4}`;
+            const canonical = new URL(`http://[${dotted}]/`).hostname;
+            const expanded = canonical.slice(1, -1).replace('::ffff:', '0:0:0:0:0:FFFF:');
+            for (const address of [ipv4, dotted, canonical, expanded]) {
+                assert.equal(isPrivateHostname(address), blocked, address);
+            }
+        }
+        assert.equal(isPrivateHostname('2001:db8::1'), false);
+    });
+
     const table = {
         '192.168.0.1.nip.io': [{ address: '192.168.0.1', family: 4 }],
         '10.0.0.5.sslip.io': [{ address: '10.0.0.5', family: 4 }],

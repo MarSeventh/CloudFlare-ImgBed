@@ -55,7 +55,7 @@ function fetchTarget(url) {
  * @param {string} hostname - hostname or IP literal from a parsed URL
  * @returns {boolean}
  */
-function isPrivateHostname(hostname) {
+export function isPrivateHostname(hostname) {
     if (!hostname) return true;
     let h = hostname.toLowerCase();
     // Strip IPv6 brackets
@@ -87,12 +87,22 @@ function isPrivateHostname(hostname) {
 
     // IPv6 literal check (basic)
     if (h.includes(':')) {
+        // DNS results can use dotted, hexadecimal or expanded IPv6 notation.
+        try {
+            h = new URL(`http://[${h}]/`).hostname.slice(1, -1);
+        } catch {
+            return true;
+        }
         if (h === '::' || h === '::1') return true;
         if (h.startsWith('fe80:') || h.startsWith('fe80::')) return true;   // link-local
         if (h.startsWith('fc') || h.startsWith('fd')) return true;          // unique local fc00::/7
-        // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-        const mapped = h.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
-        if (mapped) return isPrivateHostname(mapped[1]);
+        const mapped = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+        if (mapped) {
+            const high = Number.parseInt(mapped[1], 16);
+            const low = Number.parseInt(mapped[2], 16);
+            const octets = [high >>> 8, high & 255, low >>> 8, low & 255];
+            return isPrivateHostname(octets.join('.'));
+        }
         return false;
     }
 
