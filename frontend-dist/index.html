@@ -14,7 +14,7 @@
         .catch(() => null);
       window.__siteEntryBootstrap = { config: cached.userConfig, configReady };
     })();</script><style>html.entry-loading { background: #f5f5f7; }
-    html.entry-loading.dark { background: #0f0f0f; color-scheme: dark; }</style><link rel="preload" href="/entry/entry-loader.c76da827.js" as="script"><link rel="icon" href="/static/media/logo.png"><link rel="apple-touch-icon" href="/static/media/logo.png"><link rel="mask-icon" href="/static/media/logo.png" color="#f4b400"><meta name="description" content="Sanyue ImgHub - A modern file hosting platform"><meta name="keywords" content="Sanyue, ImgHub, file hosting, image hosting, cloud storage"><meta name="author" content="SanyueQi"><title>Sanyue ImgHub</title><link rel="stylesheet" href="/entry/entry-loader.f41470d3.css"><script data-cfasync="false">(() => {
+    html.entry-loading.dark { background: #0f0f0f; color-scheme: dark; }</style><link rel="preload" href="/entry/entry-loader.17fdea90.js" as="script"><link rel="icon" href="/static/media/logo.png"><link rel="apple-touch-icon" href="/static/media/logo.png"><link rel="mask-icon" href="/static/media/logo.png" color="#f4b400"><meta name="description" content="Sanyue ImgHub - A modern file hosting platform"><meta name="keywords" content="Sanyue, ImgHub, file hosting, image hosting, cloud storage"><meta name="author" content="SanyueQi"><title>Sanyue ImgHub</title><link rel="stylesheet" href="/entry/entry-loader.8dac76d1.css"><script data-cfasync="false">(() => {
       const head = document.head;
       const rawCdn = window.__SANYUE_ASSET_CDN__;
       let cdnBase = rawCdn && typeof rawCdn.base === 'string' && /^https?:\/\//i.test(rawCdn.base.trim())
@@ -28,8 +28,20 @@
         }
       };
 
-      // 预加载标题字体，与 CSS 相对路径保持同源或同 CDN，避免重复下载。
+      // 字体声明必须属于本站文档：外链 CSS 中的 /fonts/ 仍会指向 CDN 域名。
+      // 浏览器会按 src 顺序在 404、跨域或解码失败后尝试本站，时钟字体仍按需加载。
       const fontPath = "/fonts/Pacifico-Regular.dc63ac94.woff2";
+      const clockFontPath = "/fonts/UnidreamLED.df04847a.ttf";
+      const fontFace = (family, path, format) => {
+        const urls = cdnBase ? [resolve(path), path] : [path];
+        const sources = urls.map(url => `url(${JSON.stringify(url)}) format('${format}')`);
+        return `@font-face{font-family:'${family}';src:${sources.join(',')};font-display:swap}`;
+      };
+      const fonts = document.createElement('style');
+      fonts.textContent = fontFace('Pacifico', fontPath, 'woff2')
+        + fontFace('UnidreamLED', clockFontPath, 'truetype');
+      head.appendChild(fonts);
+
       const fontPreload = document.createElement('link');
       fontPreload.rel = 'preload';
       fontPreload.as = 'font';
@@ -39,8 +51,8 @@
       fontPreload.href = resolve(fontPath);
       head.appendChild(fontPreload);
 
-      const cssFiles = ["/css/chunk-vendors.c8a4c1c7.css","/css/app.788342fd.css"];
-      const jsFiles = ["/js/chunk-vendors.94ea8d03.js","/js/app.11f2d03c.js"];
+      const cssFiles = ["/css/chunk-vendors.c8a4c1c7.css","/css/app.7432f530.css"];
+      const jsFiles = ["/js/chunk-vendors.896022aa.js","/js/app.1a296484.js"];
 
       // 并行加载样式并保持层叠顺序；CDN 失败时在原位回退同源资源。
       cssFiles.forEach(path => {
@@ -51,7 +63,6 @@
         link.href = url;
         if (url !== path) {
           link.onerror = () => {
-            disableCdn();
             const fallback = document.createElement('link');
             fallback.rel = 'stylesheet';
             fallback.href = path;
@@ -102,4 +113,4 @@
       } else {
         startScripts();
       }
-    })();</script></head><body><noscript><style>#entry-loader { display: none; }</style><strong>We're sorry but sanyue_imghub doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id="entry-loader" role="status" aria-live="polite" aria-label="Loading"><div class="entry-loader-content"><div class="entry-loader-name" aria-hidden="true"></div><div class="entry-loader-progress" aria-hidden="true"><div class="entry-loader-duck-travel"><div class="entry-loader-duck"><svg class="entry-duck-head" viewBox="0 0 56 48" fill="none"><path d="M25 9Q21 2 26 3Q29 3 29 8M29 8Q34 2 36 6" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><ellipse cx="28" cy="26" rx="22" ry="19" fill="currentColor"/><path d="M15 17Q18 12 24 12" stroke="#fff" stroke-width="3" stroke-linecap="round" opacity="0.22"/><ellipse cx="19.5" cy="25" rx="2" ry="2.7" fill="var(--entry-duck-eye)"/><ellipse cx="36.5" cy="25" rx="2" ry="2.7" fill="var(--entry-duck-eye)"/><g fill="#fff" opacity="0.9"><circle cx="19" cy="24" r="0.7"/><circle cx="36" cy="24" r="0.7"/></g><g fill="var(--entry-duck-cheek)" opacity="0.65"><ellipse cx="14.5" cy="31" rx="3.8" ry="2.4"/><ellipse cx="41.5" cy="31" rx="3.8" ry="2.4"/></g><ellipse cx="28" cy="33" rx="7.5" ry="4.3" fill="var(--entry-duck-beak)"/><path d="M23 33Q28 35 33 33" stroke="var(--entry-duck-mouth)" stroke-width="1.2" stroke-linecap="round"/></svg> <svg class="entry-duck-ripples" viewBox="0 0 56 48" fill="none" stroke="var(--entry-accent)" stroke-width="1" stroke-linecap="round"><path d="M5 46H12M22 47H34M44 46H51"/></svg></div><div class="entry-loader-bar"></div></div><div class="entry-loader-track"></div></div></div></div><div id="app" inert></div><script data-cfasync="false" src="/entry/entry-loader.c76da827.js"></script></body></html>
+    })();</script></head><body><noscript><style>#entry-loader { display: none; }</style><strong>We're sorry but sanyue_imghub doesn't work properly without JavaScript enabled. Please enable it to continue.</strong></noscript><div id="entry-loader" role="status" aria-live="polite" aria-label="Loading"><div class="entry-loader-content"><div class="entry-loader-name" aria-hidden="true"></div><div class="entry-loader-progress" aria-hidden="true"><div class="entry-loader-duck-travel"><div class="entry-loader-duck"><svg class="entry-duck-head" viewBox="0 0 56 48" fill="none"><path d="M25 9Q21 2 26 3Q29 3 29 8M29 8Q34 2 36 6" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><ellipse cx="28" cy="26" rx="22" ry="19" fill="currentColor"/><path d="M15 17Q18 12 24 12" stroke="#fff" stroke-width="3" stroke-linecap="round" opacity="0.22"/><ellipse cx="19.5" cy="25" rx="2" ry="2.7" fill="var(--entry-duck-eye)"/><ellipse cx="36.5" cy="25" rx="2" ry="2.7" fill="var(--entry-duck-eye)"/><g fill="#fff" opacity="0.9"><circle cx="19" cy="24" r="0.7"/><circle cx="36" cy="24" r="0.7"/></g><g fill="var(--entry-duck-cheek)" opacity="0.65"><ellipse cx="14.5" cy="31" rx="3.8" ry="2.4"/><ellipse cx="41.5" cy="31" rx="3.8" ry="2.4"/></g><ellipse cx="28" cy="33" rx="7.5" ry="4.3" fill="var(--entry-duck-beak)"/><path d="M23 33Q28 35 33 33" stroke="var(--entry-duck-mouth)" stroke-width="1.2" stroke-linecap="round"/></svg> <svg class="entry-duck-ripples" viewBox="0 0 56 48" fill="none" stroke="var(--entry-accent)" stroke-width="1" stroke-linecap="round"><path d="M5 46H12M22 47H34M44 46H51"/></svg></div><div class="entry-loader-bar"></div></div><div class="entry-loader-track"></div></div></div></div><div id="app" inert></div><script data-cfasync="false" src="/entry/entry-loader.17fdea90.js"></script></body></html>
