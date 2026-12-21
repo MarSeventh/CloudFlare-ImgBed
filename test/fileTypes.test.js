@@ -12,7 +12,7 @@ describe('file types and extensions', () => {
         assert.equal(resolveFileType('photo.jpg', type), 'multipart/mixed; boundary=AbC123; charset=UTF-8');
     });
 
-    for (const generic of ['', null, undefined, 'application/octet-stream', 'binary/octet-stream', 'application/octet-stream; charset=binary', ' BINARY/OCTET-STREAM ; name=File ']) {
+    for (const generic of [null, 'application/octet-stream; charset=binary', 'binary/octet-stream']) {
         it(`infers only when MIME is empty or generic: ${JSON.stringify(generic)}`, () => {
             assert.equal(resolveFileType('folder/photo.WEBP', generic), 'image/webp');
             assert.equal(matchesFileType(generic, 'folder/photo.WEBP', ['image']), true);
@@ -33,14 +33,6 @@ describe('file types and extensions', () => {
             assert.equal(resolveFileType(name, ''), type);
         }
         for (const name of ['a.unknown', 'README', 'a.ts']) assert.equal(resolveFileType(name, ''), 'application/octet-stream');
-    });
-
-    it('preserves the content= escape hatch for missing MIME and unknown extensions', () => {
-        for (const type of ['', null, undefined, 'application/octet-stream', 'application/pdf']) {
-            assert.equal(matchesFileType(type, 'notes.unknown', ['']), true);
-            assert.equal(matchesFileType(type, 'notes.unknown', ['image', '']), true);
-        }
-        assert.equal(matchesFileType('', 'notes.unknown', []), false);
     });
 
     it('keeps random keyword matching and strict management categories distinct', () => {

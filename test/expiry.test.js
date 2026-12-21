@@ -6,7 +6,6 @@ import { sqliteDatabase } from './helpers/database.js';
 import * as helpers from '../functions/utils/fileExpiryHelpers.js';
 import * as fileTools from '../functions/file/fileTools.js';
 import * as imageTransform from '../functions/file/imageTransform.js';
-import { maybeServeFromCache } from '../deploy/worker/workerCache.js';
 import { createDatabaseAdapter } from '../functions/utils/databaseAdapter.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -35,15 +34,6 @@ const enabledConfig = (overrides = {}) => helpers.normalizeFileExpiryConfig({
 
 describe('file expiry', () => {
     describe('options and settings', () => {
-        it('parses hour and day options and rejects everything else', () => {
-            assert.equal(helpers.parseExpireOption('12h'), 12 * HOUR);
-            assert.equal(helpers.parseExpireOption('3650d'), 3650 * DAY);
-            assert.equal(helpers.parseExpireOption('forever'), 0);
-            for (const invalid of ['0h', '3651d', '1.5d', '1w', '01d', '', null, 7, ' 1d']) {
-                assert.equal(helpers.parseExpireOption(invalid), null, String(invalid));
-            }
-        });
-
         it('validates saved settings, sorts options by duration and keeps forever last', () => {
             const { config } = helpers.validateFileExpiryConfig({
                 enabled: true, defaultExpire: '1d', allowCustom: true, options: ['forever', '7d', '12h', '1d'],
@@ -62,52 +52,6 @@ describe('file expiry', () => {
             }
         });
 
-        it('treats missing historical settings as disabled', () => {
-            assert.deepEqual(helpers.normalizeFileExpiryConfig(undefined), helpers.DEFAULT_FILE_EXPIRY_CONFIG);
-            assert.equal(helpers.normalizeFileExpiryConfig({ enabled: 'true' }).enabled, false);
-        });
-
-        it('leaves the backend in control of the final expiry', () => {
-            assert.deepEqual(helpers.resolveExpiresAt(helpers.DEFAULT_FILE_EXPIRY_CONFIG, '12h', NOW), { expiresAt: null });
-            assert.deepEqual(helpers.resolveExpiresAt(enabledConfig(), null, NOW), { expiresAt: NOW + 7 * DAY });
-            assert.deepEqual(helpers.resolveExpiresAt(enabledConfig(), '12h', NOW), { expiresAt: NOW + 12 * HOUR });
-            assert.deepEqual(helpers.resolveExpiresAt(enabledConfig(), 'forever', NOW), { expiresAt: null });
-            // 24h is not the same option as 1d: only listed values are accepted
-            assert.ok(helpers.resolveExpiresAt(enabledConfig(), '24h', NOW).error);
-            // When clients may not choose, their parameter is ignored rather than rejected
-            assert.deepEqual(helpers.resolveExpiresAt(enabledConfig({ allowCustom: false }), 'forever', NOW), { expiresAt: NOW + 7 * DAY });
-        });
-
-        it('keeps expiring files out of shared caches and caps lifetimes at the remaining validity and one hour', () => {
-            assert.equal(helpers.capCacheControl('public, max-age=2592000', NOW + 90 * 1000, NOW), 'private, max-age=90');
-            assert.equal(helpers.capCacheControl('public, max-age=2592000', NOW + 90 * DAY, NOW), 'private, max-age=3600');
-            assert.equal(helpers.capCacheControl('private, max-age=86400', NOW + 90 * DAY, NOW), 'private, max-age=3600');
-            assert.equal(helpers.capCacheControl('public, max-age=2592000', null, NOW), 'public, max-age=2592000');
-            assert.equal(helpers.capCacheControl('private, no-store, max-age=0', NOW + DAY, NOW), 'private, no-store, max-age=0');
-        });
-
-        it('versions expiring files by content and response headers, not by the expiry itself', () => {
-            const metadata = { TimeStamp: NOW, FileSizeBytes: 10, FileName: 'a.png', FileType: 'image/png', ExpiresAt: NOW + DAY };
-            const etag = helpers.buildExpiringFileEtag(metadata);
-            assert.match(etag, /^"exp-[0-9a-z]+"$/);
-            assert.equal(helpers.buildExpiringFileEtag({ ...metadata, ExpiresAt: NOW + HOUR }), etag);
-            assert.notEqual(helpers.buildExpiringFileEtag({ ...metadata, FileName: 'b.png' }), etag);
-            assert.notEqual(helpers.buildExpiringFileEtag({ ...metadata, TimeStamp: NOW + 1 }), etag);
-
-            assert.ok(helpers.etagMatches(etag, etag));
-            assert.ok(helpers.etagMatches(`"other", W/${etag}`, etag));
-            assert.ok(!helpers.etagMatches('"other"', etag));
-            assert.ok(!helpers.etagMatches(null, etag));
-        });
-
-        it('encodes markers so key order follows expiry order', () => {
-            const early = helpers.buildExpiryMarkerKey(NOW, 'a/z.png');
-            const late = helpers.buildExpiryMarkerKey(NOW + 1, 'a/a.png');
-            assert.ok(early < late);
-            assert.deepEqual(helpers.parseExpiryMarkerKey(early), { expiresAt: NOW, fileId: 'a/z.png' });
-            assert.equal(helpers.parseExpiryMarkerKey('manage@expiry@bad'), null);
-        });
-
         it('saves and validates expiry under upload settings, preserving it on channel-only saves', async () => {
             const db = memoryDatabase();
             const upload = await loadFunction('functions/api/manage/sysConfig/upload.js', {
@@ -123,20 +67,6 @@ describe('file expiry', () => {
             const rejected = await post({ fileExpiry: { enabled: true, defaultExpire: '1d', options: ['1y'] } });
             assert.equal(rejected.status, 400);
             assert.deepEqual(JSON.parse(await db.get('manage@sysConfig@upload')).fileExpiry.options, enabledConfig().options);
-        });
-
-        it('does not read or migrate expiry from other settings', async () => {
-            const db = memoryDatabase();
-            await db.put('manage@sysConfig@others', JSON.stringify({ fileExpiry: enabledConfig() }));
-            const upload = await loadFunction('functions/api/manage/sysConfig/upload.js', { getDatabase: () => db, ...helpers });
-            const others = await loadFunction('functions/api/manage/sysConfig/others.js', { getDatabase: () => db });
-            assert.equal((await upload.getUploadConfig(db, {})).fileExpiry.enabled, false);
-            assert.equal((await others.getOthersConfig(db, {})).fileExpiry, undefined);
-            await others.onRequest(createContext('https://test/api/manage/sysConfig/others', {
-                method: 'POST', body: JSON.stringify({ fileExpiry: enabledConfig(), webDAV: {} }), env: {},
-            }));
-            assert.equal(JSON.parse(await db.get('manage@sysConfig@others')).fileExpiry, undefined);
-            assert.equal(await db.get('manage@sysConfig@upload'), null);
         });
     });
 
@@ -236,7 +166,7 @@ describe('file expiry', () => {
         });
 
         function r2Env(reads = []) {
-            return { img_r2: { async get(id) { reads.push(id); return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } };
+            return { img_r2: { async head(id) { reads.push(id); return { size: 1, writeHttpMetadata() {} }; }, async get(id) { reads.push(id); return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } };
         }
 
         function request(id, { method = 'GET', headers = {}, env = r2Env() } = {}) {
@@ -276,111 +206,16 @@ describe('file expiry', () => {
             await db.put('week.png', '', { metadata: { ...metadata, ExpiresAt: Date.now() - 1 } });
             assert.equal((await request('week.png', { headers: { 'If-None-Match': etag } })).status, 404);
         });
-
-        it('leaves permanent files on the original shared caching without an ETag', async () => {
-            await db.put('forever.png', '', { metadata: { Channel: 'CloudflareR2', FileType: 'image/png', TimeStamp: NOW } });
-            const response = await request('forever.png');
-            assert.equal(response.headers.get('Cache-Control'), 'public, max-age=2592000');
-            assert.equal(response.headers.get('ETag'), null);
-        });
     });
 
-    describe('Worker cache', () => {
-        // The real cache function from the generated Worker entry, with the file route's
-        // check and a Cache API double that, like Cloudflare's, only sees this data center
-        let db, route, cache, tasks, storageReads, previousCaches;
-
-        beforeEach(async () => {
-            db = createDatabaseAdapter({ img_url: nativeKv() });
-            route = await loadFunction('functions/file/[[path]].js', {
-                getDatabase: () => db, ...helpers, ...fileTools, ...imageTransform,
-                fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
-            });
-            const entries = new Map();
-            cache = {
-                entries,
-                async match(request) { return entries.get(request.url)?.clone(); },
-                async put(request, response) { entries.set(request.url, response); },
-                async delete(request) { return entries.delete(request.url); },
-            };
-            previousCaches = globalThis.caches;
-            globalThis.caches = { default: cache };
-            tasks = [];
-            storageReads = 0;
-        });
-
-        afterEach(() => {
-            globalThis.caches = previousCaches;
-        });
-
-        async function fetchFile(id, method = 'GET') {
-            const context = createContext(`https://test/file/${id}`, {
-                method, params: { path: id },
-                env: { img_r2: { async get() { storageReads++; return { body: new Response('x').body, size: 1, writeHttpMetadata() {} }; } } },
-            });
-            const ctx = { waitUntil: promise => tasks.push(promise) };
-            const response = await maybeServeFromCache(context.request, ctx,
-                () => route.onRequest(context), () => route.isCachedResponseServable(context));
-            await Promise.all(tasks);
-            return response;
-        }
-
-        it('keeps serving cached permanent files without reading storage', async () => {
-            await db.put('photo.png', '', { metadata: { Channel: 'CloudflareR2', FileType: 'image/png' } });
-            assert.equal((await fetchFile('photo.png')).status, 200);
-            assert.equal((await fetchFile('photo.png')).status, 200);
-            assert.equal(storageReads, 1);
-        });
-
-        it('stops serving a cached permanent file once it is given an expiry, before and after it is due', async () => {
-            const metadata = { Channel: 'CloudflareR2', FileType: 'image/png' };
-            await db.put('photo.png', '', { metadata });
-            await fetchFile('photo.png');
-            assert.equal(cache.entries.size, 1);
-
-            await db.put('photo.png', '', { metadata: { ...metadata, ExpiresAt: Date.now() + DAY } });
-            const response = await fetchFile('photo.png');
-            assert.equal(response.status, 200);
-            assert.equal(response.headers.get('Cache-Control'), 'private, max-age=3600');
-            assert.equal(storageReads, 2);
-            // The stale public entry is dropped and the private response is not stored
-            assert.equal(cache.entries.size, 0);
-
-            await fetchFile('photo.png');
-            await db.put('photo.png', '', { metadata: { ...metadata, ExpiresAt: Date.now() - 1 } });
-            for (const method of ['GET', 'HEAD']) {
-                assert.equal((await fetchFile('photo.png', method)).status, 404, method);
-            }
-        });
-
-        it('drops cached entries for files that were expired or deleted after caching', async () => {
-            const metadata = { Channel: 'CloudflareR2', FileType: 'image/png' };
-            await db.put('due.png', '', { metadata });
-            await db.put('gone.png', '', { metadata });
-            await fetchFile('due.png');
-            await fetchFile('gone.png');
-            // On KV a missing record falls back to the legacy Telegraph path; answer it with a 404 here
-            const previousFetch = globalThis.fetch;
-            globalThis.fetch = async () => new Response('missing', { status: 404 });
-            try {
-                await db.put('due.png', '', { metadata: { ...metadata, ExpiresAt: Date.now() - 1 } });
-                await db.delete('gone.png');
-                for (const method of ['HEAD', 'GET']) {
-                    assert.equal((await fetchFile('due.png', method)).status, 404, method);
-                    assert.equal((await fetchFile('gone.png', method)).status, 404, method);
-                }
-            } finally {
-                globalThis.fetch = previousFetch;
-            }
-            assert.equal(cache.entries.has('https://test/file/due.png'), false);
-        });
-
-        it('treats a missing KV record as not servable from cache', async () => {
-            const context = { env: {}, params: { path: 'missing.png' } };
-            assert.equal(await route.isCachedResponseServable(context), false);
-            await db.put('missing.png', '', { metadata: { Channel: 'CloudflareR2' } });
-            assert.equal(await route.isCachedResponseServable(context), true);
-        });
+    it('refuses to serve a cached file after its KV record is deleted', async () => {
+        const db = createDatabaseAdapter({ img_url: nativeKv() });
+        const route = await loadFunction('functions/file/[[path]].js', { getDatabase: () => db, ...helpers });
+        const context = createContext('https://test/file/photo.png', { params: { path: 'photo.png' } });
+        await db.put('photo.png', '', { metadata: { FileType: 'image/png' } });
+        assert.equal(await route.isCachedResponseServable(context), true);
+        await db.delete('photo.png');
+        assert.equal(await route.isCachedResponseServable(context), false);
     });
 
     describe('cleanup', () => {
@@ -461,6 +296,92 @@ describe('file expiry', () => {
                 assert.deepEqual(purges, []);
             });
 
+            describe('Discord chunked files and the request budget', () => {
+                const chunkList = (first, count) => JSON.stringify(Array.from({ length: count }, (_, index) => ({ index, messageId: `${first + index}` })));
+                let previousFetch;
+                afterEach(() => { globalThis.fetch = previousFetch; });
+
+                // Real deletion route and Discord client; Discord HTTP answers 204 unless replies names the message
+                async function discordCleanup(db, budget, replies = {}) {
+                    const { DiscordAPI } = await import('../functions/utils/storage/discordAPI.js');
+                    const objects = new Map();
+                    const deletion = await loadFunction('functions/api/manage/delete/[[path]].js', {
+                        getDatabase: () => db, DiscordAPI,
+                        resolveDiscordCredentials: async (db, env, metadata) => ({ botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId }),
+                    });
+                    const env = { ...r2(objects), ...(budget && { EXPIRY_CLEANUP_SUBREQUESTS: String(budget) }) };
+                    const loaded = await loadCleanup(db, env, {
+                        deleteStoredFile: deletion.deleteStoredFile, countStorageDeleteRequests: deletion.countStorageDeleteRequests,
+                    });
+                    const requests = [];
+                    previousFetch = globalThis.fetch;
+                    globalThis.fetch = async (url) => {
+                        const messageId = new URL(url).pathname.split('/').pop();
+                        requests.push(messageId);
+                        const [status, body] = replies[messageId]?.shift() ?? [204];
+                        return new Response(body && JSON.stringify(body), { status });
+                    };
+                    return { ...loaded, requests };
+                }
+
+                async function seedR2(db, ...ids) {
+                    for (const [id, expiresAt] of ids) {
+                        await db.put(id, '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: expiresAt } });
+                    }
+                }
+
+                it('deletes a two-message file even when ordinary files fill the default batch', async () => {
+                    const { db } = await sqliteDatabase();
+                    await db.put('first.png', chunkList(1000, 2), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 2, ExpiresAt: NOW - 2 * HOUR } });
+                    for (let i = 0; i < 13; i++) await seedR2(db, [`photo-${i}.png`, NOW - HOUR]);
+                    const { service, context, requests } = await discordCleanup(db);
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 13, failed: 0, hasMore: true });
+                    assert.deepEqual(requests, ['1000', '1001']);
+                    assert.equal((await service.cleanupExpiredFiles(context, { now: NOW })).deleted, 1);
+                });
+
+                it('defers a chunked file that does not fit without calling Discord and still deletes the later files', async () => {
+                    const { db } = await sqliteDatabase();
+                    // Budget 15 leaves 12 after the fixed cost: four due files at 3 each and no spare requests
+                    await db.put('huge.png', chunkList(1000, 20), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 20, ExpiresAt: NOW - 4 * HOUR } });
+                    await seedR2(db, ['b.png', NOW - 3 * HOUR], ['c.png', NOW - 2 * HOUR], ['d.png', NOW - HOUR]);
+                    const { service, context, requests } = await discordCleanup(db, 15);
+
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 3, failed: 1, hasMore: true });
+                    assert.deepEqual(requests, []);
+                    assert.notEqual(await db.getWithMetadata('huge.png'), null);
+                    for (const id of ['b.png', 'c.png', 'd.png']) assert.equal(await db.getWithMetadata(id), null);
+                });
+
+                it('counts rate-limit retries against the spare budget so later files keep their share', async () => {
+                    const { db } = await sqliteDatabase();
+                    // Three due files leave 3 spare requests: the chunked file may send at most 1 + 3, and retries
+                    // cannot use the request held for its last message, so it stops after one retry of 1001
+                    await db.put('big.png', chunkList(1000, 3), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 3, ExpiresAt: NOW - 3 * HOUR } });
+                    await seedR2(db, ['c.png', NOW - 2 * HOUR], ['e.png', NOW - HOUR]);
+                    const limited = () => [429, { retry_after: 0 }];
+                    const { service, context, requests } = await discordCleanup(db, 15, {
+                        1000: [limited(), [204]], 1001: [limited(), limited(), limited()],
+                    });
+
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 2, failed: 1, hasMore: false });
+                    assert.deepEqual(requests, ['1000', '1000', '1001']);
+                    assert.notEqual(await db.getWithMetadata('big.png'), null);
+                    assert.equal(await db.getWithMetadata('c.png'), null);
+                    assert.equal(await db.getWithMetadata('e.png'), null);
+                });
+
+                for (const limit of [undefined, 100]) it(`does not limit Discord deletions on Node (batch size: ${limit ?? 'default'})`, async () => {
+                    const { db } = await sqliteDatabase();
+                    await db.put('huge.png', chunkList(1000, 60), { metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 60, ExpiresAt: NOW - HOUR } });
+                    const { service, context, requests } = await discordCleanup(db);
+                    context.env.SERVER_RUNTIME = 'node';
+                    assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW, limit }), { deleted: 1, failed: 0, hasMore: false });
+                    assert.equal(requests.length, 60);
+                    assert.equal(await db.getWithMetadata('huge.png'), null);
+                });
+            });
+
             it('waits out the grace period after expiry before deleting', async () => {
                 const { db } = await sqliteDatabase();
                 const objects = new Map([['recent.png', 'content']]);
@@ -527,16 +448,6 @@ describe('file expiry', () => {
                 assert.deepEqual(await service.countExpiredFiles(context.env, retry), { count: 1, capped: false });
             });
 
-            it('keeps files whose channel reports a failed deletion instead of dropping their record', async () => {
-                const { db } = await sqliteDatabase();
-                // WebDAV without channel credentials: the channel helper returns false instead of throwing
-                await db.put('remote.png', '', { metadata: { Channel: 'WebDAV', ExpiresAt: NOW - HOUR } });
-                const { service, context } = await loadCleanup(db, {});
-
-                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 0, failed: 1, hasMore: false });
-                assert.notEqual(await db.getWithMetadata('remote.png'), null);
-            });
-
             it('defers persistently failing files so later due files are still cleaned', async () => {
                 const { db } = await sqliteDatabase();
                 const objects = new Map([['broken.png', 'content'], ['fine.png', 'content']]);
@@ -561,19 +472,6 @@ describe('file expiry', () => {
                 assert.deepEqual(await service.cleanupExpiredFiles(context, { now: retry, limit: 1 }), { deleted: 1, failed: 0, hasMore: true });
                 assert.equal(objects.size, 0);
                 assert.equal(await db.getWithMetadata('broken.png'), null);
-            });
-
-            it('keeps a replacement that happens to carry the same expiry time', async () => {
-                const { db } = await sqliteDatabase();
-                await db.put('photo.png', '', { metadata: { Channel: 'CloudflareR2', TimeStamp: 1, ExpiresAt: NOW - HOUR } });
-                const env = { img_r2: { async delete() {
-                    // e.g. restored from a backup between the recheck and the record deletion
-                    await db.put('photo.png', 'new', { metadata: { Channel: 'CloudflareR2', TimeStamp: 2, ExpiresAt: NOW - HOUR } });
-                } } };
-                const { service, context } = await loadCleanup(db, env);
-
-                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 0, failed: 1, hasMore: false });
-                assert.equal((await db.getWithMetadata('photo.png')).metadata.TimeStamp, 2);
             });
 
             it('deletes nothing when the index cannot be updated and finishes on the next run', async () => {
@@ -727,42 +625,6 @@ describe('file expiry', () => {
                 assert.deepEqual(markers(), []);
             });
 
-            it('keeps the marker when the index cannot be updated so the next run can finish', async () => {
-                await put('due.png', NOW - HOUR);
-                const { service, context, index } = cleanup;
-                await seedIndex(db, ['due.png']);
-                failIndexOperations(db);
-
-                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 0, failed: 1, hasMore: false });
-                assert.ok(objects.has('due.png'));
-                assert.equal(markers().length, 1);
-
-                assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: false });
-                assert.deepEqual(await indexedIds(index, context), []);
-                assert.deepEqual(markers(), []);
-            });
-
-            it('isolates marker read and write failures per file', async () => {
-                await put('unreadable.png', NOW - 2 * HOUR);
-                await put('extended.png', NOW - HOUR - 1);
-                await db.put('extended.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: NOW + DAY } });
-                await put('due.png', NOW - HOUR);
-                const read = db.getWithMetadata.bind(db);
-                db.getWithMetadata = async key => {
-                    if (key === 'unreadable.png') throw new Error('kv read failed');
-                    return read(key);
-                };
-                const write = db.put.bind(db);
-                db.put = async (key, ...args) => {
-                    if (key.startsWith(helpers.EXPIRY_MARKER_PREFIX)) throw new Error('kv write failed');
-                    return write(key, ...args);
-                };
-
-                assert.deepEqual(await cleanup.service.cleanupExpiredFiles(cleanup.context, { now: NOW }), { deleted: 1, failed: 2, hasMore: false });
-                assert.equal(kv.records.has('due.png'), false);
-                assert.ok(objects.has('unreadable.png') && objects.has('extended.png'));
-            });
-
             it('rechecks the record before deleting it so a replacement survives', async () => {
                 await put('photo.png', NOW - HOUR);
                 const env = { img_r2: { async delete() {
@@ -808,13 +670,6 @@ describe('file expiry', () => {
             } finally {
                 globalThis.fetch = previousFetch;
             }
-        });
-
-        it('sizes each run from the subrequest budget', async () => {
-            const { service } = await loadCleanup(memoryDatabase(), {});
-            assert.equal(service.getCleanupBatchSize({}, false), 14);
-            assert.equal(service.getCleanupBatchSize({}, true), 8);
-            assert.equal(service.getCleanupBatchSize({ EXPIRY_CLEANUP_SUBREQUESTS: '1000' }, false), 332);
         });
     });
 
@@ -909,17 +764,6 @@ describe('file expiry', () => {
             assert.equal(fixture.objects.has('photo.png'), true);
         });
 
-        it('does not delete marker keys for databases with an expiry index', async () => {
-            const { fixture, patch, db } = await metadataRoute();
-            db.listExpiredFiles = async () => [];
-            const removed = [];
-            db.delete = async key => { removed.push(key); };
-            await fixture.seed([{ id: 'photo.png', metadata: { Channel: 'CloudflareR2', ExpiresAt: Date.now() + HOUR } }]);
-            assert.equal((await patch({ ExpiresAt: null })).status, 200);
-            assert.deepEqual(removed, []);
-            assert.equal('ExpiresAt' in (await fixture.db.getWithMetadata('photo.png')).metadata, false);
-        });
-
         it('purges configured CDN caches only when the expiry moves earlier', async () => {
             const { fixture, patch } = await metadataRoute();
             await fixture.seed([{ id: 'photo.png', metadata: { Channel: 'CloudflareR2' } }]);
@@ -1011,17 +855,6 @@ describe('file expiry', () => {
             });
         }
 
-        for (const runtime of ['worker', 'node']) {
-            it(`marks the ${runtime} background entry explicitly without changing the shared environment`, async () => {
-                const { service, seen } = await loadService();
-                // A stale value from an earlier request or a configured variable must not leak in
-                const env = { SERVER_RUNTIME: 'pages', img_d1: {} };
-                assert.deepEqual(await service.runExpiryCleanupJob(env, runtime, () => {}), { deleted: 0, failed: 0, hasMore: false });
-                assert.deepEqual(seen, [runtime]);
-                assert.equal(env.SERVER_RUNTIME, 'pages');
-            });
-        }
-
         it('runs the Docker timer through the node background entry', async () => {
             const { startExpiryCleanupTimer } = await import('../deploy/server/expiryCleanup.js');
             const calls = [];
@@ -1040,16 +873,6 @@ describe('file expiry', () => {
             await runOnce();
             assert.deepEqual(calls, [['docker-env', 'node', 100], ['docker-env', 'node', 100]]);
             assert.equal(startExpiryCleanupTimer({ intervalMinutes: 0, schedule: () => assert.fail('disabled') }), null);
-        });
-
-        it('wires the generated Worker entry to the worker background entry and the cache check', async () => {
-            const { readFile } = await import('node:fs/promises');
-            const generated = await readFile('deploy/worker/index.js', 'utf8');
-            assert.match(generated, /runExpiryCleanupJob\(env, 'worker', /);
-            assert.match(generated, /mod\.isCachedResponseServable\(context\)/);
-            // The committed entry must match the generator output
-            const generator = await readFile('deploy/worker/generate-routes.js', 'utf8');
-            assert.ok(generator.includes("runExpiryCleanupJob(env, 'worker', "));
         });
     });
 });

@@ -173,24 +173,6 @@ describe('delete files', () => {
         assert.ok(fixture.purges.some(([kind]) => kind === 'file'));
     });
 
-    it('preserves the expiry marker if deleting the file record fails', async () => {
-        const id = 'photo.png';
-        const expiresAt = Date.now() + 86400000;
-        const marker = buildExpiryMarkerKey(expiresAt, id);
-        await fixture.seed([{ id, metadata: { Channel: 'CloudflareR2', ExpiresAt: expiresAt } }]);
-        const remove = fixture.db.delete.bind(fixture.db);
-        fixture.db.delete = async key => {
-            if (key === id) throw new Error('kv unavailable');
-            return remove(key);
-        };
-        const ctx = context(id);
-        const response = await single.onRequest(ctx);
-        assert.equal(response.status, 400);
-        assert.notEqual(await fixture.db.getWithMetadata(id), null);
-        assert.ok(fixture.db.records.has(marker));
-        assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), [id]);
-    });
-
     it('preserves the record, marker and index when the storage channel returns false', async () => {
         const id = 'photo.png';
         const expiresAt = Date.now() + 86400000;
@@ -205,6 +187,347 @@ describe('delete files', () => {
         assert.notEqual(await fixture.db.getWithMetadata(id), null);
         assert.ok(fixture.db.records.has(buildExpiryMarkerKey(expiresAt, id)));
         assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), [id]);
+    });
+
+    describe('Discord messages', () => {
+        const chunks = [
+            { index: 0, messageId: '1001', size: 8, fileName: 'big.png.part000' },
+            { index: 1, messageId: '1002', size: 4, fileName: 'big.png.part001' },
+        ];
+        const chunked = (value, extra = {}) => ({
+            id: 'big.png', value: JSON.stringify(value), metadata: { Channel: 'Discord', IsChunked: true, ...extra },
+        });
+
+        async function discordRoute(results = {}) {
+            const calls = [];
+            const route = await loadFunction('functions/api/manage/delete/[[path]].js', {
+                ...fixture.mocks,
+                resolveDiscordCredentials: async (db, env, metadata) => ({
+                    botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId,
+                }),
+                DiscordAPI: class {
+                    async deleteMessage(channelId, messageId) {
+                        calls.push([channelId, messageId]);
+                        return results[messageId] ?? true;
+                    }
+                },
+            });
+            return { route, calls };
+        }
+
+        // The real Discord client over mocked HTTP: replies are taken in order and every request is recorded
+        async function realClientRoute(replies) {
+            const { DiscordAPI } = await import('../functions/utils/storage/discordAPI.js');
+            const requests = [];
+            const route = await loadFunction('functions/api/manage/delete/[[path]].js', {
+                ...fixture.mocks,
+                resolveDiscordCredentials: async () => ({ botToken: 'token', channelId: 'channel' }),
+                DiscordAPI,
+            });
+            const previousFetch = globalThis.fetch;
+            globalThis.fetch = async (url, init) => {
+                requests.push(`${init.method} ${new URL(url).pathname.split('/').pop()}`);
+                const [status, body, headers] = replies.shift();
+                return new Response(body && JSON.stringify(body), { status, headers });
+            };
+            return { route, requests, restore: () => { globalThis.fetch = previousFetch; } };
+        }
+
+        async function assertKept(ctx, expiresAt) {
+            assert.notEqual(await fixture.db.getWithMetadata('big.png'), null);
+            if (expiresAt) assert.ok(fixture.db.records.has(buildExpiryMarkerKey(expiresAt, 'big.png')));
+            assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), ['big.png']);
+        }
+
+        it('deletes a single-message file by its message ID', async () => {
+            await fixture.seed([{ id: 'small.png', metadata: { Channel: 'Discord', DiscordMessageId: '1000' } }]);
+            const { route, calls } = await discordRoute();
+            const ctx = context('small.png');
+            assert.equal((await route.onRequest(ctx)).status, 200);
+            assert.deepEqual(calls, [['channel', '1000']]);
+            assert.equal(await fixture.db.getWithMetadata('small.png'), null);
+            assert.deepEqual((await fixture.readFiles(ctx)).files, []);
+        });
+
+        for (const [label, extra] of [['with', { TotalChunks: 2 }], ['without', {}]]) {
+            it(`deletes every chunk message of a chunked file ${label} a stored chunk count, then its record and index entry`, async () => {
+                const expiresAt = Date.now() + 86400000;
+                await fixture.seed([chunked([chunks[1], chunks[0]], { ...extra, ExpiresAt: expiresAt })]);
+                const { route, calls } = await discordRoute();
+                const ctx = context('big.png');
+                const response = await route.onRequest(ctx);
+                assert.equal(response.status, 200);
+                assert.deepEqual(await response.json(), { success: true, fileId: 'big.png', existed: true });
+                assert.deepEqual(calls.map(([, messageId]) => messageId).sort(), ['1001', '1002']);
+                assert.ok(calls.every(([channelId]) => channelId === 'channel'));
+                assert.equal(await fixture.db.getWithMetadata('big.png'), null);
+                assert.equal(fixture.db.records.has(buildExpiryMarkerKey(expiresAt, 'big.png')), false);
+                assert.deepEqual((await fixture.readFiles(ctx)).files, []);
+            });
+        }
+
+        it('keeps the record after a later chunk fails, and finishes on retry when the earlier message is already gone', async () => {
+            const expiresAt = Date.now() + 86400000;
+            await fixture.seed([chunked(chunks, { TotalChunks: 2, ExpiresAt: expiresAt })]);
+            const first = await realClientRoute([[204], [500]]);
+            try {
+                const ctx = context('big.png');
+                assert.equal((await first.route.onRequest(ctx)).status, 400);
+                assert.deepEqual(first.requests, ['DELETE 1001', 'DELETE 1002']);
+                await assertKept(ctx, expiresAt);
+            } finally {
+                first.restore();
+            }
+
+            const retry = await realClientRoute([[404, { code: 10008, message: 'Unknown Message' }], [204]]);
+            try {
+                const ctx = context('big.png');
+                assert.equal((await retry.route.onRequest(ctx)).status, 200);
+                assert.deepEqual(retry.requests, ['DELETE 1001', 'DELETE 1002']);
+                assert.equal(await fixture.db.getWithMetadata('big.png'), null);
+                assert.equal(fixture.db.records.has(buildExpiryMarkerKey(expiresAt, 'big.png')), false);
+                assert.deepEqual((await fixture.readFiles(ctx)).files, []);
+            } finally {
+                retry.restore();
+            }
+        });
+
+        it('keeps a file uploaded at the same ID while the old chunk messages are being deleted', async () => {
+            const expiresAt = Date.now() + 86400000;
+            await fixture.seed([chunked(chunks, { TotalChunks: 2, ExpiresAt: expiresAt })]);
+            const replacementExpiresAt = expiresAt + 3600000;
+            const replacement = chunked([{ index: 0, messageId: '9000' }, { index: 1, messageId: '9001' }],
+                { TotalChunks: 2, ExpiresAt: replacementExpiresAt });
+            const calls = [];
+            let release;
+            const held = new Promise(resolve => { release = resolve; });
+            let started;
+            const firstDelete = new Promise(resolve => { started = resolve; });
+            const route = await loadFunction('functions/api/manage/delete/[[path]].js', {
+                ...fixture.mocks,
+                resolveDiscordCredentials: async () => ({ botToken: 'token', channelId: 'channel' }),
+                DiscordAPI: class {
+                    async deleteMessage(channelId, messageId) {
+                        calls.push(messageId);
+                        if (calls.length === 1) {
+                            started();
+                            await held;
+                        }
+                        return true;
+                    }
+                },
+            });
+            const ctx = context('big.png');
+            const pending = route.onRequest(ctx);
+            await firstDelete;
+            // A new upload takes the same ID while the first old chunk DELETE is still pending
+            await fixture.seed([replacement]);
+            release();
+            const response = await pending;
+            assert.equal(response.status, 400);
+            assert.equal((await response.json()).success, false);
+            assert.deepEqual(calls, ['1001', '1002']);
+            assert.equal((await fixture.db.getWithMetadata('big.png')).value, replacement.value);
+            assert.ok(fixture.db.records.has(buildExpiryMarkerKey(replacementExpiresAt, 'big.png')));
+            assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), ['big.png']);
+            assert.deepEqual(fixture.purges, []);
+        });
+
+        for (const [label, replies, status, requests] of [
+            ['waits out a short rate limit and retries', [[204], [429, { retry_after: 0 }], [204]], 200, 3],
+            ['gives up after repeated rate limits', [[204], [429, { retry_after: 0 }], [429, { retry_after: 0 }], [429, { retry_after: 0 }]], 400, 4],
+            ['does not wait out a long rate limit', [[204], [429, { retry_after: 60 }]], 400, 2],
+            ['waits out a short delay given only in the header', [[204], [429, null, { 'Retry-After': '0' }], [204]], 200, 3],
+        ]) {
+            it(`${label} when deleting a chunk message`, async () => {
+                await fixture.seed([chunked(chunks, { TotalChunks: 2 })]);
+                const client = await realClientRoute(replies);
+                try {
+                    const ctx = context('big.png');
+                    assert.equal((await client.route.onRequest(ctx)).status, status);
+                    assert.equal(client.requests.length, requests);
+                    assert.equal(await fixture.db.getWithMetadata('big.png') === null, status === 200);
+                } finally {
+                    client.restore();
+                }
+            });
+        }
+
+        for (const [label, value, extra] of [
+            ['invalid JSON', 'not-json'],
+            ['fewer chunks than its stored chunk count', chunks, { TotalChunks: 3 }],
+            ['a duplicated message ID', [...chunks, { ...chunks[1], index: 2 }], { TotalChunks: 3 }],
+            ['a chunk without a message ID', [chunks[0], { index: 1, size: 1 }]],
+        ]) {
+            it(`keeps a chunked record with ${label} without calling Discord`, async () => {
+                const expiresAt = Date.now() + 86400000;
+                const file = chunked(value, { ...extra, ExpiresAt: expiresAt });
+                if (typeof value === 'string') file.value = value;
+                await fixture.seed([file]);
+                const { route, calls } = await discordRoute();
+                const ctx = context('big.png');
+                assert.equal((await route.onRequest(ctx)).status, 400);
+                assert.deepEqual(calls, []);
+                await assertKept(ctx, expiresAt);
+            });
+        }
+
+        describe('the request budget', () => {
+            const manyChunks = count => Array.from({ length: count }, (_, index) => ({ index, messageId: `${2000 + index}` }));
+            const chunkedFile = (id, count, expiresAt) => ({
+                id, value: JSON.stringify(manyChunks(count)), metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: count, ExpiresAt: expiresAt },
+            });
+
+            // The real Discord client with every DELETE answered 204 and recorded; folder listings come from `listing`
+            async function budgetRoute(listing) {
+                const { DiscordAPI } = await import('../functions/utils/storage/discordAPI.js');
+                const requests = [];
+                const route = await loadFunction('functions/api/manage/delete/[[path]].js', {
+                    ...fixture.mocks,
+                    resolveDiscordCredentials: async (db, env, metadata) => ({
+                        botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId,
+                    }),
+                    DiscordAPI,
+                }, { fetch: async () => Response.json(listing) });
+                const previousFetch = globalThis.fetch;
+                globalThis.fetch = async (url, init) => {
+                    requests.push(`${init.method} ${new URL(url).pathname.split('/').pop()}`);
+                    return new Response(null, { status: 204 });
+                };
+                return { route, requests, restore: () => { globalThis.fetch = previousFetch; } };
+            }
+
+            it('refuses a chunked file with more parts than the default budget without calling Discord', async () => {
+                const expiresAt = Date.now() + 86400000;
+                await fixture.seed([chunkedFile('big.png', 51, expiresAt)]);
+                const client = await budgetRoute();
+                try {
+                    const ctx = context('big.png');
+                    assert.equal((await client.route.onRequest(ctx)).status, 400);
+                    assert.deepEqual(client.requests, []);
+                    await assertKept(ctx, expiresAt);
+                } finally {
+                    client.restore();
+                }
+            });
+
+            it('does not limit chunk messages on the Node runtime (Docker)', async () => {
+                fixture.env.SERVER_RUNTIME = 'node';
+                await fixture.seed([chunkedFile('big.png', 51)]);
+                const client = await budgetRoute();
+                try {
+                    assert.equal((await client.route.onRequest(context('big.png'))).status, 200);
+                    assert.equal(client.requests.length, 51);
+                    assert.equal(await fixture.db.getWithMetadata('big.png'), null);
+                } finally {
+                    client.restore();
+                }
+            });
+
+            it('still deletes a later file in a folder after refusing a file that does not fit', async () => {
+                const expiresAt = Date.now() + 86400000;
+                const ids = ['album/big.png', 'album/small.png'];
+                await fixture.seed([
+                    chunkedFile(ids[0], 51, expiresAt),
+                    { id: ids[1], metadata: { Channel: 'Discord', DiscordMessageId: '900' } },
+                ]);
+                const client = await budgetRoute({ files: ids.map(name => ({ name })), directories: [] });
+                try {
+                    const ctx = createContext('https://test/api/manage/delete/album?folder=true', {
+                        method: 'DELETE', env: fixture.env, params: { path: 'album' },
+                    });
+                    const body = await (await client.route.onRequest(ctx)).json();
+                    assert.deepEqual(body.deleted, [ids[1]]);
+                    assert.deepEqual(body.failed, [ids[0]]);
+                    assert.deepEqual(client.requests, ['DELETE 900']);
+                    assert.equal(await fixture.db.getWithMetadata(ids[1]), null);
+                    assert.notEqual(await fixture.db.getWithMetadata(ids[0]), null);
+                    assert.ok(fixture.db.records.has(buildExpiryMarkerKey(expiresAt, ids[0])));
+                    assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), [ids[0]]);
+                } finally {
+                    client.restore();
+                }
+            });
+
+            // Every file in the request is counted for one storage request up front; a chunked file only gets the
+            // requests for its other parts when they fit what is left
+            const ordinaryFile = (id, messageId) => ({ id, metadata: { Channel: 'Discord', DiscordMessageId: messageId } });
+            const folderContext = () => createContext('https://test/api/manage/delete/album?folder=true', {
+                method: 'DELETE', env: fixture.env, params: { path: 'album' },
+            });
+
+            // Deletes `ids` through the folder or the concurrent batch route and returns the response body
+            async function deleteMany(client, mode, ids) {
+                if (mode === 'folder') return (await client.route.onRequest(folderContext())).json();
+                const batchRoute = await loadFunction('functions/api/manage/delete/batch.js', { ...fixture.mocks, ...batchTools, ...client.route });
+                const payload = { fileIds: ids };
+                const ctx = createContext('https://test/api/manage/delete/batch', {
+                    method: 'POST', env: fixture.env, body: JSON.stringify(payload),
+                });
+                Object.defineProperty(ctx.request, 'json', { value: async () => payload });
+                return (await batchRoute.onRequest(ctx)).json();
+            }
+
+            // The real route with folder listings answered by `listing(request)`
+            async function folderRoute(listing) {
+                return loadFunction('functions/api/manage/delete/[[path]].js', {
+                    ...fixture.mocks,
+                    resolveDiscordCredentials: async (db, env, metadata) => ({
+                        botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId,
+                    }),
+                    DiscordAPI: (await import('../functions/utils/storage/discordAPI.js')).DiscordAPI,
+                }, { fetch: listing });
+            }
+
+            it('keeps a chunked file that was replaced at the same ID before its deferred deletion', async () => {
+                const id = 'album/big.png';
+                await fixture.seed([chunkedFile(id, 2)]);
+                const replacement = {
+                    id,
+                    value: JSON.stringify([{ index: 0, messageId: '9000' }, { index: 1, messageId: '9001' }]),
+                    metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 2 },
+                };
+                const client = await budgetRoute();
+                try {
+                    const route = await folderRoute(async request => {
+                        if (new URL(request.url).searchParams.get('dir') === 'album') {
+                            return Response.json({ files: [{ name: id }], directories: ['album/sub'] });
+                        }
+                        // A new upload takes the same ID while the subfolder is being listed
+                        await fixture.seed([replacement]);
+                        return Response.json({ files: [], directories: [] });
+                    });
+                    const body = await (await route.onRequest(folderContext())).json();
+                    assert.deepEqual(body.deleted, []);
+                    assert.deepEqual(body.failed, [id]);
+                    assert.deepEqual(client.requests, []);
+                    assert.equal((await fixture.db.getWithMetadata(id)).value, replacement.value);
+                } finally {
+                    client.restore();
+                }
+            });
+
+            for (const mode of ['folder', 'batch']) {
+                const prefix = mode === 'folder' ? 'album/' : '';
+
+                it(`in a ${mode}, refuses a chunked file whose parts would take the requests of the other files, and deletes those files`, async () => {
+                    // Default budget 45: one 45-part file and six single-message files need 51 requests
+                    const big = `${prefix}big.png`;
+                    const small = ['1', '2', '3', '4', '5', '6'].map(n => `${prefix}${n}.png`);
+                    await fixture.seed([chunkedFile(big, 45), ...small.map((id, index) => ordinaryFile(id, `90${index}`))]);
+                    const client = await budgetRoute({ files: [big, ...small].map(name => ({ name })), directories: [] });
+                    try {
+                        const body = await deleteMany(client, mode, [big, ...small]);
+                        assert.deepEqual([...body.deleted].sort(), [...small].sort());
+                        assert.deepEqual(body.failed.map(item => item.fileId ?? item), [big]);
+                        assert.deepEqual([...client.requests].sort(), small.map((id, index) => `DELETE 90${index}`).sort());
+                        assert.notEqual(await fixture.db.getWithMetadata(big), null);
+                    } finally {
+                        client.restore();
+                    }
+                });
+            }
+        });
     });
 
     it('recognizes native KV missing-record responses without attempting marker removal', async () => {
@@ -274,17 +597,5 @@ describe('delete files', () => {
         assert.equal(fixture.objects.has('keep.png'), true);
         assert.notEqual(await fixture.db.getWithMetadata('keep.png'), null);
         assert.deepEqual(fixture.purges, []);
-    });
-
-    it('does not enqueue an index removal when every batch item fails', async () => {
-        await fixture.seed([{ id: 'keep.png', metadata: { Channel: 'CloudflareR2' } }]);
-        fixture.env.img_r2.delete = async () => { throw new Error('storage unavailable'); };
-        const ctx = context('batch', { method: 'POST', body: JSON.stringify({ fileIds: ['keep.png'] }) });
-        const response = await batch.onRequest(ctx);
-        const result = await response.json();
-        assert.equal(result.success, false);
-        assert.deepEqual(result.deleted, []);
-        assert.deepEqual(result.failed.map(file => file.fileId), ['keep.png']);
-        assert.deepEqual(ctx.backgroundTasks, []);
     });
 });

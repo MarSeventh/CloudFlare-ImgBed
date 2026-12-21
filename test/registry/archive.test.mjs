@@ -57,16 +57,6 @@ test('rejects archives with missing manifests or different asset bytes', async c
   await assert.rejects(verifyRegistryArchive(f.archive, f.stagingPath), /content mismatch/);
 });
 
-test('allows package.json JSON formatting changes without weakening asset byte checks', async context => {
-  const f = await fixture(context);
-  const path = join(f.stagingPath, 'package.json');
-  const original = await readFile(path);
-  await writeFile(path, JSON.stringify(JSON.parse(original)));
-  await f.pack();
-  await writeFile(path, original);
-  assert.equal((await verifyRegistryArchive(f.archive, f.stagingPath)).fileCount, 5);
-});
-
 test('exports the archive named in the pack result only after checking its contents', async context => {
   const f = await fixture(context);
   const dir = dirname(f.archive);

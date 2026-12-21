@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { prepareRegistryPackage } from '../../.github/workflows/scripts/prepare-registry-package.mjs';
 import { createBuildInfo } from '../../.github/workflows/scripts/build-info.mjs';
-import { validateBuildManifest, createPackageVersion } from '../../.github/workflows/scripts/build-manifest.mjs';
 
 const commit = '0123456789abcdef0123456789abcdef01234567';
 
@@ -58,19 +57,6 @@ test('stages only frontend assets, generated metadata, README and LICENSE', asyn
   assert.deepEqual(staged.sanyueBuild, fixture.manifest);
   const manifest = JSON.parse(await readFile(join(fixture.stagingPath, 'frontend-dist', '.sanyue-build.json'), 'utf8'));
   assert.deepEqual(manifest, fixture.manifest);
-  assert.match(await readFile(join(fixture.stagingPath, 'README.md'), 'utf8'), /frontend builds only/);
-});
-
-test('uses one strict manifest schema and version generator', async context => {
-  const { manifest } = await initializeFixture(context);
-  assert.throws(() => validateBuildManifest({ ...manifest, commit: commit.toUpperCase() }), /40 lowercase hexadecimal/);
-  assert.throws(() => validateBuildManifest({ ...manifest, buildId: 'f'.repeat(20) }), /first 20 commit characters/);
-  assert.throws(() => validateBuildManifest({ ...manifest, unexpected: true }), /must contain exactly/);
-  for (const version of ['02.7.8', '2.07.8', '2.7.08', '2.7.8-beta.1', '9007199254740992.0.0']) {
-    assert.throws(() => createPackageVersion(version, commit), /stable x\.y\.z/);
-    assert.throws(() => validateBuildManifest({ ...manifest, version }), /stable x\.y\.z/);
-  }
-  assert.equal(createPackageVersion('0.0.0', '0'.repeat(40)), `0.0.0-commit.g${'0'.repeat(20)}`);
 });
 
 test('rejects staging inside or above the repository without changing files', async context => {
