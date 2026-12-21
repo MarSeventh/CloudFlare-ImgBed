@@ -1,11 +1,15 @@
 import { validateBuildManifest } from './assetBuild.js';
 import { getDatabase } from './databaseAdapter.js';
 
-export const ASSET_CDN_MARKER = '<!--__SANYUE_ASSET_CDN__-->';
+export const ASSET_CDN_START_MARKER = '<!--__SANYUE_ASSET_CDN_START__-->';
+export const ASSET_CDN_END_MARKER = '<!--__SANYUE_ASSET_CDN_END__-->';
 
 const packageName = 'cloudflare-imgbed';
 const registry = `https://registry.npmjs.org/${packageName}/`;
 const defaultProvider = 'jsdelivr';
+const recoveryCooldownMs = 5 * 60 * 1000;
+const recoveryAttempts = new Map();
+
 const providers = {
     jsdelivr: {
         label: 'jsDelivr（自动线路）',
@@ -20,24 +24,24 @@ const providers = {
         supportsImages: true,
     },
     zstatic: {
-        label: 'ZStatic（未备案网站禁用）',
-        label_en: 'ZStatic (ICP filing required)',
+        label: 'ZStatic（需已备案，图片走本站）',
+        label_en: 'ZStatic (ICP required, local images)',
         base: 'https://s4.zstatic.net/npm/',
         // ZStatic filters its npm endpoint by MIME type: JS, CSS, JSON and fonts are allowed,
         // while HTML and image files (e.g. PNG/JPG) return 451.
         // See https://www.zstatic.net/guide/tech/unpkg-supported-filetypes/.
         supportsImages: false,
     },
-    // jsDelivr calls these testing endpoints, not production routes: https://github.com/jsdelivr/jsdelivr/issues/18656.
-    jsdelivrFastly: jsDelivrTestEndpoint('Fastly'),
-    jsdelivrGcore: jsDelivrTestEndpoint('Gcore'),
-    jsdelivrTestingCf: jsDelivrTestEndpoint('TestingCF'),
-    jsdelivrQuantil: jsDelivrTestEndpoint('Quantil'),
+    jsdelivrFastly: jsDelivrRoute('Fastly'),
+    jsdelivrGcore: jsDelivrRoute('Gcore'),
+    jsdelivrTestingCf: jsDelivrRoute('TestingCF'),
+    jsdelivrQuantil: jsDelivrRoute('Quantil'),
 };
+
 const pageSettingsKey = 'manage@sysConfig@page';
 const nonSpaPrefix = /^\/(?:api|file|upload|dav|random|static)(?:\/|$)/;
 
-function jsDelivrTestEndpoint(name) {
+function jsDelivrRoute(name) {
     return {
         label: `jsDelivr / ${name}`,
         label_en: `jsDelivr / ${name}`,
@@ -57,6 +61,20 @@ function serializeInlineJson(value) {
 
 export function isAssetCdnProvider(value) {
     return typeof value === 'string' && Object.hasOwn(providers, value);
+}
+
+export function isAssetCdnEnabled(stored) {
+    if (!stored || typeof stored !== 'object') {
+        return false;
+    }
+    if (typeof stored.assetCdnEnabled === 'boolean') {
+        return stored.assetCdnEnabled;
+    }
+    return Boolean(stored.assetCdnPin);
+}
+
+export function resetAssetCdnRecoveryCache() {
+    recoveryAttempts.clear();
 }
 
 function cleanBuild(value) {
@@ -99,47 +117,9 @@ async function localBuild(context) {
     }
 }
 
-function isLocalPagesDev(context) {
-    // Wrangler substitutes NODE_ENV at bundle time. Only the local Pages dev launcher supplies
-    // the second binding; neither production env vars nor a localhost Host header enable dev modes.
-    return process.env.NODE_ENV === 'development'
-        && !context.data?.serverRuntime
-        && context.env.SANYUE_LOCAL_PAGES_DEV === '1';
-}
-
-function localDevCdnBase(context) {
-    if (!isLocalPagesDev(context)) {
-        return null;
-    }
-    const raw = typeof context.env.ASSET_CDN_DEV_BASE === 'string'
-        ? context.env.ASSET_CDN_DEV_BASE.trim()
-        : '';
-    if (!raw) {
-        return null;
-    }
-    try {
-        const parsed = new URL(raw);
-        if ((parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
-            || parsed.username || parsed.password || parsed.search || parsed.hash) {
-            return null;
-        }
-        return parsed.href.replace(/\/+$/, '');
-    } catch {
-        return null;
-    }
-}
-
-function assetCdnMode(context) {
-    if (localDevCdnBase(context)) {
-        return 'local-base';
-    }
-    return isLocalPagesDev(context) && context.env.ASSET_CDN_DEV_MODE === 'preview'
-        ? 'preview' : 'strict';
-}
-
-async function officialBuild(context, selector) {
+async function officialBuild(context, packageVersion) {
     const externalFetch = context.data?.fetchAssetUpstream ?? fetch;
-    const response = await externalFetch(registry + selector, {
+    const response = await externalFetch(registry + packageVersion, {
         headers: { Accept: 'application/json' },
         redirect: 'manual',
         signal: AbortSignal.timeout(4000),
@@ -150,90 +130,120 @@ async function officialBuild(context, selector) {
     }
     const metadata = await response.json();
     const build = cleanBuild(metadata.sanyueBuild);
-    return build && metadata.name === packageName && metadata.version === build.packageVersion
-        && (selector === 'assets' || selector === build.packageVersion) ? build : null;
+    return build
+        && metadata.name === packageName
+        && metadata.version === build.packageVersion
+        && packageVersion === build.packageVersion
+        ? build
+        : null;
 }
 
-// The private pin is written only by a successful admin save. Never follow @assets on a page request.
-async function activePin(context, pin, mode) {
-    const build = cleanBuild(pin?.build);
-    if (!build || pin.mode !== mode) {
-        return null;
+async function persistVerifiedPin(env, build) {
+    const db = getDatabase(env);
+    const raw = await db.get(pageSettingsKey);
+    const current = raw ? JSON.parse(raw) : {};
+    if (!isAssetCdnEnabled(current)) {
+        return false;
     }
-    if (pin.mode === 'preview') {
-        return build;
+    if (sameBuild(cleanBuild(current.assetCdnPin?.build), build)) {
+        return true;
     }
-    return sameBuild(build, await localBuild(context)) ? build : null;
+    current.assetCdnEnabled = true;
+    current.assetCdnPin = { build };
+    await db.put(pageSettingsKey, JSON.stringify(current));
+    return true;
 }
 
-// Called by the authenticated settings route, not by public userConfig. A preview GET must not resolve the tag.
-export async function assetCdnAvailability(context, pin, enabling = false) {
-    const mode = assetCdnMode(context);
-    if (mode === 'local-base') {
-        const devBase = localDevCdnBase(context);
-        return {
-            mode,
-            devBase,
-            enabled: pin?.mode === 'local-base',
-            available: Boolean(devBase),
-        };
+async function recoverAssetCdnPin(context, local) {
+    const cacheKey = `${local.commit}:${local.frontendDistSha256}`;
+    const now = Date.now();
+    const lastAttempt = recoveryAttempts.get(cacheKey);
+    if (lastAttempt && now - lastAttempt < recoveryCooldownMs) {
+        return;
     }
-    const active = await activePin(context, pin, mode);
-    if (active) {
-        return { mode, build: active, enabled: true, available: true };
-    }
-    if (mode === 'preview' && !enabling) {
-        return { mode, enabled: false, available: true };
-    }
-    const local = mode === 'strict' ? await localBuild(context) : null;
-    if (mode === 'strict' && !local) {
-        return { mode, enabled: false, available: false };
-    }
+    recoveryAttempts.set(cacheKey, now);
     try {
-        const build = await officialBuild(context, local?.packageVersion ?? 'assets');
-        if (build && (mode === 'preview' || sameBuild(local, build))) {
-            return { mode, build, enabled: false, available: true };
+        const official = await officialBuild(context, local.packageVersion);
+        if (official && sameBuild(local, official)) {
+            await persistVerifiedPin(context.env, official);
         }
     } catch {
-        // The registry can be temporarily unreachable. Never substitute another version.
+        // The registry can be temporarily unreachable; keep serving local assets and retry later.
     }
-    return { mode, enabled: false, available: false };
 }
 
-export function assetCdnSettings({ mode, devBase, enabled, available }, providerId = defaultProvider) {
-    const common = { category: '全局设置', category_en: 'Global Settings', fixed: !available };
+/**
+ * Fast local-only status used by GET /api/manage/sysConfig/page so opening Page Settings
+ * never blocks on an external npm Registry lookup.
+ */
+export async function getAssetCdnFastState(context, stored = {}) {
+    const enabled = isAssetCdnEnabled(stored);
+    const providerId = stored.assetCdnProvider ?? defaultProvider;
     const validProvider = isAssetCdnProvider(providerId);
-    const toggleTooltip = mode === 'local-base'
-        ? `本地模拟 CDN：开启并保存后前端直连本地调试地址（${devBase}），用于联调未发布的前端产物；关闭该端口可验证自动回退。`
-        : mode === 'preview'
-            ? '本地预览：开启并保存时锁定最新发布的官方 CDN 资源；页面 HTML 使用当前部署，静态资源由前端直连 CDN 并在失败时自动回退本站。'
-            : '仅当本次部署与官方已发布构建完全匹配时可开启；开启后前端直连 CDN 加载静态资源，失败时自动回退本站。';
-    const toggleTooltipEn = mode === 'local-base'
-        ? `Local mock CDN: enabling and saving serves frontend assets directly from ${devBase} for testing unpublished builds; stop that server to test automatic fallback.`
-        : mode === 'preview'
-            ? 'Local preview: enabling and saving pins the latest official release for CDN assets. The entry HTML comes from this deployment, and static assets fall back to this site on load failure.'
-            : 'Requires a matching official build. Frontend loads static assets directly from the selected CDN and falls back to this site on failure.';
+    const local = await localBuild(context);
+    const pinned = Boolean(local && sameBuild(cleanBuild(stored.assetCdnPin?.build), local));
+    return {
+        enabled: enabled && validProvider,
+        hasLocalBuild: Boolean(local),
+        pinned,
+        fixed: !local && !enabled,
+    };
+}
+
+/**
+ * Verifies the deployment's local build against the official npm Registry.
+ * Called asynchronously by the settings page status check and synchronously when newly enabling CDN.
+ */
+export async function verifyAssetCdnBuild(context, stored = {}, { autoPersist = false } = {}) {
+    const local = await localBuild(context);
+    if (!local) {
+        return { available: false, build: null, reason: 'missing_manifest' };
+    }
+    const existingPin = cleanBuild(stored.assetCdnPin?.build);
+    if (sameBuild(existingPin, local)) {
+        return { available: true, build: existingPin, reason: 'verified' };
+    }
+    try {
+        const official = await officialBuild(context, local.packageVersion);
+        if (official && sameBuild(local, official)) {
+            if (autoPersist && isAssetCdnEnabled(stored)) {
+                await persistVerifiedPin(context.env, official);
+            }
+            return { available: true, build: official, reason: 'verified' };
+        }
+        return { available: false, build: null, reason: 'unverified' };
+    } catch {
+        return { available: false, build: null, reason: 'unreachable' };
+    }
+}
+
+export function assetCdnSettings({ enabled, fixed }, providerId = defaultProvider) {
+    const validProvider = isAssetCdnProvider(providerId);
     return [{
-        ...common,
+        category: '全局设置',
+        category_en: 'Global Settings',
         id: 'assetCdn',
         type: 'boolean',
         label: '前端资源 CDN',
         label_en: 'Frontend asset CDN',
         default: false,
         value: enabled && validProvider,
-        tooltip: toggleTooltip,
-        tooltip_en: toggleTooltipEn,
+        fixed,
+        tooltip: '加速加载前端 JS、CSS、字体与内置图片；加载失败或超时时自动回退本站。',
+        tooltip_en: 'Accelerate frontend JS, CSS, fonts and built-in images; automatically falls back to this site on failure or timeout.',
     }, {
-        ...common,
+        category: '全局设置',
+        category_en: 'Global Settings',
         id: 'assetCdnProvider',
         type: 'select',
         label: 'CDN 服务商',
         label_en: 'CDN provider',
         default: defaultProvider,
         value: validProvider ? providerId : defaultProvider,
+        fixed: false,
         options: Object.entries(providers).map(([value, { label, label_en = label }]) => ({ value, label, label_en })),
-        tooltip: '浏览器直连所选 CDN，切换线路不更换已锁定的版本；加载失败时自动回退本站。页面 HTML 及所选 CDN 不支持的文件由本站提供。ZStatic 禁止未备案与违规网站使用。',
-        tooltip_en: 'Browsers connect directly to the selected CDN using the pinned version and fall back to this site on failure. HTML and unsupported file types are served by this site. ZStatic prohibits sites without an ICP filing and non-compliant sites.',
+        tooltip: '浏览器直连所选 CDN，切换线路不更换已验证版本：<br/>• jsDelivr / JSDMirror：支持全部前端静态资源<br/>• ZStatic：仅支持已备案域名，内置图片仍由本站提供',
+        tooltip_en: 'Browsers connect directly to the selected CDN with the verified version:<br/>• jsDelivr / JSDMirror: supports all frontend static assets<br/>• ZStatic: requires an ICP-filed domain; built-in images are served by this site',
     }];
 }
 
@@ -246,28 +256,33 @@ export async function resolveAssetCdnConfig(context) {
         if (!record) {
             return null;
         }
-        const { assetCdnPin, assetCdnProvider = defaultProvider } = JSON.parse(record);
-        if (!isAssetCdnProvider(assetCdnProvider)) {
+        const stored = JSON.parse(record);
+        if (!isAssetCdnEnabled(stored)) {
             return null;
         }
-        const provider = providers[assetCdnProvider];
-        const mode = assetCdnMode(context);
-        if (mode === 'local-base') {
-            const devBase = localDevCdnBase(context);
-            if (!devBase || assetCdnPin?.mode !== 'local-base') {
-                return null;
+        const providerId = stored.assetCdnProvider ?? defaultProvider;
+        if (!isAssetCdnProvider(providerId)) {
+            return null;
+        }
+        const local = await localBuild(context);
+        if (!local) {
+            return null;
+        }
+        const pinned = cleanBuild(stored.assetCdnPin?.build);
+        if (!sameBuild(pinned, local)) {
+            // Deployment upgraded while CDN remains opted in: serve local assets now and
+            // asynchronously verify the new release in the background to auto-recover CDN.
+            const task = recoverAssetCdnPin(context, local);
+            if (typeof context.waitUntil === 'function') {
+                context.waitUntil(task);
+            } else {
+                task.catch(() => {});
             }
-            return {
-                base: devBase,
-                images: provider.supportsImages !== false,
-            };
-        }
-        const build = await activePin(context, assetCdnPin, mode);
-        if (!build) {
             return null;
         }
+        const provider = providers[providerId];
         return {
-            base: `${provider.base}${packageName}@${build.packageVersion}/frontend-dist`,
+            base: `${provider.base}${packageName}@${pinned.packageVersion}/frontend-dist`,
             images: provider.supportsImages !== false,
         };
     } catch {
@@ -275,8 +290,9 @@ export async function resolveAssetCdnConfig(context) {
     }
 }
 
-// Injects the active CDN config into SPA index.html so the browser fetches static assets directly
-// from the CDN with zero per-asset redirects or KV reads, and can fall back to same-origin on error.
+// When CDN is disabled or bypassed via ?local=1, return the original response untouched (preserving
+// ETag, Cache-Control, Content-Length and native <link>/<script defer> tags).
+// When CDN is active and verified, replace the SPA HTML marker block with window.__SANYUE_ASSET_CDN__.
 export async function injectAssetCdnHtml(context, response) {
     if (!response || response.status !== 200) {
         return response;
@@ -285,8 +301,8 @@ export async function injectAssetCdnHtml(context, response) {
     if (!request || request.method !== 'GET') {
         return response;
     }
-    const { pathname } = new URL(request.url);
-    if (nonSpaPrefix.test(pathname)) {
+    const url = new URL(request.url);
+    if (url.searchParams.get('local') === '1' || nonSpaPrefix.test(url.pathname)) {
         return response;
     }
     const contentType = response.headers.get('content-type') || '';
@@ -294,12 +310,22 @@ export async function injectAssetCdnHtml(context, response) {
         return response;
     }
 
+    const cdnConfig = await resolveAssetCdnConfig(context);
+    if (!cdnConfig) {
+        return response;
+    }
+
     const html = await response.text();
+    const startIdx = html.indexOf(ASSET_CDN_START_MARKER);
+    const endIdx = startIdx !== -1
+        ? html.indexOf(ASSET_CDN_END_MARKER, startIdx + ASSET_CDN_START_MARKER.length)
+        : -1;
+
     const headers = new Headers(response.headers);
     headers.delete('content-encoding');
     headers.delete('content-length');
 
-    if (!html.includes(ASSET_CDN_MARKER)) {
+    if (startIdx === -1 || endIdx === -1) {
         return new Response(html, {
             status: response.status,
             statusText: response.statusText,
@@ -307,14 +333,13 @@ export async function injectAssetCdnHtml(context, response) {
         });
     }
 
-    const cdnConfig = await resolveAssetCdnConfig(context);
     headers.delete('etag');
     headers.set('cache-control', 'no-store');
 
-    const injection = cdnConfig
-        ? `<script data-cfasync="false">window.__SANYUE_ASSET_CDN__=${serializeInlineJson(cdnConfig)};</script>`
-        : '';
-    const rewritten = html.replace(ASSET_CDN_MARKER, () => injection);
+    const injection = `<script data-cfasync="false">window.__SANYUE_ASSET_CDN__=${serializeInlineJson(cdnConfig)};</script>`;
+    const rewritten = html.slice(0, startIdx)
+        + injection
+        + html.slice(endIdx + ASSET_CDN_END_MARKER.length);
 
     return new Response(rewritten, {
         status: response.status,

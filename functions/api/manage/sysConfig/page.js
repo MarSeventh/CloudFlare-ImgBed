@@ -1,5 +1,11 @@
 import { getDatabase } from '../../../utils/databaseAdapter.js';
-import { assetCdnAvailability, assetCdnSettings, isAssetCdnProvider } from '../../../utils/assetCdn.js';
+import {
+    assetCdnSettings,
+    getAssetCdnFastState,
+    isAssetCdnEnabled,
+    isAssetCdnProvider,
+    verifyAssetCdnBuild,
+} from '../../../utils/assetCdn.js';
 
 export async function onRequest(context) {
     // 页面设置相关，GET方法读取设置，POST方法保存设置
@@ -17,50 +23,92 @@ export async function onRequest(context) {
     // GET读取设置
     if (request.method === 'GET') {
         const stored = JSON.parse(await db.get('manage@sysConfig@page') || '{}');
+        const url = new URL(request.url);
+
+        // 异步单独校验前端资源 CDN 可用性，避免阻塞网页设置加载
+        if (url.searchParams.get('assetCdnStatus') === '1') {
+            const verification = await verifyAssetCdnBuild(context, stored, { autoPersist: true });
+            const enabled = isAssetCdnEnabled(stored);
+            return new Response(JSON.stringify({
+                available: verification.available,
+                active: verification.available && enabled,
+                reason: verification.reason,
+            }), {
+                headers: {
+                    'content-type': 'application/json',
+                    'cache-control': 'no-store',
+                },
+            });
+        }
+
         const settings = await getPageConfig(db, env, stored);
-        const availability = await assetCdnAvailability(context, stored.assetCdnPin);
-        settings.config.push(...assetCdnSettings(availability, stored.assetCdnProvider));
+        const fastState = await getAssetCdnFastState(context, stored);
+        settings.config.push(...assetCdnSettings(fastState, stored.assetCdnProvider));
 
         return new Response(JSON.stringify(settings), {
             headers: {
                 'content-type': 'application/json',
                 'cache-control': 'no-store',
             },
-        })
+        });
     }
 
     // POST保存设置
     if (request.method === 'POST') {
-        const body = await request.json()
+        const body = await request.json();
         const stored = JSON.parse(await db.get('manage@sysConfig@page') || '{}');
         const previousSettings = await getPageConfig(db, env, stored);
         // Accept only the form controls, never a client-supplied build pin or upstream URL.
+        delete body.assetCdnEnabled;
         delete body.assetCdnPin;
         delete body.assetCdnProvider;
         const toggle = body.config?.find(item => item.id === 'assetCdn');
         const provider = body.config?.find(item => item.id === 'assetCdnProvider');
-        // Store the preference separately from the pin so disabling the CDN or saving from an
-        // older client does not discard it. Changing providers never selects a different build.
+        // Store user preferences separately from the verified build pin so upgrades and unrelated
+        // saves preserve opt-in and provider selection.
         if (provider && !isAssetCdnProvider(provider.value)) {
             return new Response('Invalid asset CDN provider', { status: 400 });
         }
-        if (provider) body.assetCdnProvider = provider.value;
-        else if (Object.hasOwn(stored, 'assetCdnProvider')) body.assetCdnProvider = stored.assetCdnProvider;
-        if (toggle || provider) body.config = body.config.filter(item => item.id !== 'assetCdn' && item.id !== 'assetCdnProvider');
-        if (toggle) {
-            if (typeof toggle.value !== 'boolean') return new Response('Invalid asset CDN setting', { status: 400 });
-            if (toggle.value) {
-                const result = await assetCdnAvailability(context, stored.assetCdnPin, true);
-                if (!result.available) return new Response('No matching official frontend build', { status: 409 });
-                body.assetCdnPin = { mode: result.mode, build: result.build };
-            }
-        } else if (stored.assetCdnPin) {
-            body.assetCdnPin = stored.assetCdnPin;
+        if (provider) {
+            body.assetCdnProvider = provider.value;
+        } else if (Object.hasOwn(stored, 'assetCdnProvider')) {
+            body.assetCdnProvider = stored.assetCdnProvider;
         }
-        const settings = processAnnouncementInfo(body, previousSettings)
+        if (toggle || provider) {
+            body.config = body.config.filter(item => item.id !== 'assetCdn' && item.id !== 'assetCdnProvider');
+        }
+        const wasEnabled = isAssetCdnEnabled(stored);
+        if (toggle) {
+            if (typeof toggle.value !== 'boolean') {
+                return new Response('Invalid asset CDN setting', { status: 400 });
+            }
+            body.assetCdnEnabled = toggle.value;
+            if (toggle.value) {
+                const verification = await verifyAssetCdnBuild(context, stored);
+                if (verification.available && verification.build) {
+                    body.assetCdnPin = { build: verification.build };
+                } else if (!wasEnabled) {
+                    return new Response('No matching official frontend build', { status: 409 });
+                } else if (stored.assetCdnPin) {
+                    // Already opted in before an upgrade: keep opt-in without failing unrelated edits.
+                    body.assetCdnPin = stored.assetCdnPin;
+                }
+            } else if (stored.assetCdnPin) {
+                body.assetCdnPin = stored.assetCdnPin;
+            }
+        } else {
+            if (wasEnabled) {
+                body.assetCdnEnabled = true;
+            }
+            if (stored.assetCdnPin) {
+                body.assetCdnPin = stored.assetCdnPin;
+            }
+        }
+        const settings = processAnnouncementInfo(body, previousSettings);
 
         // 写入数据库
-        await db.put('manage@sysConfig@page', JSON.stringify(settings))
+        await db.put('manage@sysConfig@page', JSON.stringify(settings));
+        delete settings.assetCdnEnabled;
         delete settings.assetCdnPin;
         delete settings.assetCdnProvider;
 
@@ -68,9 +116,8 @@ export async function onRequest(context) {
             headers: {
                 'content-type': 'application/json',
             },
-        })
+        });
     }
-
 }
 
 export async function getPageConfig(db, env, stored) {

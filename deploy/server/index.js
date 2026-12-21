@@ -389,9 +389,6 @@ app.all('*', async (c, next) => {
     }
 
     await next();
-    if (!isFunctionPath(pathname) && c.res) {
-        c.res = await injectAssetCdnHtml({ request: c.req.raw, env: createEnv(), data: nodeRuntime }, c.res);
-    }
 });
 
 // 静态文件服务
@@ -417,8 +414,22 @@ async function fetchWithNativeResponse(request, env, executionCtx) {
     if (!response) {
         return response;
     }
+    // 在 Hono 外注入 CDN 配置，避免 Hono 合并 serveStatic 的旧 Content-Length 导致首页截断。
+    const pathname = new URL(request.url).pathname;
+    const htmlResponse = !isFunctionPath(pathname)
+        ? await injectAssetCdnHtml({
+            request,
+            env: createEnv(),
+            waitUntil: (promise) => {
+                if (promise && typeof promise.catch === 'function') {
+                    promise.catch(err => console.error('waitUntil error:', err));
+                }
+            },
+            data: nodeRuntime,
+        }, response)
+        : response;
     // 同时覆盖 Functions、静态文件、SPA 回退以及适配层生成的错误响应。
-    return withProjectHeaders(response, NativeResponse);
+    return withProjectHeaders(htmlResponse, NativeResponse);
 }
 
 serve({

@@ -208,7 +208,12 @@ export default {
         if (!matched) {
             if (env.ASSETS) {
                 const response = await env.ASSETS.fetch(request);
-                const injected = await injectAssetCdnHtml({ request, env, data: { serverRuntime: 'worker' } }, response);
+                const injected = await injectAssetCdnHtml({
+                    request,
+                    env,
+                    waitUntil: ctx.waitUntil.bind(ctx),
+                    data: { serverRuntime: 'worker' },
+                }, response);
                 return withProjectHeaders(injected);
             }
             return withProjectHeaders(new Response('Not Found', { status: 404 }));

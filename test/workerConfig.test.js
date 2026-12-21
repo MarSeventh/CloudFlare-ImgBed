@@ -36,6 +36,9 @@ describe('Worker deployment config', function () {
         assert.equal(result.status, 0, result.stderr);
         const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
         assert.equal(config.assets.binding, 'ASSETS');
+        assert.ok(Array.isArray(config.assets.run_worker_first));
+        assert.ok(config.assets.run_worker_first.includes('!/js/*'));
+        assert.ok(config.assets.run_worker_first.includes('!/css/*'));
         assert.equal(config.workers_dev, false);
         assert.equal(config.observability.enabled, true);
         assert.ok(config.compatibility_flags.includes('global_fetch_strictly_public'));
