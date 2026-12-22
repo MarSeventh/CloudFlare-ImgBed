@@ -98,7 +98,8 @@ export async function authenticate({
     authScope = AUTH_SCOPE.EITHER,
 }) {
     // 读取安全配置
-    const securityConfig = await fetchSecurityConfig(env);
+    // 管理端必须能确认站点的认证设置，读取失败时不能按未设置密码处理。
+    const securityConfig = await fetchSecurityConfig(env, { throwOnError: authScope === AUTH_SCOPE.ADMIN });
     const adminUsername = securityConfig.auth.admin.adminUsername;
     const adminPassword = securityConfig.auth.admin.adminPassword;
     const userAuthCode = securityConfig.auth.user.authCode;

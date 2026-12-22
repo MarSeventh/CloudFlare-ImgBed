@@ -95,6 +95,14 @@ D1Database.prototype.deleteFile = function(fileId) {
     return stmt.bind(fileId).run();
 };
 
+// 一次更新路径和元数据，目标主键已存在时保留两边的记录。
+D1Database.prototype.moveFile = async function(fileId, newFileId, value, metadata) {
+    const result = await this.db.prepare(
+        'UPDATE OR IGNORE files SET id = ?, metadata = ?, directory = ?, tg_bot_token = NULL WHERE id = ? AND value IS ?'
+    ).bind(newFileId, JSON.stringify(metadata), metadata.Directory, fileId, value).run();
+    return result.meta.changes > 0;
+};
+
 /**
  * 列出文件 (替代 KV.list)
  */
@@ -347,6 +355,11 @@ D1Database.prototype.deleteIndexOperation = function(operationId) {
     return stmt.bind(operationId).run();
 };
 
+D1Database.prototype.deleteIndexOperations = async function(ids) {
+    const placeholders = ids.map(() => '?').join(',');
+    await this.db.prepare('DELETE FROM index_operations WHERE id IN (' + placeholders + ')').bind(...ids).run();
+};
+
 /**
  * 列出索引操作记录
  */
@@ -363,7 +376,7 @@ D1Database.prototype.listIndexOperations = function(options) {
         params.push(processed);
     }
     
-    query += ' ORDER BY timestamp LIMIT ?';
+    query += ' ORDER BY timestamp, id LIMIT ?';
     params.push(limit);
     
     var stmt = this.db.prepare(query);

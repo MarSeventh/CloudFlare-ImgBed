@@ -2,6 +2,7 @@
 data/*
 node_modules
 /wrangler.toml
+/.dev.vars
 /deploy/worker/worker-secrets.json
 /frontend-dist/.sanyue-build.json
 .DS_Store

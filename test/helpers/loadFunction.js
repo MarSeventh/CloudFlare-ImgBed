@@ -4,18 +4,17 @@ import { dirname, resolve } from 'node:path';
 
 let sequence = 0;
 
-// Exercise real modules while isolating external dependencies. MIME and upload-format
-// imports always use the shared utilities; serverImports.mjs also checks unmodified imports
-// with the production loader, which this isolated loader cannot validate.
+// Keep shared validation and permission rules real when isolating external dependencies.
+// serverImports.mjs checks unmodified imports with the production loader.
 export async function loadFunction(path, mocks = {}, globals = {}) {
     const filename = resolve(path);
     const key = `__functionTest${sequence++}`;
     globalThis[key] = { mocks, globals };
     let source = await readFile(filename, 'utf8');
     source = source.replace(/^import\s+\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"];\r?\n/gm, (_, names, specifier) => {
-        if (/\/(?:mimeTypes|uploadFormat)(?:\.js)?$/.test(specifier)) {
-            const mimePath = specifier.endsWith('.js') ? specifier : `${specifier}.js`;
-            return `import {${names}} from ${JSON.stringify(pathToFileURL(resolve(dirname(filename), mimePath)).href)};\n`;
+        if (/\/(?:fileBatch|fileId|managePermissions|mimeTypes|uploadFormat)(?:\.js)?$/.test(specifier)) {
+            const modulePath = specifier.endsWith('.js') ? specifier : `${specifier}.js`;
+            return `import {${names}} from ${JSON.stringify(pathToFileURL(resolve(dirname(filename), modulePath)).href)};\n`;
         }
         return `const {${names.replace(/\s+as\s+/g, ':')}} = globalThis.${key}.mocks;\n`;
     });

@@ -42,7 +42,7 @@ npm ci
 npm start
 ```
 
-`npm start` runs the local Pages development server on port `8080`, with local state under `data/`. To exercise the Node.js server deployment, use `npm run start:docker`; this runs the server directly and does not build a Docker image. See the [deployment configuration guide](https://cfbed.sanyue.de/en/deployment/configuration) for environment and storage settings.
+`npm start` runs the local Pages development server on port `8080`, with local state under `data/`. To exercise the Node.js server deployment, use `npm run start:docker`. This runs the server directly without building a Docker image. See [Environment Variables](https://cfbed.sanyue.de/en/config/environment) for runtime options and [Upload Settings](https://cfbed.sanyue.de/en/config/upload) for storage channels.
 
 Before submitting:
 

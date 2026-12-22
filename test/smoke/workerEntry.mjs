@@ -54,6 +54,41 @@ const asset = await call('/css/app.css');
 assert.equal(asset.headers.get('Content-Type'), 'text/css');
 assert.equal(asset.headers.get('Cache-Control'), 'public, max-age=3600');
 assert.equal(await asset.text(), 'body { color: red; }');
+// A verified pin injects CDN config into SPA index.html while leaving static assets and disabled/local requests untouched.
+const build = { schemaVersion: 1, packageName: 'cloudflare-imgbed', version: '2.7.9',
+    commit: 'a'.repeat(40), buildId: 'a'.repeat(20), packageVersion: '2.7.9-commit.g' + 'a'.repeat(20),
+    dirty: false, frontendDistSha256: 'b'.repeat(64) };
+const spaHtml = '<!doctype html><html><head><!--__SANYUE_ASSET_CDN_START__--><script defer src="/js/app.js"></script><!--__SANYUE_ASSET_CDN_END__--></head><body><div id="app"></div></body></html>';
+let cdnEnabled = true;
+let provider;
+env.img_url = { get: async () => JSON.stringify({ assetCdnEnabled: cdnEnabled, assetCdnPin: { build }, assetCdnProvider: provider }) };
+env.ASSETS = { fetch: async input => {
+    const pathname = new URL(input.url ?? input).pathname;
+    if (pathname === '/.sanyue-build.json') return Response.json(build);
+    if (pathname === '/' || pathname === '/dashboard') {
+        return new Response(spaHtml, { headers: { 'Content-Type': 'text/html; charset=utf-8', ETag: '"spa-v1"' } });
+    }
+    return new Response('local asset', { headers: { 'Content-Type': 'application/javascript' } });
+} };
+const spa = await call('/dashboard');
+assert.equal(spa.status, 200);
+assert.equal(spa.headers.get('Cache-Control'), 'no-store');
+assert.equal(spa.headers.get('ETag'), null);
+assert.ok((await spa.text()).includes(`window.__SANYUE_ASSET_CDN__={"base":"https://cdn.jsdelivr.net/npm/cloudflare-imgbed@${build.packageVersion}/frontend-dist","images":true};`));
+const localBypass = await call('/?local=1');
+assert.equal(localBypass.headers.get('ETag'), '"spa-v1"');
+assert.equal(await localBypass.text(), spaHtml);
+const staticJs = await call('/js/app.js?private=1');
+assert.equal(staticJs.status, 200);
+assert.equal(await staticJs.text(), 'local asset');
+provider = 'zstatic';
+const zstaticSpa = await call('/');
+assert.ok((await zstaticSpa.text()).includes(`window.__SANYUE_ASSET_CDN__={"base":"https://s4.zstatic.net/npm/cloudflare-imgbed@${build.packageVersion}/frontend-dist","images":false};`));
+cdnEnabled = false;
+const disabledSpa = await call('/');
+assert.equal(disabledSpa.headers.get('ETag'), '"spa-v1"');
+assert.equal(await disabledSpa.text(), spaHtml);
+delete env.img_url;
 delete env.ASSETS;
 
 // Permanent file: cached publicly, then given an expiry, then due

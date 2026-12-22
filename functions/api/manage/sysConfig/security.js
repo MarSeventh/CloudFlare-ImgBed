@@ -47,7 +47,14 @@ export async function onRequest(context) {
         const newSettings = body
 
         // 覆盖设置，apiTokens不在这里修改
-        settings.upload = newSettings.upload || settings.upload
+        if (newSettings.upload) {
+            // 旧版管理页面保存其他设置时不会提交 IP 记录开关。
+            const { recordUploadIp = settings.upload.recordUploadIp } = newSettings.upload
+            if (typeof recordUploadIp !== 'boolean') {
+                return new Response('Invalid recordUploadIp setting', { status: 400 })
+            }
+            settings.upload = { ...settings.upload, ...newSettings.upload, recordUploadIp }
+        }
         settings.access = newSettings.access || settings.access
         settings.access.userSessionMaxAge = normalizeSessionMaxAgeDays(settings.access.userSessionMaxAge)
         settings.access.adminSessionMaxAge = normalizeSessionMaxAgeDays(settings.access.adminSessionMaxAge)
@@ -159,6 +166,7 @@ export async function getSecurityConfig(db, env) {
     // 上传管理
     const kvUpload = settingsKV.upload || {}
     const upload = {
+        recordUploadIp: kvUpload.recordUploadIp ?? true,
         moderate: {
             enabled: kvUpload.moderate?.enabled ?? false,
             channel: kvUpload.moderate?.channel || 'moderatecontent.com', // [moderatecontent.com, nsfwjs]

@@ -43,7 +43,7 @@ export class WebDAVAPI {
         return headers;
     }
 
-    async ensureDirectory(path) {
+    async ensureDirectory(path, batch) {
         if (!this.createDirectory) return;
 
         const dirParts = getDirectoryParts(path);
@@ -52,15 +52,30 @@ export class WebDAVAPI {
         let currentPath = '';
         for (const part of dirParts) {
             currentPath = currentPath ? `${currentPath}/${part}` : part;
-            const response = await davFetch(this.buildObjectUrl(currentPath), {
-                method: 'MKCOL',
-                headers: this.getRequestHeaders(),
-            });
-
-            // 405 commonly means the collection already exists. Some servers return 200/204.
-            if (![200, 201, 204, 405].includes(response.status)) {
-                throw new Error(`WebDAV MKCOL failed for ${currentPath}: ${response.status} ${response.statusText}`);
+            const url = this.buildObjectUrl(currentPath);
+            if (!batch) {
+                await this.makeDirectory(url);
+                continue;
             }
+            // 同一批并发移动的文件共享父目录创建请求。
+            const key = this.username + '\n' + url;
+            if (!batch.directories.has(key)) {
+                if (batch.budget.remaining <= 0) {
+                    throw Object.assign(new Error('WebDAV directory request limit reached'), { code: 'BATCH_LIMIT' });
+                }
+                batch.budget.remaining--;
+                batch.directories.set(key, this.makeDirectory(url));
+            }
+            await batch.directories.get(key);
+        }
+    }
+
+    async makeDirectory(url) {
+        const response = await davFetch(url, { method: 'MKCOL', headers: this.getRequestHeaders() });
+        await response.body?.cancel();
+        // 405 commonly means the collection already exists. Some servers return 200/204.
+        if (![200, 201, 204, 405].includes(response.status)) {
+            throw new Error(`WebDAV MKCOL failed: ${response.status} ${response.statusText}`);
         }
     }
 
@@ -97,8 +112,8 @@ export class WebDAVAPI {
         return response;
     }
 
-    async moveFile(oldPath, newPath, overwrite = true) {
-        await this.ensureDirectory(newPath);
+    async moveFile(oldPath, newPath, overwrite = true, batch) {
+        await this.ensureDirectory(newPath, batch);
 
         const response = await davFetch(this.buildObjectUrl(oldPath), {
             method: 'MOVE',
@@ -110,7 +125,9 @@ export class WebDAVAPI {
 
         if (!isSuccessStatus(response.status)) {
             const detail = await safeReadResponseText(response);
-            throw new Error(`WebDAV MOVE failed: ${response.status} ${response.statusText}${detail ? ` - ${detail}` : ''}`);
+            const error = new Error(`WebDAV MOVE failed: ${response.status} ${response.statusText}${detail ? ` - ${detail}` : ''}`);
+            error.status = response.status;
+            throw error;
         }
 
         return true;

@@ -4,12 +4,11 @@ import { cleanPersistedMetadata } from './metadata/metadataSecurity.js';
 import { mergeTags, validateTag } from './tagHelpers.js';
 import { purgePublicFileListCache, purgeRandomFileListCache } from './purgeCache.js';
 import { APIError, errorResult } from './apiResponse.js';
+import { isFileId } from './fileId.js';
 
 const encoder = new TextEncoder();
 export function validateFileId(fileId) {
-    if (typeof fileId !== 'string' || !fileId || encoder.encode(fileId).length > 512 ||
-        fileId.startsWith('manage@') || fileId.startsWith('/') || fileId.includes('\\') ||
-        fileId.split('/').some(part => !part || part === '.' || part === '..') || /[\u0000-\u001f]/.test(fileId)) {
+    if (!isFileId(fileId) || encoder.encode(fileId).length > 512) {
         throw new APIError('INVALID_FILE', 'Invalid file ID.');
     }
 }

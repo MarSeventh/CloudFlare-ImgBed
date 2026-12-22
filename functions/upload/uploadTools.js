@@ -51,22 +51,22 @@ export function generateShortId(length = 8) {
     return result;
 }
 
+export async function getUploadIpMetadata(ip, securityConfig) {
+    const { recordUploadIp, ipQuery } = securityConfig.upload;
+    if (!recordUploadIp || !ip) return {};
+
+    const metadata = { UploadIP: ip };
+    if (ipQuery?.enabled && ipQuery.channel === 'customApi') {
+        metadata.UploadAddress = await queryIpLocation(ip, ipQuery.customApi);
+    }
+    return metadata;
+}
+
 const UNKNOWN_IP_ADDRESS = '未知';
 
-// 获取IP地址
-export async function getIPAddress(env, ip, securityConfig = null) {
-    if (!env || !ip) return UNKNOWN_IP_ADDRESS;
-
+async function queryIpLocation(ip, customApi) {
     try {
-        const config = securityConfig || await fetchSecurityConfig(env);
-        const ipQuery = config?.upload?.ipQuery;
-
-        if (!ipQuery?.enabled || ipQuery.channel !== 'customApi') {
-            return UNKNOWN_IP_ADDRESS;
-        }
-
-        const customApi = ipQuery.customApi || {};
-        if (!customApi.url) {
+        if (!customApi?.url) {
             return UNKNOWN_IP_ADDRESS;
         }
 

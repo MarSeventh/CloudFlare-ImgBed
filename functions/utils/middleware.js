@@ -3,15 +3,11 @@ import '@sentry/tracing';
 import { fetchOthersConfig } from "./sysConfig";
 import { checkDatabaseConfig as checkDbConfig } from './databaseAdapter.js';
 
-let disableTelemetry = false;
-
 export async function errorHandling(context) {
-  // 读取KV中的设置
   const othersConfig = await fetchOthersConfig(context.env);
-  disableTelemetry = !othersConfig.telemetry.enabled;
 
   const env = context.env;
-  if (!disableTelemetry) {
+  if (othersConfig.telemetry.enabled) {
     context.data.telemetry = true;
     // 直接使用本地配置，默认采样率为 100%，无需请求远程配置。
     const configuredSampleRate = Number(env.sampleRate ?? 1);
@@ -29,11 +25,7 @@ export async function errorHandling(context) {
 }
 
 export async function telemetryData(context) {
-  // 读取KV中的设置
-  const othersConfig = await fetchOthersConfig(context.env);
-  disableTelemetry = !othersConfig.telemetry.enabled;
-  
-  if (!disableTelemetry) {
+  if (context.data.telemetry) {
     try {
       const parsedHeaders = {};
       context.request.headers.forEach((value, key) => {

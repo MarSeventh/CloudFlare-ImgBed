@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { createS3Client, normalizeS3UserAgent } from '../functions/utils/storage/s3Client.js';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
@@ -60,6 +63,50 @@ describe('read and list files', () => {
         assert.deepEqual(recursive.files.map(file => file.name), ['album/a.png', 'album/b.png', 'album/sub/c.png']);
         assert.equal((await list('dir=album&count=-1&sum=true')).sum, 3);
         assert.deepEqual((await list('dir=album&search=B.PNG')).files.map(file => file.name), ['album/b.png']);
+    });
+
+    it('counts matching files across nested folders while the next index batch is pending', async () => {
+        const fixture = await managementFixture();
+        await fixture.seed([]);
+        const followUps = [];
+        const index = await loadFunction('functions/utils/indexManager.js', fixture.mocks, {
+            fetch: async url => {
+                followUps.push(new URL(url).searchParams.get('action'));
+                return new Response('scheduled');
+            },
+        });
+        const route = await loadFunction('functions/api/manage/list.js', { ...fixture.mocks, ...index });
+        const ctx = context('https://test/api/manage/list?dir=album&fileType=image&count=-1&sum=true');
+        for (let i = 0; i < 31; i++) {
+            const directory = i === 0 ? 'albumish/' : 'album/nested/';
+            const fileId = directory + i + (i === 1 ? '.txt' : '.png');
+            const metadata = { TimeStamp: i + 1, Directory: directory, FileType: i === 1 ? 'text/plain' : 'image/png' };
+            await fixture.db.put(fileId, 'record', { metadata });
+            await index.addFileToIndex(ctx, fileId, metadata);
+        }
+
+        const first = await route.onRequest(ctx);
+        assert.equal(first.status, 200);
+        assert.deepEqual(followUps, ['merge-operations']);
+        assert.equal((await first.json()).sum, 29);
+        const next = await route.onRequest(ctx);
+        assert.equal((await next.json()).sum, 29);
+    });
+
+    it('falls back to file records when pending operations cannot be listed and reports a failed fallback', async () => {
+        const fixture = await managementFixture();
+        await fixture.seed([]);
+        await fixture.db.put('album/a.png', 'record', { metadata: { TimeStamp: 1 } });
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        const ctx = context('https://test/api/manage/list?dir=album&count=-1&sum=true');
+        const list = fixture.db.list;
+        fixture.db.list = options => {
+            if (options.prefix.startsWith('manage@')) throw new Error('Index unavailable');
+            return list(options);
+        };
+        assert.equal((await (await route.onRequest(ctx)).json()).sum, 1);
+        fixture.db.list = async () => { throw new Error('Database unavailable'); };
+        assert.equal((await route.onRequest(ctx)).status, 503);
     });
 
     it('returns explicit errors for malformed IDs and missing records without reading storage', async () => {
@@ -130,6 +177,102 @@ describe('read and list files', () => {
             if (previousCaches === undefined) delete globalThis.caches;
             else globalThis.caches = previousCaches;
         }
+    });
+
+    it('streams Cloudflare S3 ranges through a short-lived object URL and preserves the upstream result', async () => {
+        await db.put('photo.jpg', '', { metadata: { Channel: 'S3', FileType: 'image/jpeg' } });
+        const channel = {
+            endpoint: 'https://storage.invalid', region: 'us-west-001', pathStyle: true,
+            bucketName: 'photos', key: 'folder/a b.jpg', accessKeyId: 'test', secretAccessKey: 'test',
+            userAgent: 'gallery/1', cdnDomain: 'https://cdn.invalid',
+        };
+        let reads = 0;
+        const requests = [];
+        const route = await loadFunction('functions/file/[[path]].js', {
+            ...mocks, ...fileTools, ...imageTransform, createS3Client, normalizeS3UserAgent,
+            GetObjectCommand, getSignedUrl,
+            fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
+            resolveS3Credentials: async () => { reads++; return channel; },
+            buildCdnFileUrl: domain => domain,
+        }, {
+            fetch: async (url, init) => {
+                if (url === channel.cdnDomain) return new Response(null, { status: 503 });
+                requests.push(new Request(url, init));
+                const range = init.headers.get('Range');
+                if (range === 'bytes=0-0') return new Response('a', {
+                    status: 206, headers: { 'Content-Length': '1', 'Content-Range': 'bytes 0-0/3' },
+                });
+                if (range === 'bytes=3-') return new Response('upstream error', {
+                    status: 416, headers: { 'Content-Range': 'bytes */3' },
+                });
+                return new Response('abc', { headers: { 'Content-Length': '3' } });
+            },
+        });
+        for (const [runtime, range, status, body, contentRange] of [
+            ['pages', 'bytes=0-0', 206, 'a', 'bytes 0-0/3'],
+            ['worker', 'bytes=1-', 200, 'abc', null],
+            ['pages', 'bytes=3-', 416, '', 'bytes */3'],
+        ]) {
+            const response = await route.onRequest(createContext('https://test/file/photo.jpg', {
+                env: { SERVER_RUNTIME: runtime }, headers: { Range: range }, params: { path: 'photo.jpg' },
+            }));
+            assert.equal(response.status, status);
+            assert.equal(response.headers.get('Content-Range'), contentRange);
+            assert.equal(await response.text(), body);
+            const upstream = requests.at(-1);
+            const url = new URL(upstream.url);
+            assert.equal(url.pathname, '/photos/folder/a%20b.jpg');
+            assert.equal(url.searchParams.get('X-Amz-Expires'), '60');
+            assert.equal(url.searchParams.get('X-Amz-SignedHeaders'), 'host');
+            assert.equal(upstream.redirect, 'manual');
+            assert.equal(upstream.headers.get('Range'), range);
+            assert.equal(upstream.headers.get('Accept-Encoding'), 'identity');
+            assert.equal(upstream.headers.get('User-Agent'), channel.userAgent);
+            channel.cdnDomain = '';
+        }
+        assert.equal(reads, 3);
+        assert.equal(requests.length, 3);
+    });
+
+    it('keeps S3 HEAD and full downloads on the SDK and handles Node range responses', async () => {
+        await db.put('photo.jpg', '', { metadata: { Channel: 'S3', FileType: 'image/jpeg' } });
+        const commands = [];
+        const route = await loadFunction('functions/file/[[path]].js', {
+            ...mocks, ...fileTools, ...imageTransform, GetObjectCommand, HeadObjectCommand,
+            fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
+            resolveS3Credentials: async () => ({ bucketName: 'photos', key: 'photo.jpg' }),
+            buildCdnFileUrl: () => '',
+            createS3Client: () => ({
+                async send(command) {
+                    commands.push(command);
+                    if (command.input.Range === 'bytes=3-') {
+                        throw Object.assign(new Error('InvalidRange'), {
+                            $metadata: { httpStatusCode: 416 }, $response: { headers: { 'content-range': 'bytes */3' } },
+                        });
+                    }
+                    return {
+                        $metadata: { httpStatusCode: 200 }, ContentLength: 3,
+                        Body: command instanceof HeadObjectCommand ? undefined : new Response('abc').body,
+                    };
+                },
+            }),
+        });
+        for (const [runtime, method, range, status, body] of [
+            ['pages', 'HEAD', 'bytes=0-0', 200, ''],
+            ['worker', 'GET', null, 200, 'abc'],
+            ['node', 'GET', 'bytes=1-', 200, 'abc'],
+            ['node', 'GET', 'bytes=3-', 416, ''],
+        ]) {
+            const response = await route.onRequest(createContext('https://test/file/photo.jpg', {
+                method, env: { SERVER_RUNTIME: runtime }, headers: range ? { Range: range } : {}, params: { path: 'photo.jpg' },
+            }));
+            assert.equal(response.status, status);
+            assert.equal(await response.text(), body);
+            if (status === 416) assert.equal(response.headers.get('Content-Range'), 'bytes */3');
+            else assert.equal(response.headers.get('Content-Length'), '3');
+        }
+        assert.ok(commands[0] instanceof HeadObjectCommand);
+        assert.deepEqual(commands.map(command => command.input.Range), [undefined, undefined, 'bytes=1-', 'bytes=3-']);
     });
 
     it('preserves GET/HEAD/Range response behavior and Content-Type parameters without historical inference', async () => {

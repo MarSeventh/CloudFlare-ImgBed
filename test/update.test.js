@@ -130,6 +130,64 @@ describe('update files', () => {
         });
     }
 
+    it('rejects a move to the source, a descendant or an occupied path without touching storage', async () => {
+        await fixture.db.put('taken/photo.png', 'keep');
+        fixture.objects.set('taken/photo.png', 'other');
+        for (const [id, query] of [
+            ['album/photo.png', '?dist=album'],
+            ['album/photo.png', '?dist=taken'],
+            ['album', '?folder=true&dist=album/nested'],
+            ['album', '?folder=true&dist='],
+        ]) {
+            const response = await move.onRequest(context('move', { id, query }));
+            assert.equal(response.ok, false);
+        }
+        assert.equal(await fixture.db.get('taken/photo.png'), 'keep');
+        assert.equal(fixture.objects.get('taken/photo.png'), 'other');
+        assert.equal(fixture.objects.get('album/photo.png'), 'file-content');
+        assert.equal(await fixture.db.get('album/photo.png'), 'record-value');
+    });
+
+    it('moves unindexed descendants without overwriting conflicts or including similarly named folders', async () => {
+        await fixture.db.put('album/sub/photo.png', 'new', { metadata: original });
+        fixture.objects.set('album/sub/photo.png', 'nested');
+        await fixture.db.put('albumish/keep.png', 'sibling', { metadata: original });
+        await fixture.db.put('to/album/photo.png', 'existing', { metadata: original });
+        const ctx = context('move', { id: 'album', query: '?folder=true&dist=to' });
+        const body = await (await move.onRequest(ctx)).json();
+        assert.equal(body.success, false);
+        assert.deepEqual(body.failed, ['album/photo.png']);
+        assert.deepEqual(body.processed, [{ fileId: 'album/sub/photo.png', newFileId: 'to/album/sub/photo.png' }]);
+        assert.equal(await fixture.db.get('albumish/keep.png'), 'sibling');
+        assert.equal(await fixture.db.get('to/album/photo.png'), 'existing');
+        assert.equal(fixture.objects.get('to/album/sub/photo.png'), 'nested');
+        assert.equal(fixture.objects.has('album/sub/photo.png'), false);
+        const index = await fixture.readFiles(ctx);
+        assert.deepEqual(index.files.map(file => file.id).sort(), ['album/photo.png', 'to/album/sub/photo.png']);
+    });
+
+    it('keeps the saved destination when KV loses the response after deleting the source', async () => {
+        const remove = fixture.db.delete;
+        fixture.db.delete = async id => {
+            await remove(id);
+            throw new Error('Connection lost');
+        };
+        const result = await move.moveBatch(context('move'), { fileIds: ['album/photo.png'], dist: 'to' });
+        assert.equal(result.success, false);
+        assert.equal(result.details[0].error, 'VERIFY_MOVE');
+        assert.equal(await fixture.db.get('to/photo.png'), 'record-value');
+        assert.equal(fixture.objects.get('to/photo.png'), 'file-content');
+    });
+
+    it('keeps the original object if the destination record cannot be saved', async () => {
+        fixture.db.put = async () => { throw new Error('write failed'); };
+        const response = await move.onRequest(context('move', { query: '?dist=to' }));
+        assert.equal(response.ok, false);
+        assert.equal(fixture.objects.get('album/photo.png'), 'file-content');
+        assert.equal(fixture.objects.has('to/photo.png'), false);
+        assert.equal(await fixture.db.get('album/photo.png'), 'record-value');
+    });
+
     for (const action of ['rename', 'move']) {
         it(`preserves the source when ${action} cannot copy the R2 object`, async () => {
             fixture.env.img_r2.put = async () => { throw new Error('storage unavailable'); };

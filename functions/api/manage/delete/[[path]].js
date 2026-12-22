@@ -1,8 +1,10 @@
 import { createS3Client } from '../../../utils/storage/s3Client.js';
 import { DeleteObjectCommand } from "@aws-sdk/client-s3";
-import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
+import { mapConcurrent, resolveBatch, runBatch } from "../../../utils/fileBatch.js";
+import { purgeFileBatch, purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
 import { removeFileFromIndex, batchRemoveFilesFromIndex } from "../../../utils/indexManager.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { isFileId } from '../../../utils/fileId.js';
 import { getSubrequestBudget, buildExpiryMarkerKey, getExpiresAt, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
 import { DiscordAPI } from '../../../utils/storage/discordAPI.js';
 import { HuggingFaceAPI } from '../../../utils/storage/huggingfaceAPI.js';
@@ -23,108 +25,19 @@ const corsHeaders = {
 };
 
 export async function onRequest(context) {
-    const { request, env, params, waitUntil } = context;
+    const { request, env, params } = context;
 
     const url = new URL(request.url);
 
-    // 读取folder参数，判断是否为文件夹删除请求
-    const folder = url.searchParams.get('folder');
-    if (folder === 'true') {
+    if (url.searchParams.get('folder') === 'true') {
         try {
-            params.path = decodeURIComponent(params.path);
-            // 使用队列存储需要处理的文件夹
-            const folderQueue = [{
-                path: params.path.split(',').join('/')
-            }];
-
-            const deletedFiles = [];
-            const missingFiles = [];
-            const failedFiles = [];
-            const details = [];
-            // Under a subrequest limit, listing requests and each file's one storage request are counted against the allowance when listed;
-            // chunked files that need several Discord messages are skipped first and deleted with what's left after all ordinary files, so they don't take ordinary files' requests
-            const requestBudget = createDeleteRequestBudget(env, 0);
-            const deferredFiles = [];
-            if (requestBudget) requestBudget.deferChunked = true;
-
-            const deleteListedFile = async (file, expectedValue) => {
-                const fileId = file.name;
-                const cdnUrl = `https://${url.hostname}/file/${fileId}`;
-
-                const result = await deleteFile(env, fileId, cdnUrl, url, { requestBudget, expectedValue });
-                if (requestBudget?.deferred) {
-                    deferredFiles.push({ file, value: requestBudget.deferred.value });
-                    requestBudget.deferred = null;
-                    return;
-                }
-                const success = !!(result && result.deleted);
-                details.push({ fileId, success, existed: !!result?.existed, error: success ? '' : 'Delete file failed' });
-                if (success) {
-                    // 记录不存在也计入 deleted，由 missing/details 标识。
-                    deletedFiles.push(fileId);
-                    if (!result.existed) missingFiles.push(fileId);
-                } else {
-                    failedFiles.push(fileId);
-                }
-            };
-
-            while (folderQueue.length > 0) {
-                const currentFolder = folderQueue.shift();
-
-                // 获取指定目录下的所有文件
-                const listUrl = new URL(`${url.origin}/api/manage/list?count=-1&dir=${currentFolder.path}`);
-                const listRequest = new Request(listUrl, {
-                    headers: request.headers,
-                });
-                const listResponse = await fetch(listRequest);
-                const listData = await listResponse.json();
-
-                const files = listData.files;
-                if (requestBudget) requestBudget.remaining -= 1 + files.length;
-
-                // 处理当前文件夹下的所有文件
-                for (const file of files) {
-                    await deleteListedFile(file);
-                }
-
-                // 将子文件夹添加到队列
-                const directories = listData.directories;
-                for (const dir of directories) {
-                    folderQueue.push({
-                        path: dir
-                    });
-                }
-            }
-
-            // Finally delete the skipped chunked files; when their other chunk messages don't fit what's left, send nothing and keep the record
-            if (requestBudget) requestBudget.deferChunked = false;
-            for (const { file, value } of deferredFiles) {
-                await deleteListedFile(file, value);
-            }
-
-            // 批量从索引中删除文件
-            if (deletedFiles.length > 0) {
-                waitUntil(batchRemoveFilesFromIndex(context, deletedFiles));
-            }
-
-            return new Response(JSON.stringify({
-                success: true,
-                deleted: deletedFiles,
-                failed: failedFiles,
-                missing: missingFiles,
-                details
-            }), {
-                headers: { 'Content-Type': 'application/json', ...corsHeaders }
-            });
-
-        } catch (e) {
-            return new Response(JSON.stringify({
-                success: false,
-                error: e.message
-            }), {
-                status: 400,
-                headers: { 'Content-Type': 'application/json', ...corsHeaders }
-            });
+            const folder = decodeURIComponent(params.path).split(',').join('/');
+            const result = await deleteBatch(context, { folder, cursor: url.searchParams.get('cursor') });
+            // 旧版文件夹接口的 failed 为文件 ID 数组。
+            result.failed = result.failed.map(item => item.fileId);
+            return Response.json(result, { headers: corsHeaders });
+        } catch (error) {
+            return Response.json({ success: false, error: error.message }, { status: 400, headers: corsHeaders });
         }
     }
 
@@ -140,7 +53,8 @@ export async function onRequest(context) {
             throw new Error('Delete file failed');
         } else {
             // 记录不存在时也可能有残留索引，因此仍需清理。
-            waitUntil(removeFileFromIndex(context, fileId));
+            const index = await removeFileFromIndex(context, fileId);
+            if (!index.success) throw new Error('File deleted but index update failed');
         }
 
         return new Response(JSON.stringify({
@@ -162,6 +76,46 @@ export async function onRequest(context) {
     }
 }
 
+export function deleteBatch(context, payload) {
+    return runBatch(context, 'delete', payload, deletePage);
+}
+
+async function deletePage(context, payload, budget) {
+    const { env, request } = context;
+    const url = new URL(request.url);
+    const db = getDatabase(env);
+    const { fileIds, nextCursor, hasMore = false } = await resolveBatch(db, env, 'delete', payload);
+    const batch = { db };
+    const requestBudget = createDeleteRequestBudget(env, fileIds.length);
+    const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
+        const result = await deleteFile(env, fileId, null, url, { requestBudget, batch });
+        return {
+            fileId,
+            success: result.deleted,
+            existed: result.existed,
+            error: result.deleted ? '' : 'Delete file failed',
+            code: result.code,
+            retryable: !result.deleted && result.existed && !['FILE_CHANGED', 'TOO_MANY_PARTS'].includes(result.code),
+        };
+    });
+    if (budget && requestBudget) budget.remaining = Math.min(budget.remaining, requestBudget.remaining);
+    const deleted = details.filter(item => item.success).map(item => item.fileId);
+    const missing = details.filter(item => item.success && !item.existed).map(item => item.fileId);
+    const failed = details.filter(item => !item.success).map(({ fileId, error }) => ({ fileId, error }));
+    let indexPending = false;
+    if (deleted.length) {
+        const index = await batchRemoveFilesFromIndex(context, deleted);
+        indexPending = !index.success;
+        const removed = details.filter(item => item.success && item.existed).map(item => item.fileId);
+        const directories = removed.map(id => id.split('/').slice(0, -1).join('/'));
+        context.waitUntil(purgeFileBatch(env, url.origin, removed, directories));
+    }
+    return {
+        success: !failed.length && !indexPending && !hasMore,
+        deleted, missing, failed, details, indexPending, nextCursor, hasMore,
+    };
+}
+
 // 按渠道删除存储中的文件对象，不处理数据库记录；返回 false 表示渠道删除失败
 // 有效期清理先删除存储、再按条件删除记录，并据返回值决定是否保留记录重试，因此单独导出
 // options.requestBudget ({ remaining }) is the allowance beyond each file's one storage request; it limits extra requests
@@ -175,22 +129,22 @@ export async function deleteStoredFile(env, fileId, img, options = {}) {
 
     // S3 渠道的图片，需要删除S3中对应的图片
     if (img.metadata?.Channel === 'S3') {
-        return await deleteS3File(env, img);
+        return await deleteS3File(env, img, options.batch);
     }
 
     // Discord 渠道的图片，需要删除 Discord 中对应的消息
     if (img.metadata?.Channel === 'Discord') {
-        return await deleteDiscordFile(env, img, options.requestBudget);
+        return await deleteDiscordFile(env, img, options);
     }
 
     // HuggingFace 渠道的图片，需要删除 HuggingFace 中对应的文件
     if (img.metadata?.Channel === 'HuggingFace') {
-        return await deleteHuggingFaceFile(env, img);
+        return await deleteHuggingFaceFile(env, img, options.batch);
     }
 
     // WebDAV 渠道的图片，需要删除 WebDAV 中对应的文件
     if (img.metadata?.Channel === 'WebDAV') {
-        return await deleteWebDAVFile(env, img);
+        return await deleteWebDAVFile(env, img, options.batch);
     }
 
     // R2 删除失败会抛出；Telegram、外链等渠道只删除记录
@@ -206,9 +160,13 @@ export function createDeleteRequestBudget(env, fileCount) {
 
 // Core function to delete one file; for options.requestBudget see deleteStoredFile
 export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
+    if (!isFileId(fileId)) {
+        return { deleted: false, existed: false, code: 'INVALID_FILE' };
+    }
+
     try {
         // 读取图片信息
-        const db = getDatabase(env);
+        const db = options.batch?.db ?? getDatabase(env);
         const img = await db.getWithMetadata(fileId);
 
         // 如果文件记录不存在，直接返回成功（幂等删除），标记 existed=false 供调用方区分
@@ -217,14 +175,8 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
             return { deleted: true, existed: false };
         }
 
-        // Chunked file deleted later: if the record was replaced by a new upload with the same name, don't delete it; keep the new file
-        if (options.expectedValue !== undefined && img.value !== options.expectedValue) {
-            console.warn(`File ${fileId} was replaced before its deferred deletion, keeping it`);
-            return { deleted: false, existed: true };
-        }
-
         if (!await deleteStoredFile(env, fileId, img, options)) {
-            throw new Error('storage channel reported a failed deletion');
+            return { deleted: false, existed: true, code: options.failureCode || 'STORAGE' };
         }
 
         // Deleting a Discord chunked file message by message takes a while: read the record again before deleting it;
@@ -233,7 +185,7 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
             const current = await db.getWithMetadata(fileId);
             if (!isMissingRecord(current) && current.value !== img.value) {
                 console.warn(`File ${fileId} was replaced while its Discord messages were being deleted, keeping it`);
-                return { deleted: false, existed: true };
+                return { deleted: false, existed: true, code: 'FILE_CHANGED' };
             }
         }
 
@@ -251,13 +203,12 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
             }
         }
 
-        // 清除CDN缓存
-        await purgeCFCache(env, cdnUrl);
-
-        // 清除 api/randomFileList 等API缓存
-        const normalizedFolder = fileId.split('/').slice(0, -1).join('/');
-        await purgeRandomFileListCache(url.origin, normalizedFolder);
-        await purgePublicFileListCache(url.origin, normalizedFolder);
+        if (!options.batch) {
+            await purgeCFCache(env, cdnUrl);
+            const directory = fileId.split('/').slice(0, -1).join('/');
+            await purgeRandomFileListCache(url.origin, directory);
+            await purgePublicFileListCache(url.origin, directory);
+        }
 
         return { deleted: true, existed: true };
     } catch (e) {
@@ -267,10 +218,10 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
 }
 
 // 删除 S3 渠道的图片
-async function deleteS3File(env, img) {
-    const db = getDatabase(env);
-    const s3Credentials = await resolveS3Credentials(db, env, img.metadata);
-    const s3Client = createS3Client(s3Credentials);
+async function deleteS3File(env, img, batch) {
+    const db = batch?.db ?? getDatabase(env);
+    const s3Credentials = await resolveS3Credentials(db, env, img.metadata, batch);
+    const s3Client = createS3Client(s3Credentials, batch && env.SERVER_RUNTIME !== 'node' ? { maxAttempts: 1 } : {});
 
     const bucketName = s3Credentials.bucketName;
     const key = s3Credentials.key;
@@ -288,9 +239,10 @@ async function deleteS3File(env, img) {
 }
 
 // 删除 Discord 渠道的图片（删除 Discord 消息）
-async function deleteDiscordFile(env, img, requestBudget) {
-    const db = getDatabase(env);
-    const discordCredentials = await resolveDiscordCredentials(db, env, img.metadata);
+async function deleteDiscordFile(env, img, options) {
+    const { batch, requestBudget } = options;
+    const db = batch?.db ?? getDatabase(env);
+    const discordCredentials = await resolveDiscordCredentials(db, env, img.metadata, batch);
     const botToken = discordCredentials.botToken;
     const channelId = discordCredentials.channelId;
     // Chunked files have no DiscordMessageId; each chunk's message ID is in the chunk list in the record value
@@ -308,13 +260,8 @@ async function deleteDiscordFile(env, img, requestBudget) {
     // of the chunks is never deleted; other files deleted at the same time can't use the reserved requests
     let reserved = 0;
     if (requestBudget && messageIds.length > 1) {
-        // Folder deletion handles ordinary files first; the caller deletes chunked files later
-        if (requestBudget.deferChunked) {
-            // Remember the chunk list read now, so only that same file is deleted later
-            requestBudget.deferred = { value: img.value };
-            return false;
-        }
         if (requestBudget.remaining < messageIds.length - 1) {
+            options.failureCode = messageIds.length > getSubrequestBudget(env) ? 'TOO_MANY_PARTS' : 'BATCH_LIMIT';
             console.warn('Discord file needs more delete requests than this request has left');
             return false;
         }
@@ -375,9 +322,9 @@ function parseDiscordChunkMessageIds(img) {
 
 
 // 删除 HuggingFace 渠道的图片
-async function deleteHuggingFaceFile(env, img) {
-    const db = getDatabase(env);
-    const hfCredentials = await resolveHuggingFaceCredentials(db, env, img.metadata);
+async function deleteHuggingFaceFile(env, img, batch) {
+    const db = batch?.db ?? getDatabase(env);
+    const hfCredentials = await resolveHuggingFaceCredentials(db, env, img.metadata, batch);
     const token = hfCredentials.token;
     const repo = hfCredentials.repo;
     const filePath = hfCredentials.filePath;
@@ -403,7 +350,7 @@ async function deleteHuggingFaceFile(env, img) {
 
 
 // 删除 WebDAV 渠道的图片
-async function deleteWebDAVFile(env, img) {
+async function deleteWebDAVFile(env, img, batch) {
     const filePath = img.metadata?.WebDAVFilePath;
 
     if (!filePath) {
@@ -412,8 +359,8 @@ async function deleteWebDAVFile(env, img) {
     }
 
     try {
-        const db = getDatabase(env);
-        const webdavCredentials = await resolveWebDAVCredentials(db, env, img.metadata);
+        const db = batch?.db ?? getDatabase(env);
+        const webdavCredentials = await resolveWebDAVCredentials(db, env, img.metadata, batch);
         if (!webdavCredentials.baseUrl) {
             console.warn('WebDAV channel config not found for deletion');
             return false;

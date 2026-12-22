@@ -9,6 +9,7 @@ async function fixture() {
     const { sqlite, db } = await sqliteDatabase();
     const config = { webDAV: { enabled: true, username: 'dav-user', password: 'test-password', internalToken: 'internal-test-token' } };
     const renamed = [];
+    const movedFolders = [];
     const deletions = { success: true, failed: [] };
     const files = new Map();
     const reads = [];
@@ -29,6 +30,11 @@ async function fixture() {
                 return Response.json({ files: [], directories: [] });
             }
             if (new URL(url).pathname.startsWith('/api/manage/delete/')) return Response.json(deletions);
+            if (new URL(url).pathname === '/api/manage/batch/move') {
+                movedFolders.push(JSON.parse(init.body));
+                if (movedFolders.length === 1) return Response.json({ success: false, failed: [], nextCursor: 'next' });
+                return Response.json({ success: true, failed: [] });
+            }
             assert.ok(new URL(url).pathname.startsWith('/api/manage/rename/'));
             assert.equal(init.headers.Authorization, 'Bearer internal-test-token');
             renamed.push({ url, body: JSON.parse(init.body) });
@@ -45,7 +51,7 @@ async function fixture() {
             : middleware.onRequest[index]({ ...context, next: () => run(index + 1) });
         return run(0);
     }
-    return { sqlite, db, config, renamed, files, reads, deletions, call };
+    return { sqlite, db, config, renamed, movedFolders, files, reads, deletions, call };
 }
 
 describe('WebDAV browser access', () => {
@@ -170,7 +176,18 @@ describe('WebDAV browser access', () => {
         assert.equal(await dav.db.get(target), 'existing destination');
     });
 
+    it('uses the full destination path on every page of a directory MOVE', async () => {
+        await dav.db.put('source/sub/photo.png', 'source');
+        const response = await dav.call('MOVE', '/dav/source/', {
+            Authorization: credentials, Destination: 'https://img.test/dav/target/renamed/',
+        });
+        assert.equal(response.status, 201);
+        const first = { folder: 'source', targetFolder: 'target/renamed', dist: '', paged: true };
+        assert.deepEqual(dav.movedFolders, [first, { ...first, cursor: 'next' }]);
+    });
+
     it('reports partially failed directory deletion and stops overwriting the directory', async () => {
+        await dav.db.put('source/photo.png', 'source');
         await dav.db.put('target/existing.png', 'existing');
         dav.deletions.failed.push('existing.png');
         const failed = await dav.call('DELETE', '/dav/target/', { Authorization: credentials });

@@ -4,7 +4,6 @@ import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
 import { createDatabaseAdapter } from '../functions/utils/databaseAdapter.js';
 import { buildExpiryMarkerKey, EXPIRY_MARKER_PREFIX } from '../functions/utils/fileExpiryHelpers.js';
-import * as batchTools from '../functions/utils/deleteBatch.js';
 
 describe('delete files', () => {
     let fixture, single, batch;
@@ -21,7 +20,7 @@ describe('delete files', () => {
             }
         };
         single = await loadFunction('functions/api/manage/delete/[[path]].js', fixture.mocks);
-        batch = await loadFunction('functions/api/manage/delete/batch.js', { ...fixture.mocks, ...batchTools, ...single });
+        batch = await loadFunction('functions/api/manage/delete/batch.js', { ...fixture.mocks, ...single });
     });
 
     function context(id, options = {}) {
@@ -49,6 +48,24 @@ describe('delete files', () => {
         assert.deepEqual(fixture.purges, [
             ['file', `https://test/file/${id}`], ['random', 'https://test', '相册'], ['public', 'https://test', '相册'],
         ]);
+    });
+
+    it('rejects management records before looking them up or scheduling index changes', async () => {
+        const key = 'manage@test@record';
+        await fixture.db.put(key, 'setting');
+        const reads = [];
+        const read = fixture.db.getWithMetadata.bind(fixture.db);
+        fixture.db.getWithMetadata = async id => {
+            reads.push(id);
+            return read(id);
+        };
+        const ctx = context(key);
+        const response = await single.onRequest(ctx);
+        assert.equal(response.status, 400);
+        assert.deepEqual(reads, []);
+        assert.equal(await fixture.db.get(key), 'setting');
+        assert.deepEqual(ctx.backgroundTasks, []);
+        assert.deepEqual(fixture.purges, []);
     });
 
     it('keeps repeated deletion idempotent when the record no longer exists', async () => {
@@ -106,31 +123,29 @@ describe('delete files', () => {
         const ids = ['album/real.png', 'album/missing.png', 'album/sub/failed.png'];
         const expiresAt = Date.now() + 86400000;
         await fixture.seed(ids.map(id => ({ id, metadata: { Channel: 'CloudflareR2', ExpiresAt: expiresAt } })));
-        await fixture.db.delete('album/missing.png');
+        const list = fixture.db.list.bind(fixture.db);
+        fixture.db.list = async options => {
+            const page = await list(options);
+            if (options.prefix === 'album/') await fixture.db.delete('album/missing.png');
+            return page;
+        };
         const remove = fixture.env.img_r2.delete;
         fixture.env.img_r2.delete = async id => {
             if (id.endsWith('failed.png')) throw new Error('storage unavailable');
             await remove(id);
         };
-        const route = await loadFunction('functions/api/manage/delete/[[path]].js', fixture.mocks, {
-            fetch: async request => {
-                const folder = new URL(request.url).searchParams.get('dir');
-                return Response.json(folder === 'album'
-                    ? { files: ids.slice(0, 2).map(name => ({ name })), directories: ['album/sub'] }
-                    : { files: [{ name: ids[2] }], directories: [] });
-            },
-        });
+        const route = single;
         const ctx = createContext('https://test/api/manage/delete/album?folder=true', {
             method: 'DELETE', env: fixture.env, params: { path: 'album' },
         });
         const response = await route.onRequest(ctx);
         assert.equal(response.status, 200);
         const body = await response.json();
-        assert.equal(body.success, true); // Folder traversal completed; per-file failures are reported separately.
-        assert.deepEqual(body.deleted, ids.slice(0, 2));
+        assert.equal(body.success, false);
+        assert.deepEqual(body.deleted.sort(), ids.slice(0, 2).sort());
         assert.deepEqual(body.failed, [ids[2]]);
         assert.deepEqual(body.missing, [ids[1]]);
-        assert.deepEqual(body.details.map(({ success, existed }) => [success, existed]), [[true, true], [true, false], [false, true]]);
+        assert.deepEqual(ids.map(id => body.details.find(item => item.fileId === id)).map(({ success, existed }) => [success, existed]), [[true, true], [true, false], [false, true]]);
         assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), [ids[2]]);
         assert.equal(fixture.objects.has(ids[2]), true);
         assert.equal(fixture.db.records.has(buildExpiryMarkerKey(expiresAt, ids[0])), false);
@@ -378,8 +393,8 @@ describe('delete files', () => {
                 id, value: JSON.stringify(manyChunks(count)), metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: count, ExpiresAt: expiresAt },
             });
 
-            // The real Discord client with every DELETE answered 204 and recorded; folder listings come from `listing`
-            async function budgetRoute(listing) {
+            // Record the real Discord client's requests and answer each DELETE with 204.
+            async function budgetRoute() {
                 const { DiscordAPI } = await import('../functions/utils/storage/discordAPI.js');
                 const requests = [];
                 const route = await loadFunction('functions/api/manage/delete/[[path]].js', {
@@ -388,7 +403,7 @@ describe('delete files', () => {
                         botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId,
                     }),
                     DiscordAPI,
-                }, { fetch: async () => Response.json(listing) });
+                });
                 const previousFetch = globalThis.fetch;
                 globalThis.fetch = async (url, init) => {
                     requests.push(`${init.method} ${new URL(url).pathname.split('/').pop()}`);
@@ -431,7 +446,7 @@ describe('delete files', () => {
                     chunkedFile(ids[0], 51, expiresAt),
                     { id: ids[1], metadata: { Channel: 'Discord', DiscordMessageId: '900' } },
                 ]);
-                const client = await budgetRoute({ files: ids.map(name => ({ name })), directories: [] });
+                const client = await budgetRoute();
                 try {
                     const ctx = createContext('https://test/api/manage/delete/album?folder=true', {
                         method: 'DELETE', env: fixture.env, params: { path: 'album' },
@@ -459,7 +474,7 @@ describe('delete files', () => {
             // Deletes `ids` through the folder or the concurrent batch route and returns the response body
             async function deleteMany(client, mode, ids) {
                 if (mode === 'folder') return (await client.route.onRequest(folderContext())).json();
-                const batchRoute = await loadFunction('functions/api/manage/delete/batch.js', { ...fixture.mocks, ...batchTools, ...client.route });
+                const batchRoute = await loadFunction('functions/api/manage/delete/batch.js', { ...fixture.mocks, ...client.route });
                 const payload = { fileIds: ids };
                 const ctx = createContext('https://test/api/manage/delete/batch', {
                     method: 'POST', env: fixture.env, body: JSON.stringify(payload),
@@ -468,40 +483,20 @@ describe('delete files', () => {
                 return (await batchRoute.onRequest(ctx)).json();
             }
 
-            // The real route with folder listings answered by `listing(request)`
-            async function folderRoute(listing) {
-                return loadFunction('functions/api/manage/delete/[[path]].js', {
-                    ...fixture.mocks,
-                    resolveDiscordCredentials: async (db, env, metadata) => ({
-                        botToken: 'token', channelId: 'channel', messageId: metadata.DiscordMessageId,
-                    }),
-                    DiscordAPI: (await import('../functions/utils/storage/discordAPI.js')).DiscordAPI,
-                }, { fetch: listing });
-            }
-
-            it('keeps a chunked file that was replaced at the same ID before its deferred deletion', async () => {
+            it('checks that the file still exists after listing the folder', async () => {
                 const id = 'album/big.png';
                 await fixture.seed([chunkedFile(id, 2)]);
-                const replacement = {
-                    id,
-                    value: JSON.stringify([{ index: 0, messageId: '9000' }, { index: 1, messageId: '9001' }]),
-                    metadata: { Channel: 'Discord', IsChunked: true, TotalChunks: 2 },
-                };
                 const client = await budgetRoute();
                 try {
-                    const route = await folderRoute(async request => {
-                        if (new URL(request.url).searchParams.get('dir') === 'album') {
-                            return Response.json({ files: [{ name: id }], directories: ['album/sub'] });
-                        }
-                        // A new upload takes the same ID while the subfolder is being listed
-                        await fixture.seed([replacement]);
-                        return Response.json({ files: [], directories: [] });
-                    });
-                    const body = await (await route.onRequest(folderContext())).json();
-                    assert.deepEqual(body.deleted, []);
-                    assert.deepEqual(body.failed, [id]);
+                    const list = fixture.db.list.bind(fixture.db);
+                    fixture.db.list = async options => {
+                        const page = await list(options);
+                        if (options.prefix === 'album/') await fixture.db.delete(id);
+                        return page;
+                    };
+                    const body = await deleteMany(client, 'folder', [id]);
+                    assert.deepEqual(body.missing, [id]);
                     assert.deepEqual(client.requests, []);
-                    assert.equal((await fixture.db.getWithMetadata(id)).value, replacement.value);
                 } finally {
                     client.restore();
                 }
@@ -515,7 +510,7 @@ describe('delete files', () => {
                     const big = `${prefix}big.png`;
                     const small = ['1', '2', '3', '4', '5', '6'].map(n => `${prefix}${n}.png`);
                     await fixture.seed([chunkedFile(big, 45), ...small.map((id, index) => ordinaryFile(id, `90${index}`))]);
-                    const client = await budgetRoute({ files: [big, ...small].map(name => ({ name })), directories: [] });
+                    const client = await budgetRoute();
                     try {
                         const body = await deleteMany(client, mode, [big, ...small]);
                         assert.deepEqual([...body.deleted].sort(), [...small].sort());
@@ -566,20 +561,53 @@ describe('delete files', () => {
             if (id === 'failed.png') throw new Error('storage unavailable');
             await remove(id);
         };
-        const ctx = context('batch', { method: 'POST', body: JSON.stringify({ fileIds: ['/album/photo.png/', 'album/photo.png', ' /docs/中文.txt/ ', 'failed.png'] }) });
+        const key = 'manage@test@record';
+        await fixture.db.put(key, 'setting');
+        const fileIds = ['/album/photo.png/', 'album/photo.png', ' /docs/中文.txt/ ', 'failed.png', ` /${key}/ `];
+        const ctx = context('batch', { method: 'POST', body: JSON.stringify({ fileIds }) });
         const response = await batch.onRequest(ctx);
         assert.equal(response.status, 200);
         const body = await response.json();
         assert.equal(body.success, false);
         assert.deepEqual(body.deleted, ['album/photo.png', 'docs/中文.txt']);
         assert.deepEqual(body.missing, []); // 去重后无重复 id,全部真实存在
-        assert.deepEqual(body.failed, [{ fileId: 'failed.png', error: 'Delete file failed' }]);
-        assert.ok(body.details.length === 3);
+        assert.deepEqual(body.failed.map(item => item.fileId), ['failed.png', key]);
+        assert.equal(body.failed[0].error, 'Delete file failed');
+        assert.equal(body.details.length, 4);
+        assert.equal(await fixture.db.get(key), 'setting');
         assert.equal(await fixture.db.getWithMetadata('album/photo.png'), null);
         assert.equal(await fixture.db.getWithMetadata('docs/中文.txt'), null);
         assert.notEqual(await fixture.db.getWithMetadata('failed.png'), null);
         assert.deepEqual((await fixture.readFiles(ctx)).files.map(file => file.id), ['failed.png']);
         assert.ok(fixture.purges.some(([kind, url]) => kind === 'file' && url === 'https://test/file/docs/%E4%B8%AD%E6%96%87.txt'));
+    });
+
+    it('keeps completed deletions and the last confirmed cursor if a legacy folder request is interrupted', async () => {
+        const requests = [];
+        const { runBatch } = await loadFunction('functions/utils/fileBatch.js', {}, {
+            fetch: async (url, init) => {
+                requests.push({ url, ...init });
+                if (requests.length === 2) return new Response(null, { status: 429 });
+                return Response.json(page('album/b', 'second'));
+            },
+        });
+        const page = (fileId, nextCursor) => ({
+            success: false, hasMore: true, nextCursor, failed: [], deleted: [fileId],
+            details: [{ fileId, success: true }],
+        });
+        const ctx = context('album', { headers: { Authorization: 'Bearer test', Cookie: 'session=test' } });
+        const result = await runBatch(ctx, 'delete', { folder: 'album' }, async () => page('album/a', 'first'));
+        assert.equal(result.success, false);
+        assert.equal(result.hasMore, true);
+        assert.equal(result.nextCursor, 'second');
+        assert.deepEqual(result.deleted, ['album/a', 'album/b']);
+        assert.deepEqual(requests.map(request => JSON.parse(request.body).cursor), ['first', 'second']);
+        for (const request of requests) {
+            assert.equal(request.url.href, 'https://test/api/manage/delete/batch');
+            assert.equal(request.headers.get('Authorization'), 'Bearer test');
+            assert.equal(request.headers.get('Cookie'), 'session=test');
+            assert.equal(JSON.parse(request.body).paged, true);
+        }
     });
 
     it('rejects invalid batch requests before deleting anything', async () => {
