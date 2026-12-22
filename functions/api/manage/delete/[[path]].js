@@ -3,6 +3,7 @@ import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
 import { removeFileFromIndex, batchRemoveFilesFromIndex } from "../../../utils/indexManager.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { isFileId } from '../../../utils/fileId.js';
 import { getSubrequestBudget, buildExpiryMarkerKey, getExpiresAt, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
 import { DiscordAPI } from '../../../utils/storage/discordAPI.js';
 import { HuggingFaceAPI } from '../../../utils/storage/huggingfaceAPI.js';
@@ -72,7 +73,8 @@ export async function onRequest(context) {
                 const currentFolder = folderQueue.shift();
 
                 // 获取指定目录下的所有文件
-                const listUrl = new URL(`${url.origin}/api/manage/list?count=-1&dir=${currentFolder.path}`);
+                const listUrl = new URL('/api/manage/list?count=-1', url);
+                listUrl.searchParams.set('dir', currentFolder.path);
                 const listRequest = new Request(listUrl, {
                     headers: request.headers,
                 });
@@ -206,6 +208,10 @@ export function createDeleteRequestBudget(env, fileCount) {
 
 // Core function to delete one file; for options.requestBudget see deleteStoredFile
 export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
+    if (!isFileId(fileId)) {
+        return { deleted: false, existed: false };
+    }
+
     try {
         // 读取图片信息
         const db = getDatabase(env);

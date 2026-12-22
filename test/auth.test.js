@@ -210,17 +210,27 @@ describe('authentication and permission boundaries', () => {
         assert.equal(response.headers.get('Cache-Control'), 'no-store');
     });
 
-    it('maps list/delete/manage routes to exact token permissions', async () => {
-        await putToken('list', ['list']);
-        await putToken('delete', ['delete']);
-        await putToken('manage', ['manage']);
+    it('checks the exact token permission for each management route and list action', async () => {
+        const permissions = ['upload', 'list', 'delete', 'manage'];
+        for (const permission of permissions) await putToken(permission, [permission]);
+        await putSession('admin', 'admin');
         for (const [path, permission] of [
             ['/api/manage/list', 'list'], ['/api/manage/list/', 'list'],
+            ['/api/manage/list?action=info', 'list'],
+            ['/api/manage/list?action=index-storage-stats', 'list'],
+            ['/api/manage/list?action=merge-operations', 'list'],
+            ['/api/manage/list?action=rebuild', 'manage'],
+            ['/api/manage/list/?action=delete-operations', 'manage'],
+            ['/api/manage/list?action=unknown', 'manage'],
             ['/api/manage/batch/list', 'list'], ['/api/manage/delete/file', 'delete'],
+            ['/api/manage/delete/batch', 'delete'], ['/api/manage/batch/index/finalize', 'manage'],
+            ['/api/manage/sysConfig/security', 'manage'], ['/api/manage/list/other', 'manage'],
             ['/api/manage/delete', 'delete'], ['/api/manage/listOther', 'manage'],
             ['/api/manage/apiTokens', 'manage'],
         ]) {
-            for (const token of ['list', 'delete', 'manage']) {
+            const admin = await manage(request(path, { Cookie: 'admin_session=admin' }));
+            assert.equal(admin.status, 200, `admin session accessing ${path}`);
+            for (const token of permissions) {
                 const response = await manage(request(path, { Authorization: `Bearer ${token}` }));
                 assert.equal(response.status, token === permission ? 200 : 401, `${token} accessing ${path}`);
                 if (response.status === 200) assert.equal(response.headers.get('Cache-Control'), 'private, no-store, max-age=0');

@@ -3,6 +3,7 @@ import {
     getIndexInfo, getIndexStorageStats
 } from '../../utils/indexManager.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
+import { getListOperation } from '../../utils/auth/managePermissions.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
 import { maybeCleanupExpiredFiles } from '../../utils/fileExpiryService.js';
 
@@ -17,6 +18,11 @@ const corsHeaders = {
 export async function onRequest(context) {
     const { request, waitUntil } = context;
     const url = new URL(request.url);
+    const operation = getListOperation(url);
+    if (!operation) {
+        return new Response('Unknown list action', { status: 400, headers: corsHeaders });
+    }
+    const { action } = operation;
 
     // 管理端打开文件列表时顺带清理一批到期文件（Pages 没有定时任务，依靠它和手动清理）
     maybeCleanupExpiredFiles(context);
@@ -31,7 +37,6 @@ export async function onRequest(context) {
     let channel = url.searchParams.get('channel') || '';
     let listType = url.searchParams.get('listType') || '';
     let accessStatus = url.searchParams.get('accessStatus') || '';
-    let action = url.searchParams.get('action') || '';
     let includeTags = url.searchParams.get('includeTags') || '';
     let excludeTags = url.searchParams.get('excludeTags') || '';
     let label = url.searchParams.get('label') || '';

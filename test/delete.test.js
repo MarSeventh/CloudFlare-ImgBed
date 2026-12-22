@@ -51,6 +51,24 @@ describe('delete files', () => {
         ]);
     });
 
+    it('rejects management records before looking them up or scheduling index changes', async () => {
+        const key = 'manage@test@record';
+        await fixture.db.put(key, 'setting');
+        const reads = [];
+        const read = fixture.db.getWithMetadata.bind(fixture.db);
+        fixture.db.getWithMetadata = async id => {
+            reads.push(id);
+            return read(id);
+        };
+        const ctx = context(key);
+        const response = await single.onRequest(ctx);
+        assert.equal(response.status, 400);
+        assert.deepEqual(reads, []);
+        assert.equal(await fixture.db.get(key), 'setting');
+        assert.deepEqual(ctx.backgroundTasks, []);
+        assert.deepEqual(fixture.purges, []);
+    });
+
     it('keeps repeated deletion idempotent when the record no longer exists', async () => {
         await fixture.seed([]);
         for (let attempt = 0; attempt < 2; attempt++) {
@@ -566,15 +584,20 @@ describe('delete files', () => {
             if (id === 'failed.png') throw new Error('storage unavailable');
             await remove(id);
         };
-        const ctx = context('batch', { method: 'POST', body: JSON.stringify({ fileIds: ['/album/photo.png/', 'album/photo.png', ' /docs/中文.txt/ ', 'failed.png'] }) });
+        const key = 'manage@test@record';
+        await fixture.db.put(key, 'setting');
+        const fileIds = ['/album/photo.png/', 'album/photo.png', ' /docs/中文.txt/ ', 'failed.png', ` /${key}/ `];
+        const ctx = context('batch', { method: 'POST', body: JSON.stringify({ fileIds }) });
         const response = await batch.onRequest(ctx);
         assert.equal(response.status, 200);
         const body = await response.json();
         assert.equal(body.success, false);
         assert.deepEqual(body.deleted, ['album/photo.png', 'docs/中文.txt']);
         assert.deepEqual(body.missing, []); // 去重后无重复 id,全部真实存在
-        assert.deepEqual(body.failed, [{ fileId: 'failed.png', error: 'Delete file failed' }]);
-        assert.ok(body.details.length === 3);
+        assert.deepEqual(body.failed.map(item => item.fileId), ['failed.png', key]);
+        assert.equal(body.failed[0].error, 'Delete file failed');
+        assert.equal(body.details.length, 4);
+        assert.equal(await fixture.db.get(key), 'setting');
         assert.equal(await fixture.db.getWithMetadata('album/photo.png'), null);
         assert.equal(await fixture.db.getWithMetadata('docs/中文.txt'), null);
         assert.notEqual(await fixture.db.getWithMetadata('failed.png'), null);
