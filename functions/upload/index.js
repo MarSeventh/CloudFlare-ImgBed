@@ -2,7 +2,7 @@ import { createS3Client } from '../utils/storage/s3Client.js';
 import { userAuthCheck, UnauthorizedResponse } from "../utils/auth/userAuth";
 import { fetchUploadConfig, fetchSecurityConfig, fetchPageConfig } from "../utils/sysConfig";
 import {
-    createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getIPAddress, resolveFileExt,
+    createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getUploadIpMetadata, resolveFileExt,
     moderateContent, purgeCDNCache, isBlockedUploadIp, buildUniqueFileId, endUpload, getImageDimensions,
     sanitizeUploadFolder
 } from "./uploadTools";
@@ -26,7 +26,7 @@ export async function onRequest(context) {  // Contents of context object
     context.url = url;
 
     // 读取各项配置，存入 context
-    const securityConfig = await fetchSecurityConfig(env);
+    const securityConfig = data?.securityConfig ?? await fetchSecurityConfig(env);
     const uploadConfig = await fetchUploadConfig(env, context);
 
     context.securityConfig = securityConfig;
@@ -38,11 +38,9 @@ export async function onRequest(context) {  // Contents of context object
         return UnauthorizedResponse('Unauthorized');
     }
 
-    // 获得上传IP
-    const uploadIp = getUploadIp(request);
-    // 判断上传ip是否被封禁
-    const isBlockedIp = await isBlockedUploadIp(env, uploadIp);
-    if (isBlockedIp) {
+    // IP 封禁始终生效，不依赖文件是否记录上传 IP。
+    context.uploadIp = getUploadIp(request);
+    if (await isBlockedUploadIp(env, context.uploadIp)) {
         return createResponse('Error: Your IP is blocked', { status: 403 });
     }
 
@@ -96,10 +94,6 @@ async function processFileUpload(context, formdata = null) {
     const urlParamUploadChannel = url.searchParams.get('uploadChannel');
     // 获得指定的渠道名称（可选）
     const urlParamChannelName = url.searchParams.get('channelName');
-
-    // 获取IP地址
-    const uploadIp = getUploadIp(request);
-    const ipAddress = await getIPAddress(context.env, uploadIp, context.securityConfig);
 
     // 获取上传文件夹路径
     let uploadFolder = url.searchParams.get('uploadFolder') || '';
@@ -184,8 +178,7 @@ async function processFileUpload(context, formdata = null) {
         FileType: fileType,
         FileSize: fileSize,
         FileSizeBytes: fileSizeBytes,
-        UploadIP: uploadIp,
-        UploadAddress: ipAddress,
+        ...await getUploadIpMetadata(context.uploadIp, context.securityConfig),
         ListType: "None",
         TimeStamp: time,
         Label: "None",

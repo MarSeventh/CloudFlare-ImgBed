@@ -105,6 +105,8 @@ export async function fetchSecurityConfig(env, options = {}) {
                 admin: { adminUsername: "", adminPassword: "" }
             },
             upload: {
+                // 无法读取站点的隐私设置时，跳过本次 IP 记录。
+                recordUploadIp: false,
                 moderate: { enabled: false, channel: "default", moderateContentApiKey: "", nsfwApiPath: "" },
                 ipQuery: {
                     enabled: false,
