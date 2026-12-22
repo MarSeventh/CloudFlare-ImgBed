@@ -1,6 +1,6 @@
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ========== 分块合并处理 ========== */
-import { createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getIPAddress, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
+import { createResponse, createUploadResponse, checkUploadFormat, getUploadIpMetadata, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
 import { retryFailedChunks, cleanupFailedMultipartUploads, checkChunkUploadStatuses, cleanupChunkData, cleanupUploadSession } from './chunkUpload';
 import { CompleteMultipartUploadCommand } from "@aws-sdk/client-s3";
 import { getDatabase } from '../utils/databaseAdapter.js';
@@ -166,12 +166,9 @@ async function startMerge(context, uploadId, totalChunks, originalFileName, orig
 
 // 基于渠道的合并处理
 async function handleChannelBasedMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel) {
-    const { request, env, url } = context;
+    const { env, url } = context;
 
     try {
-        // 获得上传IP
-        const uploadIp = getUploadIp(request);
-
         const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
 
         // 构建基础metadata
@@ -179,8 +176,7 @@ async function handleChannelBasedMerge(context, uploadId, totalChunks, originalF
             FileName: originalFileName,
             FileType: originalFileType,
             FileSize: '0', // 会在最终合并后更新
-            UploadIP: uploadIp,
-            UploadAddress: await getIPAddress(env, uploadIp, context.securityConfig),
+            ...await getUploadIpMetadata(context.uploadIp, context.securityConfig),
             ListType: "None",
             TimeStamp: Date.now(),
             Label: "None",

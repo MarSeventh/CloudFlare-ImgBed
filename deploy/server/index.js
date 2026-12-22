@@ -8,13 +8,16 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getConnInfo } from '@hono/node-server/conninfo';
+import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, readdirSync, statSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { lookup as dnsLookup } from 'dns/promises';
 import { SqliteD1 } from './sqliteD1.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
 import { startExpiryCleanupTimer } from './expiryCleanup.js';
+import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 
 const NativeResponse = globalThis.Response;
@@ -125,8 +128,17 @@ function createEnv() {
         img_d1: sqliteD1,
         img_r2: r2Storage,
         IMAGE_PROCESSOR: dockerImageProcessor,
+        // Lets /api/fetchRes check the addresses a target hostname resolves
+        // to, so a wildcard DNS name cannot reach the LAN (#746).
+        DNS_LOOKUP: (hostname) => dnsLookup(hostname, { all: true, verbatim: true }),
     };
 }
+
+const nodeRuntime = {
+    serverRuntime: 'node',
+    fetchAssetUpstream: originalFetch, // The registry lookup must not enter the self-origin proxy.
+    readAssetBuild: async () => JSON.parse(await readFile(join(ROOT_DIR, 'frontend-dist', '.sanyue-build.json'), 'utf8')),
+};
 
 // ==================== Functions 路由解析 ====================
 
@@ -317,7 +329,7 @@ async function handleFunctionRequest(originalRequest, pathname) {
             }
         },
         next: null, // 由 executeChain 设置
-        data: { serverRuntime: 'node' },
+        data: { ...nodeRuntime },
     };
 
     // 执行中间件链和处理函数
@@ -376,7 +388,6 @@ app.all('*', async (c, next) => {
         }
     }
 
-    // 不是 function 路径，继续到静态文件
     await next();
 });
 
@@ -403,8 +414,22 @@ async function fetchWithNativeResponse(request, env, executionCtx) {
     if (!response) {
         return response;
     }
+    // 在 Hono 外注入 CDN 配置，避免 Hono 合并 serveStatic 的旧 Content-Length 导致首页截断。
+    const pathname = new URL(request.url).pathname;
+    const htmlResponse = !isFunctionPath(pathname)
+        ? await injectAssetCdnHtml({
+            request,
+            env: createEnv(),
+            waitUntil: (promise) => {
+                if (promise && typeof promise.catch === 'function') {
+                    promise.catch(err => console.error('waitUntil error:', err));
+                }
+            },
+            data: nodeRuntime,
+        }, response)
+        : response;
     // 同时覆盖 Functions、静态文件、SPA 回退以及适配层生成的错误响应。
-    return withProjectHeaders(response, NativeResponse);
+    return withProjectHeaders(htmlResponse, NativeResponse);
 }
 
 serve({

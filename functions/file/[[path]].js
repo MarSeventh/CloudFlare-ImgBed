@@ -1,5 +1,5 @@
 import { createS3Client } from '../utils/storage/s3Client.js';
-import { GetObjectCommand } from "@aws-sdk/client-s3";
+import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { TelegramAPI } from "../utils/storage/telegramAPI";
 import { DiscordAPI } from "../utils/storage/discordAPI";
@@ -728,7 +728,9 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
         const range = request.headers.get('Range');
         let object;
 
-        if (range) {
+        if (request.method === 'HEAD') {
+            object = await R2DataBase.head(fileId);
+        } else if (range) {
             // 处理Range请求
             const matches = range.match(/bytes=(\d+)-(\d*)/);
             if (matches) {
@@ -758,6 +760,7 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
 
         const headers = new Headers();
         object.writeHttpMetadata(headers);
+        headers.set('Content-Length', String(object.size));
         setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
 
         // 处理HEAD请求
@@ -887,7 +890,7 @@ async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) 
             commandParams.Range = range;
         }
 
-        const command = new GetObjectCommand(commandParams);
+        const command = request.method === 'HEAD' ? new HeadObjectCommand(commandParams) : new GetObjectCommand(commandParams);
         const response = await s3Client.send(command);
 
         // 设置响应头
@@ -895,7 +898,7 @@ async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) 
         setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
 
         // 设置Content-Length和Content-Range头
-        if (response.ContentLength) {
+        if (response.ContentLength != null) {
             headers.set('Content-Length', response.ContentLength.toString());
         }
 

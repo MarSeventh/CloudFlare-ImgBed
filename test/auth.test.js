@@ -81,6 +81,25 @@ describe('authentication and permission boundaries', () => {
         }
     });
 
+    it('keeps failed authentication lookups separate from an invalid session', async () => {
+        const unavailable = async () => { throw new Error('Storage unavailable'); };
+        const auth = await loadFunction('functions/utils/auth/authCore.js', {
+            fetchSecurityConfig: async (env, options) => options?.throwOnError ? unavailable() : config,
+            getDatabase: () => db,
+            validateApiToken: tokens.validateApiToken,
+            validateSession: sessions.validateSession,
+        });
+        middleware = await loadFunction('functions/api/manage/_middleware.js', auth);
+        assert.equal((await manage(request())).status, 503);
+
+        const check = await loadFunction('functions/api/auth/sessionCheck.js', {
+            fetchSecurityConfig: async () => config,
+            validateAnySession: unavailable,
+        });
+        const response = await check.onRequestGet({ env: {}, request: request('/api/auth/sessionCheck') });
+        assert.equal(response.status, 503);
+    });
+
     it('preserves open access only for the corresponding unconfigured scope', async () => {
         config.auth.user.authCode = '';
         assert.equal((await authenticate(request(), core.AUTH_SCOPE.USER)).authorized, true);
@@ -191,17 +210,27 @@ describe('authentication and permission boundaries', () => {
         assert.equal(response.headers.get('Cache-Control'), 'no-store');
     });
 
-    it('maps list/delete/manage routes to exact token permissions', async () => {
-        await putToken('list', ['list']);
-        await putToken('delete', ['delete']);
-        await putToken('manage', ['manage']);
+    it('checks the exact token permission for each management route and list action', async () => {
+        const permissions = ['upload', 'list', 'delete', 'manage'];
+        for (const permission of permissions) await putToken(permission, [permission]);
+        await putSession('admin', 'admin');
         for (const [path, permission] of [
             ['/api/manage/list', 'list'], ['/api/manage/list/', 'list'],
+            ['/api/manage/list?action=info', 'list'],
+            ['/api/manage/list?action=index-storage-stats', 'list'],
+            ['/api/manage/list?action=merge-operations', 'list'],
+            ['/api/manage/list?action=rebuild', 'manage'],
+            ['/api/manage/list/?action=delete-operations', 'manage'],
+            ['/api/manage/list?action=unknown', 'manage'],
             ['/api/manage/batch/list', 'list'], ['/api/manage/delete/file', 'delete'],
+            ['/api/manage/delete/batch', 'delete'], ['/api/manage/batch/index/finalize', 'manage'],
+            ['/api/manage/sysConfig/security', 'manage'], ['/api/manage/list/other', 'manage'],
             ['/api/manage/delete', 'delete'], ['/api/manage/listOther', 'manage'],
             ['/api/manage/apiTokens', 'manage'],
         ]) {
-            for (const token of ['list', 'delete', 'manage']) {
+            const admin = await manage(request(path, { Cookie: 'admin_session=admin' }));
+            assert.equal(admin.status, 200, `admin session accessing ${path}`);
+            for (const token of permissions) {
                 const response = await manage(request(path, { Authorization: `Bearer ${token}` }));
                 assert.equal(response.status, token === permission ? 200 : 401, `${token} accessing ${path}`);
                 if (response.status === 200) assert.equal(response.headers.get('Cache-Control'), 'private, no-store, max-age=0');

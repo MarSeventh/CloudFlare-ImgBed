@@ -16,15 +16,11 @@
 import { getDatabase } from './databaseAdapter.js';
 import { fetchOthersConfig, fetchUploadConfig } from './sysConfig.js';
 import { batchRemoveFilesFromIndex } from './indexManager.js';
-import { deleteStoredFile } from '../api/manage/delete/[[path]].js';
+import { countStorageDeleteRequests, deleteStoredFile } from '../api/manage/delete/[[path]].js';
 import {
-    EXPIRY_MARKER_PREFIX, resolveExpiresAt, getExpiresAt, buildExpiryMarkerKey, parseExpiryMarkerKey, isMissingRecord
+    FIXED_SUBREQUESTS, getSubrequestBudget, EXPIRY_MARKER_PREFIX, resolveExpiresAt, getExpiresAt, buildExpiryMarkerKey, parseExpiryMarkerKey, isMissingRecord
 } from './fileExpiryHelpers.js';
 
-// Workers 免费计划每次调用最多 50 个子请求（KV / D1 / R2 / fetch / Cache API 都计入），留出余量
-const DEFAULT_SUBREQUEST_BUDGET = 45;
-// 每次清理的固定开销：查询到期文件、记录一次索引操作
-const FIXED_SUBREQUESTS = 3;
 // 每个文件：重新读取记录 + 删除存储对象 + 条件删除记录；KV 删除记录前需再读一次，另需删除标记
 const SUBREQUESTS_PER_FILE = 3;
 const SUBREQUESTS_PER_FILE_KV = 5;
@@ -90,12 +86,8 @@ export async function trackFileExpiry(db, fileId, metadata) {
  * 付费计划可通过环境变量 EXPIRY_CLEANUP_SUBREQUESTS 调大
  */
 export function getCleanupBatchSize(env, usingMarkers) {
-    const configured = Number(env.EXPIRY_CLEANUP_SUBREQUESTS);
-    const budget = Number.isFinite(configured) && configured > FIXED_SUBREQUESTS
-        ? configured
-        : DEFAULT_SUBREQUEST_BUDGET;
     const perFile = usingMarkers ? SUBREQUESTS_PER_FILE_KV : SUBREQUESTS_PER_FILE;
-    return Math.max(1, Math.floor((budget - FIXED_SUBREQUESTS) / perFile));
+    return Math.max(1, Math.floor((getSubrequestBudget(env) - FIXED_SUBREQUESTS) / perFile));
 }
 
 async function listDueFiles(db, cutoff, limit) {
@@ -202,13 +194,21 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
     const batchSize = limit ?? getCleanupBatchSize(env, usingMarkers);
     const cutoff = now - CLEANUP_GRACE_MS;
     const due = await listDueFiles(db, cutoff, batchSize);
-    const hasMore = due.length >= batchSize;
+    let hasMore = due.length >= batchSize;
+    const perFile = usingMarkers ? SUBREQUESTS_PER_FILE_KV : SUBREQUESTS_PER_FILE;
+    const capacity = env.SERVER_RUNTIME === 'node' ? Infinity : Math.max(perFile, getSubrequestBudget(env) - FIXED_SUBREQUESTS);
+    let remaining = capacity;
 
     let failed = 0;
     // 同一文件可能有多个到期标记（如重试标记和元数据改写后补回的原标记），按文件合并，只删除一次
     const targets = [];
     const targetsById = new Map();
     for (const item of due) {
+        if (remaining < perFile) {
+            hasMore = true;
+            break;
+        }
+        remaining -= perFile;
         try {
             const target = await confirmDue(db, item, cutoff);
             const existing = target && targetsById.get(target.fileId);
@@ -216,6 +216,18 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
                 if (target.markerKey) existing.markerKeys.push(target.markerKey);
             } else if (target) {
                 target.markerKeys = target.markerKey ? [target.markerKey] : [];
+                target.extraRequests = target.record ? countStorageDeleteRequests(target.record) - 1 : 0;
+                if (target.extraRequests > remaining) {
+                    if (perFile + target.extraRequests <= capacity) {
+                        // A fresh batch can fit this file; leave it first in line for the next run.
+                        hasMore = true;
+                        break;
+                    }
+                    await deferRetry(db, target, now);
+                    failed++;
+                    continue;
+                }
+                remaining -= target.extraRequests;
                 targetsById.set(target.fileId, target);
                 targets.push(target);
             }
@@ -238,9 +250,12 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
 
     let deleted = 0;
     for (const target of targets) {
+        const requestBudget = Number.isFinite(remaining) ? { remaining: remaining + target.extraRequests } : undefined;
         try {
             if (target.record) {
-                if (!await deleteStoredFile(env, target.fileId, target.record)) {
+                const storageDeleted = await deleteStoredFile(env, target.fileId, target.record, { requestBudget });
+                if (requestBudget) remaining = requestBudget.remaining;
+                if (!storageDeleted) {
                     throw new Error('storage channel reported a failed deletion');
                 }
                 if (!await deleteRecordIfUnchanged(db, target)) {

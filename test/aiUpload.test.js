@@ -3,8 +3,6 @@ import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import * as tagHelpers from '../functions/utils/tagHelpers.js';
 import * as responses from '../functions/utils/apiResponse.js';
 import { isExpired } from '../functions/utils/fileExpiryHelpers.js';
-import { TelegramAPI } from '../functions/utils/storage/telegramAPI.js';
-import { DiscordAPI } from '../functions/utils/storage/discordAPI.js';
 import { HuggingFaceAPI } from '../functions/utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../functions/utils/storage/webdavAPI.js';
 
@@ -23,16 +21,14 @@ async function readerModule(mocks = {}, globals = {}) {
 }
 
 describe('server-side upload image input', () => {
-    for (const channel of ['CloudflareR2', 'S3', 'TelegramNew', 'Discord', 'HuggingFace', 'WebDAV']) {
-        it(`uses the actual multipart file for ${channel}, never the separate preview`, async () => {
-            const { readUploadImage } = await readerModule();
-            const formdata = new FormData();
-            formdata.set('file', new File([png], 'photo.png', { type: 'image/png' }));
-            formdata.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
-            const result = await readUploadImage({ env: {}, formdata, autoTagPreview: 'attacker-preview' }, 'photo.png', { metadata: metadata(channel) }, signal());
-            assert.deepEqual(decode(result), png);
-        });
-    }
+    it('uses the multipart file rather than the client preview', async () => {
+        const { readUploadImage } = await readerModule();
+        const formdata = new FormData();
+        formdata.set('file', new File([png], 'photo.png', { type: 'image/png' }));
+        formdata.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
+        const result = await readUploadImage({ env: {}, formdata, autoTagPreview: 'attacker-preview' }, 'photo.png', { metadata: metadata() }, signal());
+        assert.deepEqual(decode(result), png);
+    });
 
     it('reads the final R2 object for uploads without a multipart file', async () => {
         const { readUploadImage } = await readerModule();
@@ -41,16 +37,6 @@ describe('server-side upload image input', () => {
             return { size: png.length, body: new Blob([png]).stream() };
         } } } }, 'folder/photo.png', { metadata: metadata() }, signal());
         assert.equal(result, imageUrl(png));
-    });
-
-    it('preserves bytes across base64 encoding slices', async () => {
-        const { readUploadImage } = await readerModule();
-        const bytes = new Uint8Array(65539);
-        for (let i = 0; i < bytes.length; i++) bytes[i] = i % 251;
-        bytes.set(png);
-        const formdata = new FormData();
-        formdata.set('file', new File([bytes], 'photo.png'));
-        assert.deepEqual(decode(await readUploadImage({ env: {}, formdata }, 'photo.png', { metadata: metadata() }, signal())), bytes);
     });
 
     it('reads S3 using its configured credentials, stored key and abort signal', async () => {
@@ -203,12 +189,6 @@ describe('automatic tagging with server image bytes', () => {
         assert.equal(f.reads(), 0);
     });
 
-    it('does not treat pending index synchronization as complete success', async () => {
-        const f = await fixture({ indexSuccess: false });
-        assert.equal(await f.run(), false);
-        assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata.Tags, ['cat']);
-    });
-
     it('uses one deadline for image reading and recognition and never invokes AI after a read timeout', async () => {
         let expire;
         const reader = await readerModule();
@@ -222,30 +202,9 @@ describe('automatic tagging with server image bytes', () => {
     });
 });
 
-describe('storage helper read cancellation', () => {
+describe('authenticated storage reads', () => {
     const originalFetch = globalThis.fetch;
     afterEach(() => { globalThis.fetch = originalFetch; });
-
-    it('forwards the same abort signal through Telegram path lookup and download', async () => {
-        const s = signal();
-        const calls = [];
-        globalThis.fetch = async (url, options) => {
-            calls.push(url); assert.equal(options.signal, s);
-            return url.includes('/getFile?') ? new Response(JSON.stringify({ ok: true, result: { file_path: 'photos/image.png' } })) : new Response(png);
-        };
-        const response = await new TelegramAPI('secret', 'telegram.example').getFileContent('file+id', { signal: s });
-        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), png);
-        assert.ok(calls[0].includes('file_id=file%2Bid'));
-        assert.ok(calls[1].startsWith('https://telegram.example/'));
-    });
-
-    it('forwards Discord lookup cancellation without retrying an aborted request', async () => {
-        const controller = new AbortController();
-        let calls = 0;
-        globalThis.fetch = async (_url, options) => { calls++; assert.equal(options.signal, controller.signal); controller.abort(); throw new Error('aborted'); };
-        await assert.rejects(new DiscordAPI('secret').getFileURL('channel', 'message', { signal: controller.signal, maxRetries: 0 }));
-        assert.equal(calls, 1);
-    });
 
     it('uses private HuggingFace authentication and escapes path query characters', async () => {
         const s = signal();

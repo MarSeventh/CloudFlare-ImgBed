@@ -8,6 +8,18 @@ class D1Database {
     }
 }
 
+// D1 的 LIKE 模式最多 50 字节；按 Unicode 码点计算前缀范围，保持字面匹配并使用主键索引。
+function getPrefixUpperBound(prefix) {
+    const chars = Array.from(prefix);
+    while (chars.length) {
+        const last = chars.pop().codePointAt(0);
+        if (last < 0x10ffff) {
+            return chars.join('') + String.fromCodePoint(last === 0xd7ff ? 0xe000 : last + 1);
+        }
+    }
+    return null;
+}
+
 // ==================== 文件操作 ====================
 
 /**
@@ -83,6 +95,14 @@ D1Database.prototype.deleteFile = function(fileId) {
     return stmt.bind(fileId).run();
 };
 
+// 一次更新路径和元数据，目标主键已存在时保留两边的记录。
+D1Database.prototype.moveFile = async function(fileId, newFileId, value, metadata) {
+    const result = await this.db.prepare(
+        'UPDATE OR IGNORE files SET id = ?, metadata = ?, directory = ?, tg_bot_token = NULL WHERE id = ? AND value IS ?'
+    ).bind(newFileId, JSON.stringify(metadata), metadata.Directory, fileId, value).run();
+    return result.meta.changes > 0;
+};
+
 /**
  * 列出文件 (替代 KV.list)
  */
@@ -96,8 +116,13 @@ D1Database.prototype.listFiles = function(options) {
     var params = [];
     
     if (prefix) {
-        query += ' WHERE id LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE id >= ?';
+        params.push(prefix);
+        const upper = getPrefixUpperBound(prefix);
+        if (upper !== null) {
+            query += ' AND id < ?';
+            params.push(upper);
+        }
     }
     
     if (cursor) {
@@ -243,8 +268,13 @@ D1Database.prototype.listSettings = function(options) {
     var params = [];
 
     if (prefix) {
-        query += ' WHERE key LIKE ?';
-        params.push(prefix + '%');
+        query += ' WHERE key >= ?';
+        params.push(prefix);
+        const upper = getPrefixUpperBound(prefix);
+        if (upper !== null) {
+            query += ' AND key < ?';
+            params.push(upper);
+        }
     }
 
     // 与 listFiles 一致返回 cursor，否则超过 limit 的键（如大量会话）会让后面的设置永远读不到
@@ -325,6 +355,11 @@ D1Database.prototype.deleteIndexOperation = function(operationId) {
     return stmt.bind(operationId).run();
 };
 
+D1Database.prototype.deleteIndexOperations = async function(ids) {
+    const placeholders = ids.map(() => '?').join(',');
+    await this.db.prepare('DELETE FROM index_operations WHERE id IN (' + placeholders + ')').bind(...ids).run();
+};
+
 /**
  * 列出索引操作记录
  */
@@ -341,7 +376,7 @@ D1Database.prototype.listIndexOperations = function(options) {
         params.push(processed);
     }
     
-    query += ' ORDER BY timestamp LIMIT ?';
+    query += ' ORDER BY timestamp, id LIMIT ?';
     params.push(limit);
     
     var stmt = this.db.prepare(query);

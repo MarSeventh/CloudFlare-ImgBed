@@ -208,3 +208,15 @@ export function parseExpiryMarkerKey(key) {
     }
     return { expiresAt, fileId };
 }
+
+// Workers 免费计划每次调用最多 50 个子请求（KV / D1 / R2 / fetch / Cache API 都计入），留出余量
+const DEFAULT_SUBREQUEST_BUDGET = 45;
+// 每次清理的固定开销：查询到期文件、记录一次索引操作
+export const FIXED_SUBREQUESTS = 3;
+
+export function getSubrequestBudget(env) {
+    const configured = Number(env.EXPIRY_CLEANUP_SUBREQUESTS);
+    return Number.isFinite(configured) && configured > FIXED_SUBREQUESTS
+        ? configured
+        : DEFAULT_SUBREQUEST_BUDGET;
+}

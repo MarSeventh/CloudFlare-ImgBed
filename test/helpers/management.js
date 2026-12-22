@@ -19,6 +19,9 @@ export async function managementFixture() {
     });
     const mocks = {
         ...database, ...index, ...tools, ...metadataSecurity, ...view, ...expiryHelpers,
+        purgeFileBatch: async (env, origin, ids) => {
+            for (const id of ids) purges.push(['file', origin + '/file/' + id.split('/').map(encodeURIComponent).join('/')]);
+        },
         purgeCFCache: async (env, url) => { purges.push(['file', url]); },
         purgeRandomFileListCache: async (...args) => { purges.push(['random', ...args]); },
         purgePublicFileListCache: async (...args) => { purges.push(['public', ...args]); },

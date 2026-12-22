@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { cp, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:net';
+import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
+import { D1Database } from '../../functions/utils/d1Database.js';
+import { LocalR2Storage } from '../../deploy/server/r2Storage.js';
 
 // Run the real server in an isolated checkout so no user database or R2 files are touched.
 const root = fileURLToPath(new URL('../..', import.meta.url));
@@ -19,12 +23,49 @@ try {
     await writeFile(join(fixture, 'package.json'), '{"type":"module"}');
     await symlink(join(root, 'node_modules'), join(fixture, 'node_modules'), process.platform === 'win32' ? 'junction' : 'dir');
     await mkdir(join(fixture, 'frontend-dist'));
-    await writeFile(join(fixture, 'frontend-dist/index.html'), '<!doctype html><title>Header test</title>');
+    const spaHtml = [
+        '<!doctype html><html><head><title>Header test</title>',
+        '<!--__SANYUE_ASSET_CDN_START__-->',
+        '<link rel="stylesheet" href="/css/app.css">',
+        '<script defer src="/js/app.js"></script>',
+        '<!--__SANYUE_ASSET_CDN_END__-->',
+        '</head><body><div id="app"></div></body></html>',
+    ].join('');
+    const build = {
+        schemaVersion: 1,
+        packageName: 'cloudflare-imgbed',
+        version: '2.7.9',
+        commit: 'a'.repeat(40),
+        buildId: 'a'.repeat(20),
+        packageVersion: '2.7.9-commit.g' + 'a'.repeat(20),
+        dirty: false,
+        frontendDistSha256: 'b'.repeat(64),
+    };
+    await writeFile(join(fixture, 'frontend-dist/index.html'), spaHtml);
+    await writeFile(join(fixture, 'frontend-dist/.sanyue-build.json'), JSON.stringify(build));
     await writeFile(join(fixture, 'frontend-dist/style.css'), 'body { color: red; }');
+
+    await mkdir(join(fixture, 'data'));
+    const sqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
+    try {
+        sqlite.exec(await readFile(join(fixture, 'database/init.sql'), 'utf8'));
+        const db = new D1Database(sqlite);
+        await db.put('manage@sysConfig@others', JSON.stringify({ webDAV: { enabled: true, username: 'dav-user', password: 'test-password' } }));
+        await db.put('blobs/ab/test-image', '', { metadata: { Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png' } });
+        await new LocalR2Storage(join(fixture, 'data/r2')).put('blobs/ab/test-image', 'image-bytes');
+    } finally {
+        sqlite.db.close();
+    }
+
+    // 自引用请求使用 PORT，需在启动前确定临时端口。
+    const reservation = createServer();
+    await new Promise(resolveReady => reservation.listen(0, '127.0.0.1', resolveReady));
+    const port = reservation.address().port;
+    await new Promise(resolveClosed => reservation.close(resolveClosed));
 
     server = spawn(process.execPath, ['--import', './deploy/server/register.mjs', 'deploy/server/index.js'], {
         cwd: fixture,
-        env: { ...process.env, PORT: '0', EXPIRY_CLEANUP_INTERVAL_MINUTES: '0' },
+        env: { ...process.env, PORT: String(port), EXPIRY_CLEANUP_INTERVAL_MINUTES: '0' },
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
     });
@@ -48,6 +89,7 @@ try {
 
     const cases = [
         ['/', {}, 200],
+        ['/index.html', {}, 200],
         ['/dashboard', {}, 200],
         ['/style.css', {}, 200],
         ['/style.css', { method: 'HEAD' }, 200],
@@ -63,10 +105,55 @@ try {
         assert.equal(response.headers.get('X-Project'), 'CloudFlare-ImgBed', path);
         assert.equal(response.headers.get('X-Powered-By'), 'SanyueQi', path);
         if (init.method === 'HEAD') assert.equal(body, '');
+        if (path === '/' || path === '/index.html' || path === '/dashboard') {
+            assert.equal(body, spaHtml, `${path} must return complete HTML when CDN is off`);
+            assert.ok(body.includes('<div id="app"></div>'), `${path} missing #app`);
+        }
         if (path === '/style.css' && !init.method) assert.equal(body, 'body { color: red; }');
         if (path === '/api/userConfig') assert.equal(JSON.parse(body).serverRuntime, 'node');
     }
-    console.log('Server headers passed: HTML, SPA fallback, static GET/HEAD, API and 404/405/500 responses');
+
+    // 开启 CDN 后验证 /、/index.html、/dashboard 均能收到完整 HTML（含 #app，无 Content-Length 截断），以及 ?local=1 绕过。
+    const enableSqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
+    try {
+        const db = new D1Database(enableSqlite);
+        await db.put('manage@sysConfig@page', JSON.stringify({
+            assetCdnEnabled: true,
+            assetCdnProvider: 'jsdelivr',
+            assetCdnPin: { build },
+        }));
+    } finally {
+        enableSqlite.db.close();
+    }
+    for (const path of ['/', '/index.html', '/dashboard']) {
+        const response = await fetch(`${origin}${path}`, { signal: AbortSignal.timeout(10000) });
+        const body = await response.text();
+        assert.equal(response.status, 200, path);
+        assert.equal(response.headers.get('Cache-Control'), 'no-store', path);
+        assert.ok(body.includes(`window.__SANYUE_ASSET_CDN__={"base":"https://cdn.jsdelivr.net/npm/cloudflare-imgbed@${build.packageVersion}/frontend-dist","images":true};`), path);
+        assert.ok(body.includes('<div id="app"></div>'), `${path} truncated when CDN is on`);
+        assert.ok(!body.includes('<script defer src="/js/app.js"></script>'), `${path} kept duplicate native script tag`);
+    }
+    const localBypass = await fetch(`${origin}/?local=1`, { signal: AbortSignal.timeout(10000) });
+    assert.equal(await localBypass.text(), spaHtml, '?local=1 must return original local HTML');
+
+    const davHeaders = { Origin: 'https://playground.example', Authorization: `Basic ${btoa('dav-user:test-password')}` };
+    for (const [path, headers, expected] of [
+        ['/dav/blobs/ab/test-image', davHeaders, 200],
+        ['/dav/blobs/ab/missing', davHeaders, 404],
+        ['/dav/blobs/ab/test-image', { Origin: davHeaders.Origin }, 401],
+    ]) {
+        const response = await fetch(`${origin}${path}`, { method: 'HEAD', headers, signal: AbortSignal.timeout(10000) });
+        assert.equal(response.status, expected, `${path}\n${output}`);
+        assert.equal(response.body, null);
+        if (expected === 200) assert.equal(response.headers.get('Content-Length'), String('image-bytes'.length));
+        assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+    }
+    const image = await fetch(`${origin}/dav/blobs/ab/test-image`, { headers: davHeaders, signal: AbortSignal.timeout(10000) });
+    const imageBody = await image.text();
+    assert.equal(image.status, 200, `${imageBody}\n${output}`);
+    assert.equal(imageBody, 'image-bytes');
+    console.log('Server headers passed: HTML, SPA fallback, static GET/HEAD, API errors and authenticated WebDAV HEAD/GET over SQLite/R2');
 } finally {
     if (server) {
         if (server.exitCode === null) server.kill();

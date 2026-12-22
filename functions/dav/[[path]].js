@@ -3,6 +3,7 @@ import { fetchOthersConfig } from "../utils/sysConfig";
 import { getDatabase } from "../utils/databaseAdapter";
 import { createApiToken } from "../api/manage/apiTokens";
 import { normalizeFileType } from '../utils/mimeTypes.js';
+import { isFileId } from '../utils/fileId.js';
 
 export async function onRequest(context) {
     const { request, env } = context;
@@ -26,7 +27,8 @@ export async function onRequest(context) {
         case 'PROPFIND': return handlePropfind(modifiedRequest, env);
         case 'PUT': return handlePut(modifiedRequest, env);
         case 'DELETE': return handleDelete(modifiedRequest, env);
-        case 'GET': return handleGet(modifiedRequest, env);
+        case 'GET':
+        case 'HEAD': return handleGet(modifiedRequest, env);
         case 'MOVE': return handleMove(modifiedRequest, env, context);
         case 'MKCOL': return new Response(null, { status: 201 });
         default: return new Response('Method Not Allowed', { status: 405 });
@@ -119,7 +121,7 @@ function handleOptions(request) {
     return new Response(null, {
         status: 200,
         headers: {
-            'Allow': 'OPTIONS, GET, PUT, DELETE, PROPFIND, MOVE, MKCOL',
+            'Allow': 'OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, MOVE, MKCOL',
             'DAV': '1',
             'MS-Author-Via': 'DAV',
         },
@@ -143,16 +145,13 @@ async function handleGet(request, env) {
         try {
             const fileUrl = new URL(`/file${path}`, request.url);
 
-            const fileResponse = await fetch(fileUrl.toString());
+            const fileResponse = await fetch(fileUrl.toString(), { method: request.method });
 
-            if (!fileResponse.ok) {
+            if (request.method !== 'HEAD' && !fileResponse.ok) {
                  return new Response('File not found', { status: fileResponse.status, statusText: fileResponse.statusText });
             }
 
-            const response = new Response(fileResponse.body, fileResponse);
-            response.headers.set('Access-Control-Allow-Origin', '*');
-
-            return response;
+            return fileResponse;
         } catch (error) {
             console.error('GET (file) failed:', error.stack);
             return new Response(`Error getting file: ${error.message}`, { status: 500 });
@@ -224,6 +223,30 @@ async function handlePut(request, env) {
     }
 }
 
+async function processFolder(request, env, folder, targetFolder, budget = folderRequestBudget(env)) {
+    const endpoint = targetFolder ? '/api/manage/batch/move' : '/api/manage/delete/batch';
+    const url = new URL(endpoint, request.url);
+    const headers = { ...(await getApiHeaders(env)), 'Content-Type': 'application/json' };
+    let cursor;
+    do {
+        if (budget.remaining <= 0) return false;
+        budget.remaining--;
+        const response = await fetch(url.toString(), {
+            method: 'POST', headers,
+            body: JSON.stringify({ folder, cursor, dist: '', targetFolder, paged: true }),
+        });
+        const result = await response.json();
+        if (!response.ok || result.failed?.length || result.indexPending || result.cleanupPending) return false;
+        if (!result.nextCursor) return result.success === true;
+        if (result.nextCursor === cursor) return false;
+        cursor = result.nextCursor;
+    } while (cursor);
+}
+
+function folderRequestBudget(env) {
+    return { remaining: env.SERVER_RUNTIME === 'node' ? Infinity : 45 };
+}
+
 async function handleDelete(request, env) {
     const path = decodeURIComponent(new URL(request.url).pathname.substring(1));
     if (!path) return new Response('Invalid path for DELETE', { status: 400 });
@@ -231,20 +254,22 @@ async function handleDelete(request, env) {
     const isFolder = path.endsWith('/');
     const cleanPath = isFolder ? path.slice(0, -1) : path;
     
-    const deleteUrl = new URL(`/api/manage/delete/${cleanPath}`, request.url);
-    if (isFolder) deleteUrl.searchParams.set('folder', 'true');
-
     try {
+        if (isFolder) {
+            const deleted = await processFolder(request, env, cleanPath);
+            return deleted ? new Response(null, { status: 204 }) : new Response('Some files could not be deleted', { status: 500 });
+        }
+        const deleteUrl = new URL(`/api/manage/delete/${encodeURIComponent(cleanPath)}`, request.url);
         const response = await fetch(deleteUrl.toString(), {
             method: 'DELETE',
             headers: await getApiHeaders(env)
         });
         const result = await response.json();
-        if (result.success) {
+        if (response.ok && result.success && !result.failed?.length) {
             return new Response(null, { status: 204 }); // No Content
         } else {
             console.error('Delete API error:', JSON.stringify(result));
-            return new Response(`Deletion failed: ${result.error || 'API error'}`, { status: 500 });
+            return new Response(`Deletion failed: ${result.error || (result.failed?.length ? 'Some files could not be deleted' : 'API error')}`, { status: 500 });
         }
     } catch (error) {
         console.error('Delete operation failed:', error.stack);
@@ -350,16 +375,23 @@ async function handleMove(request, env, context) {
         let isFolder = cleanSource.endsWith('/');
         let lookupSource = isFolder ? cleanSource.slice(0, -1) : cleanSource;
 
-        if (!isFolder) {
-            const listResponse = await db.list({ prefix: lookupSource + '/', limit: 1 });
-            if (listResponse.keys && listResponse.keys.length > 0) {
-                isFolder = true;
-            }
+        const lookupDest = cleanDest.endsWith('/') ? cleanDest.slice(0, -1) : cleanDest;
+        if (!isFileId(lookupSource) || !isFileId(lookupDest)) {
+            return new Response('Invalid source or destination path', { status: 400 });
+        }
+        if (lookupDest === lookupSource || lookupDest.startsWith(lookupSource + '/') || lookupSource.startsWith(lookupDest + '/')) {
+            return new Response('Source and destination overlap', { status: 409 });
+        }
+        // 覆盖目标之前先确认源文件或目录存在。
+        const source = isFolder ? null : await db.getWithMetadata(lookupSource);
+        if (source?.value == null) {
+            const page = await db.list({ prefix: lookupSource + '/', limit: 1 });
+            if (!page.keys.length) return new Response('Source not found', { status: 404 });
+            isFolder = true;
         }
 
-        let lookupDest = cleanDest.endsWith('/') ? cleanDest.slice(0, -1) : cleanDest;
-
         // 处理覆盖逻辑：如果目标存在且允许覆盖，先将其删除
+        const budget = folderRequestBudget(env);
         let destExisted = false;
         const existingFile = await db.getWithMetadata(lookupDest);
         if (existingFile && existingFile.value !== null) {
@@ -382,52 +414,16 @@ async function handleMove(request, env, context) {
                 if (!overwrite) {
                     return new Response('Precondition Failed', { status: 412 });
                 }
-                const deleteUrl = new URL(`/api/manage/delete/${encodeURIComponent(lookupDest)}`, request.url);
-                deleteUrl.searchParams.set('folder', 'true');
-                const deleteResponse = await fetch(deleteUrl.toString(), {
-                    method: 'DELETE',
-                    headers: await getApiHeaders(env)
-                });
-                if (!deleteResponse.ok) {
+                if (!await processFolder(request, env, lookupDest, undefined, budget)) {
                     return new Response('Failed to delete existing destination folder', { status: 500 });
                 }
             }
         }
 
         if (isFolder) {
-            // 递归列出目录下的所有文件并重命名
-            const listUrl = new URL(`/api/manage/list`, request.url);
-            listUrl.searchParams.set('dir', lookupSource);
-            listUrl.searchParams.set('count', -1);
-            listUrl.searchParams.set('recursive', 'true');
-            
-            const listResponse = await fetch(listUrl.toString(), { headers: await getApiHeaders(env) });
-            if (!listResponse.ok) {
-                return new Response('Failed to list source folder contents', { status: 500 });
+            if (!await processFolder(request, env, lookupSource, lookupDest, budget)) {
+                return new Response('Some files could not be moved', { status: 500 });
             }
-            const listData = await listResponse.json();
-
-            const filesToMove = listData.files || [];
-            for (const file of filesToMove) {
-                const relativePath = file.name.substring(lookupSource.length);
-                const newFileId = lookupDest + relativePath;
-
-                const renameUrl = new URL(`/api/manage/rename/${encodeURIComponent(file.name)}`, request.url);
-                const renameResponse = await fetch(renameUrl.toString(), {
-                    method: 'POST',
-                    headers: {
-                        ...(await getApiHeaders(env)),
-                        'Content-Type': 'application/json'
-                    },
-                    body: JSON.stringify({ newFileId })
-                });
-
-                if (!renameResponse.ok) {
-                    const errorMsg = await renameResponse.text();
-                    return new Response(`Failed to move file ${file.name}: ${errorMsg}`, { status: 500 });
-                }
-            }
-            
             return new Response(null, { status: destExisted ? 204 : 201 });
         } else {
             // 单个文件重命名/移动

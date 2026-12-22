@@ -1,4 +1,5 @@
 import { errorHandling, telemetryData, checkDatabaseConfig } from '../utils/middleware';
+import { fetchSecurityConfig } from '../utils/sysConfig';
 
 // CORS 跨域响应头
 const corsHeaders = {
@@ -19,4 +20,12 @@ async function handleOptions(context) {
     return context.next();
 }
 
-export const onRequest = [checkDatabaseConfig, handleOptions, errorHandling, telemetryData];
+async function uploadTelemetry(context) {
+    const securityConfig = await fetchSecurityConfig(context.env);
+    context.data.securityConfig = securityConfig;
+    // 上传请求头和 Cloudflare 提供的请求信息可能包含上传者的 IP 和位置。
+    if (!securityConfig.upload.recordUploadIp) return context.next();
+    return errorHandling(context);
+}
+
+export const onRequest = [checkDatabaseConfig, handleOptions, uploadTelemetry, telemetryData];

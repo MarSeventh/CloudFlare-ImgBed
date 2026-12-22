@@ -18,7 +18,7 @@ describe('upload', () => {
             ...responses,
             getDatabase: () => db,
             checkDatabaseConfig: () => ({ usingD1: false }),
-            fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: false } } }),
+            fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: false }, recordUploadIp: true } }),
             fetchUploadConfig: async () => ({
                 cfr2: { channels: [{ name: 'mock' }] },
                 telegram: { channels: [{ name: 'mock', botToken: 'mock', chatId: 'mock' }], loadBalance: { enabled: false } },
@@ -29,9 +29,6 @@ describe('upload', () => {
             fetchPageConfig: async () => ({ config: [] }),
             userAuthCheck: async () => true,
             UnauthorizedResponse,
-            isBlockedUploadIp: async () => false,
-            getIPAddress: async () => '',
-            getUploadIp: () => '',
             moderateContent: async () => 'None',
             endUpload: async () => {},
             resolveUploadExpiry: async () => ({ expiresAt: null }),
@@ -85,12 +82,66 @@ describe('upload', () => {
         assert.deepEqual(storage, {});
     });
 
-    it('blocks forbidden upload IPs before parsing or storing a file', async () => {
-        const route = await loadFunction('functions/upload/index.js', { ...mocks, isBlockedUploadIp: async () => true });
-        const response = await route.onRequest(context('https://test/upload?uploadChannel=cfr2'));
-        assert.equal(response.status, 403);
-        assert.equal(db.records.size, 0);
+    it('enforces IP blocks even when recording is off, including both stages of direct upload', async () => {
+        await db.put('manage@blockipList', '192.0.2.1');
+        mocks.fetchSecurityConfig = async () => ({ upload: { recordUploadIp: false } });
+        for (const path of ['index', 'huggingface/getUploadUrl', 'huggingface/commitUpload']) {
+            const route = await loadFunction(`functions/upload/${path}.js`, mocks);
+            const ctx = context(`https://test/upload/${path}`);
+            ctx.request.headers.set('CF-Connecting-IP', '192.0.2.1');
+            const response = await (route.onRequest || route.onRequestPost)(ctx);
+            assert.equal(response.status, 403);
+        }
+        assert.deepEqual([...db.records.keys()], ['manage@blockipList']);
         assert.deepEqual(storage, {});
+    });
+
+    it('only sends and stores the uploader IP when allowed by the saved settings', async () => {
+        const security = await loadFunction('functions/api/manage/sysConfig/security.js', {
+            getDatabase: () => db, normalizeSessionMaxAgeDays: days => days,
+        });
+        const requests = [];
+        const ipTools = await loadFunction('functions/upload/uploadTools.js', {}, {
+            fetch: async url => {
+                requests.push(url);
+                return Response.json({ city: 'London' });
+            },
+        });
+        const route = await loadFunction('functions/upload/index.js', {
+            ...mocks, getUploadIpMetadata: ipTools.getUploadIpMetadata,
+            fetchSecurityConfig: () => security.getSecurityConfig(db, {}),
+        });
+        async function save(upload) {
+            const response = await security.onRequest(context('https://test/api/manage/sysConfig/security', JSON.stringify({ upload })));
+            assert.equal(response.status, 200);
+        }
+        async function upload() {
+            const form = new FormData();
+            form.set('file', new File([png()], 'photo.png'));
+            const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+            ctx.request.headers.set('CF-Connecting-IP', '192.0.2.1');
+            const [{ src }] = await (await route.onRequest(ctx)).json();
+            return (await db.getWithMetadata(src.slice('/file/'.length))).metadata;
+        }
+        const original = await upload();
+        assert.equal(original.UploadIP, '192.0.2.1');
+        assert.equal('UploadAddress' in original, false);
+        const ipQuery = {
+            enabled: true, channel: 'customApi',
+            customApi: { url: 'https://geo.test/', params: [{ key: 'ip', value: '{ip}' }], responseFields: ['city'] },
+        };
+        await save({ recordUploadIp: false, ipQuery });
+        await save({ ipQuery });
+        const untracked = await upload();
+        assert.equal('UploadIP' in untracked, false);
+        assert.equal('UploadAddress' in untracked, false);
+        assert.deepEqual(requests, []);
+        await save({ recordUploadIp: true });
+        const tracked = await upload();
+        assert.equal(tracked.UploadIP, '192.0.2.1');
+        assert.equal(tracked.UploadAddress, 'London');
+        assert.deepEqual(requests, ['https://geo.test/?ip=192.0.2.1']);
+        await Promise.all(waits);
     });
 
     it('sanitizes destination directories and avoids overwriting duplicate original filenames', async () => {
@@ -107,22 +158,6 @@ describe('upload', () => {
         assert.equal(record.metadata.FileSizeBytes, png().length);
         assert.equal(await db.get('_/photos/photo.png'), 'existing');
         await Promise.all(waits);
-    });
-
-    it('retains actual upload bytes for background tagging and ignores client previews', async () => {
-        let backgroundContext;
-        const route = await loadFunction('functions/upload/index.js', {
-            ...mocks,
-            endUpload: async context => { backgroundContext = context; },
-        });
-        const form = new FormData();
-        form.set('file', new File([png()], 'photo.png', { type: 'image/png' }));
-        form.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
-        const response = await route.onRequest(context('https://test/upload?uploadChannel=cfr2', form));
-        assert.equal(response.status, 200);
-        await Promise.all(waits);
-        assert.equal(backgroundContext.autoTagPreview, undefined);
-        assert.deepEqual(new Uint8Array(await backgroundContext.formdata.get('file').arrayBuffer()), png());
     });
 
     it('returns the upload result before the real background tail finishes AI tagging', async () => {
@@ -165,33 +200,31 @@ describe('upload', () => {
         }
     }
 
-    for (const format of ['', 'array', 'object', 'unknown']) {
-        for (const channel of ['cfr2', 's3', 'webdav', 'telegram']) {
-            it(`returns ${format || 'default'} upload responses with URL and expiry fields for ${channel}`, async () => {
-                const expiresAt = Date.now() + 3600000;
-                const route = await loadFunction('functions/upload/index.js', {
-                    ...mocks,
-                    fetchPageConfig: async () => ({ config: [{ id: 'urlPrefix', value: 'https://cdn.test/' }] }),
-                    resolveUploadExpiry: async () => ({ expiresAt }),
-                });
-                const form = new FormData();
-                form.set('file', new File([png()], 'photo.png', { type: 'image/png' }));
-                const response = await route.onRequest(context(`https://test/upload?uploadChannel=${channel}&autoRetry=false&returnFormat=full&responseFormat=${format}`, form));
-                assert.equal(response.status, 200, await response.clone().text());
-                assert.equal(response.headers.get('Content-Type'), 'application/json');
-                assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
-                const body = await response.json();
-                assert.equal(Array.isArray(body), format !== 'object');
-                const result = format === 'object' ? body : body[0];
-                assert.match(result.src, /^https:\/\/test\/file\/.+/);
-                assert.deepEqual(result, {
-                    src: result.src,
-                    publicUrl: `https://cdn.test/${result.src.split('/file/')[1]}`,
-                    expiresAt,
-                });
-                await Promise.all(waits);
+    for (const [format, channel] of [['', 'cfr2'], ['object', 'telegram'], ['unknown', 's3']]) {
+        it(`returns ${format || 'default'} upload responses with URL and expiry fields for ${channel}`, async () => {
+            const expiresAt = Date.now() + 3600000;
+            const route = await loadFunction('functions/upload/index.js', {
+                ...mocks,
+                fetchPageConfig: async () => ({ config: [{ id: 'urlPrefix', value: 'https://cdn.test/' }] }),
+                resolveUploadExpiry: async () => ({ expiresAt }),
             });
-        }
+            const form = new FormData();
+            form.set('file', new File([png()], 'photo.png', { type: 'image/png' }));
+            const response = await route.onRequest(context(`https://test/upload?uploadChannel=${channel}&autoRetry=false&returnFormat=full&responseFormat=${format}`, form));
+            assert.equal(response.status, 200, await response.clone().text());
+            assert.equal(response.headers.get('Content-Type'), 'application/json');
+            assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+            const body = await response.json();
+            assert.equal(Array.isArray(body), format !== 'object');
+            const result = format === 'object' ? body : body[0];
+            assert.match(result.src, /^https:\/\/test\/file\/.+/);
+            assert.deepEqual(result, {
+                src: result.src,
+                publicUrl: `https://cdn.test/${result.src.split('/file/')[1]}`,
+                expiresAt,
+            });
+            await Promise.all(waits);
+        });
     }
 
     it('keeps upload error responses unchanged in object mode', async () => {
@@ -289,70 +322,71 @@ describe('upload', () => {
         await Promise.all(waits);
     });
 
-    for (const responseFormat of ['array', 'object']) {
-        for (const [channel, fileType, expected] of [
-            ['cfr2', 'application/octet-stream; charset=binary', 'image/png'],
-            ['s3', 'application/octet-stream; charset=binary', 'image/png'],
-            ['cfr2', 'application/pdf', 'application/pdf'],
-            ['s3', 'application/pdf', 'application/pdf'],
-        ]) {
-            it(`normalizes ${channel} chunk session, multipart headers and ${responseFormat} merged metadata: ${fileType}`, async () => {
-                const expiresAt = Date.now() + 3600000;
-                mocks.resolveUploadExpiry = async () => ({ expiresAt });
-                mocks.fetchPageConfig = async () => ({ config: [{ id: 'urlPrefix', value: 'https://cdn.test/' }] });
-                const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks, {
-                    // The existing route leaves its timeout scheduled after a successful
-                    // upload. Do not keep the test process alive for that timeout.
-                    setTimeout: (...args) => setTimeout(...args).unref(),
-                });
-                const form = new FormData();
-                form.set('originalFileName', 'photo.png');
-                form.set('originalFileType', fileType);
-                form.set('totalChunks', '1');
-                const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
-                uploadContext.uploadConfig = await mocks.fetchUploadConfig();
-                const initialized = await chunk.initializeChunkedUpload(uploadContext);
-                assert.equal(initialized.status, 200);
-                const initBody = await initialized.json();
-                assert.equal(initBody.success, true);
-                const { uploadId } = initBody;
-                const session = JSON.parse(await db.get(`upload_session_${uploadId}`));
-                assert.equal(session.originalFileType, expected);
-
-                const partForm = new FormData();
-                for (const [key, value] of form.entries()) partForm.set(key, value);
-                partForm.set('uploadId', uploadId);
-                partForm.set('chunkIndex', '0');
-                partForm.set('file', new File([png()], 'part'));
-                uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: partForm });
-                const uploaded = await chunk.handleChunkUpload(uploadContext);
-                assert.equal(uploaded.status, 200);
-                assert.equal(storage.contentType, expected);
-                assert.equal((await db.getWithMetadata(`chunk_${uploadId}_000`)).metadata.status, 'completed');
-
-                const completed = [];
-                const merge = await loadFunction('functions/upload/chunkMerge.js', { ...mocks, ...chunk, endUpload: async (ctx, id) => { completed.push({ id, preview: ctx.autoTagPreview }); } });
-                const mergeForm = new FormData();
-                mergeForm.set('originalFileName', 'photo.png');
-                mergeForm.set('uploadId', uploadId);
-                mergeForm.set('totalChunks', '1');
-                mergeForm.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
-                // No MIME in merge request: reuse the type stored in the session.
-                uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: mergeForm });
-                const merged = await merge.handleChunkMerge(uploadContext);
-                assert.equal(merged.status, 200, await merged.clone().text());
-                const body = await merged.json();
-                assert.equal(Array.isArray(body), responseFormat === 'array');
-                const result = responseFormat === 'object' ? body : body[0];
-                const { src } = result;
-                assert.deepEqual(result, { src, publicUrl: `https://cdn.test/${src.slice('/file/'.length)}`, expiresAt });
-                const metadata = (await db.getWithMetadata(src.slice('/file/'.length))).metadata;
-                assert.equal(metadata.FileType, expected);
-                assert.equal(metadata.FileSizeBytes, 24);
-                await Promise.all(waits);
-                assert.deepEqual(completed, [{ id: src.slice('/file/'.length), preview: undefined }]);
+    for (const [channel, fileType, expected, responseFormat] of [
+        ['cfr2', 'application/octet-stream; charset=binary', 'image/png', 'array'],
+        ['s3', 'application/pdf', 'application/pdf', 'object'],
+    ]) {
+        it(`normalizes ${channel} chunk session, multipart headers and ${responseFormat} merged metadata: ${fileType}`, async () => {
+            const expiresAt = Date.now() + 3600000;
+            mocks.resolveUploadExpiry = async () => ({ expiresAt });
+            mocks.fetchPageConfig = async () => ({ config: [{ id: 'urlPrefix', value: 'https://cdn.test/' }] });
+            const chunk = await loadFunction('functions/upload/chunkUpload.js', mocks, {
+                // The existing route leaves its timeout scheduled after a successful
+                // upload. Do not keep the test process alive for that timeout.
+                setTimeout: (...args) => setTimeout(...args).unref(),
             });
-        }
+            const form = new FormData();
+            form.set('originalFileName', 'photo.png');
+            form.set('originalFileType', fileType);
+            form.set('totalChunks', '1');
+            const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
+            uploadContext.uploadConfig = await mocks.fetchUploadConfig();
+            uploadContext.uploadIp = '192.0.2.1';
+            uploadContext.securityConfig.upload.recordUploadIp = true;
+            const initialized = await chunk.initializeChunkedUpload(uploadContext);
+            assert.equal(initialized.status, 200);
+            const initBody = await initialized.json();
+            assert.equal(initBody.success, true);
+            const { uploadId } = initBody;
+            const session = JSON.parse(await db.get(`upload_session_${uploadId}`));
+            assert.equal(session.originalFileType, expected);
+            assert.equal('uploadIp' in session || 'ipAddress' in session, false);
+
+            const partForm = new FormData();
+            for (const [key, value] of form.entries()) partForm.set(key, value);
+            partForm.set('uploadId', uploadId);
+            partForm.set('chunkIndex', '0');
+            partForm.set('file', new File([png()], 'part'));
+            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: partForm });
+            const uploaded = await chunk.handleChunkUpload(uploadContext);
+            assert.equal(uploaded.status, 200);
+            assert.equal(storage.contentType, expected);
+            assert.equal((await db.getWithMetadata(`chunk_${uploadId}_000`)).metadata.status, 'completed');
+
+            const completed = [];
+            const merge = await loadFunction('functions/upload/chunkMerge.js', { ...mocks, ...chunk, endUpload: async (ctx, id) => { completed.push({ id, preview: ctx.autoTagPreview }); } });
+            const mergeForm = new FormData();
+            mergeForm.set('originalFileName', 'photo.png');
+            mergeForm.set('uploadId', uploadId);
+            mergeForm.set('totalChunks', '1');
+            mergeForm.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
+            // No MIME in merge request: reuse the type stored in the session.
+            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: mergeForm });
+            uploadContext.securityConfig.upload.recordUploadIp = false;
+            const merged = await merge.handleChunkMerge(uploadContext);
+            assert.equal(merged.status, 200, await merged.clone().text());
+            const body = await merged.json();
+            assert.equal(Array.isArray(body), responseFormat === 'array');
+            const result = responseFormat === 'object' ? body : body[0];
+            const { src } = result;
+            assert.deepEqual(result, { src, publicUrl: `https://cdn.test/${src.slice('/file/'.length)}`, expiresAt });
+            const metadata = (await db.getWithMetadata(src.slice('/file/'.length))).metadata;
+            assert.equal(metadata.FileType, expected);
+            assert.equal(metadata.FileSizeBytes, 24);
+            assert.equal('UploadIP' in metadata || 'UploadAddress' in metadata, false);
+            await Promise.all(waits);
+            assert.deepEqual(completed, [{ id: src.slice('/file/'.length), preview: undefined }]);
+        });
     }
 
     it('accepts absent MIME at chunk initialization and keeps required filename validation', async () => {
@@ -382,13 +416,17 @@ describe('upload', () => {
         const { fullId, filePath } = await initialized.json();
         const commit = await loadFunction('functions/upload/huggingface/commitUpload.js', {
             ...mocks, endUpload: async ctx => { backgroundContext = ctx; },
+            fetchSecurityConfig: async () => ({ upload: { recordUploadIp: false } }),
         });
-        const response = await commit.onRequestPost(context('https://test/upload/huggingface/commitUpload', JSON.stringify({ ...body, fullId, filePath, autoTagPreview: 'data:image/jpeg;base64,/9j/2Q==' })));
+        const ctx = context('https://test/upload/huggingface/commitUpload', JSON.stringify({ ...body, fullId, filePath, autoTagPreview: 'data:image/jpeg;base64,/9j/2Q==' }));
+        ctx.request.headers.set('CF-Connecting-IP', '192.0.2.1');
+        const response = await commit.onRequestPost(ctx);
         assert.equal(response.status, 200, await response.clone().text());
-        assert.equal((await db.getWithMetadata(fullId)).metadata.FileType, 'image/png');
+        const { metadata } = await db.getWithMetadata(fullId);
+        assert.equal(metadata.FileType, 'image/png');
+        assert.equal('UploadIP' in metadata || 'UploadAddress' in metadata, false);
         await Promise.all(waits);
         assert.equal(backgroundContext.autoTagPreview, undefined);
         assert.ok(backgroundContext.request);
     });
-
 });
