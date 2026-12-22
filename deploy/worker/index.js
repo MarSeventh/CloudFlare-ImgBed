@@ -72,6 +72,7 @@ import * as fileCatchAll from '../../functions/file/[[path]].js';
 
 // --- Worker Cache 与定时任务 ---
 import { maybeServeFromCache } from './workerCache.js';
+import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 import { runExpiryCleanupJob } from '../../functions/utils/fileExpiryService.js';
 
@@ -206,7 +207,14 @@ export default {
 
         if (!matched) {
             if (env.ASSETS) {
-                return withProjectHeaders(await env.ASSETS.fetch(request));
+                const response = await env.ASSETS.fetch(request);
+                const injected = await injectAssetCdnHtml({
+                    request,
+                    env,
+                    waitUntil: ctx.waitUntil.bind(ctx),
+                    data: { serverRuntime: 'worker' },
+                }, response);
+                return withProjectHeaders(injected);
             }
             return withProjectHeaders(new Response('Not Found', { status: 404 }));
         }
