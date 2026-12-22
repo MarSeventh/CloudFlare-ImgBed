@@ -81,7 +81,7 @@ export async function runBatch(context, operation, payload, processPage) {
                 next = await processPage(context, page);
             } else {
                 budget.remaining--;
-                const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(page), redirect: 'error' });
+                const response = await fetch(url, { method: 'POST', headers, body: JSON.stringify(page), redirect: 'manual' });
                 if (!response.ok) throw new Error('Batch request failed: ' + response.status);
                 next = await response.json();
             }
