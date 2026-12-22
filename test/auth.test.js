@@ -81,6 +81,25 @@ describe('authentication and permission boundaries', () => {
         }
     });
 
+    it('keeps failed authentication lookups separate from an invalid session', async () => {
+        const unavailable = async () => { throw new Error('Storage unavailable'); };
+        const auth = await loadFunction('functions/utils/auth/authCore.js', {
+            fetchSecurityConfig: async (env, options) => options?.throwOnError ? unavailable() : config,
+            getDatabase: () => db,
+            validateApiToken: tokens.validateApiToken,
+            validateSession: sessions.validateSession,
+        });
+        middleware = await loadFunction('functions/api/manage/_middleware.js', auth);
+        assert.equal((await manage(request())).status, 503);
+
+        const check = await loadFunction('functions/api/auth/sessionCheck.js', {
+            fetchSecurityConfig: async () => config,
+            validateAnySession: unavailable,
+        });
+        const response = await check.onRequestGet({ env: {}, request: request('/api/auth/sessionCheck') });
+        assert.equal(response.status, 503);
+    });
+
     it('preserves open access only for the corresponding unconfigured scope', async () => {
         config.auth.user.authCode = '';
         assert.equal((await authenticate(request(), core.AUTH_SCOPE.USER)).authorized, true);

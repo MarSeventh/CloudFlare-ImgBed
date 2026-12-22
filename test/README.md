@@ -19,7 +19,7 @@ For one module, run `npx --no-install mocha test/delete.test.js`. Use `--grep` t
 
 | Module | Regressions to protect |
 | --- | --- |
-| [Authentication and sessions](auth.test.js), [resource proxy](fetchRes.test.js) | Administrator and user permissions, token expiry, login compatibility and session isolation; refusing internal proxy targets and redirects while allowing public targets |
+| [Authentication and sessions](auth.test.js), [resource proxy](fetchRes.test.js) | Administrator and user permissions, token expiry, login compatibility, session isolation and unavailable authentication storage. Refuse internal proxy targets and redirects while allowing public targets |
 | [Upload](upload.test.js), [format restrictions](uploadFormat.test.js), [file types](fileTypes.test.js) | Allowed uploads reach storage with the right file identity and metadata. Rejected uploads do not write. Check response formats, MIME detection and upload filters. Ordinary, multipart and direct uploads respect IP recording preferences and enforce IP blocks even when recording is off. |
 | [Read and list](read.test.js), [image processing](imageProcessing.test.js) | File contents and headers for GET, HEAD and Range; directory, type and random-file queries; preview permissions, image conversion and fallback to the original |
 | [Move, rename and edit](update.test.js), [delete](delete.test.js), [HuggingFace deletion](huggingface.test.js) | Keep storage, metadata and index entries consistent. Collisions and failed storage operations preserve records. Partial batch deletion reports failures; a Discord deletion can finish on retry when earlier parts are already gone |

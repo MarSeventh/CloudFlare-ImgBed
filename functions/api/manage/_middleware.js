@@ -80,12 +80,18 @@ async function authentication(context) {
   const pathname = new URL(context.request.url).pathname;
   const requiredPermission = extractRequiredPermission(pathname);
 
-  const result = await authenticate({
-    env: context.env,
-    request: context.request,
-    requiredPermission,
-    authScope: AUTH_SCOPE.ADMIN,
-  });
+  let result;
+  try {
+    result = await authenticate({
+      env: context.env,
+      request: context.request,
+      requiredPermission,
+      authScope: AUTH_SCOPE.ADMIN,
+    });
+  } catch (error) {
+    console.error('Admin authentication unavailable:', error);
+    return new Response('Authentication service unavailable', { status: 503 });
+  }
 
   if (!result.authorized) {
     return UnauthorizedException('You need to login');
