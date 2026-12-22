@@ -62,6 +62,50 @@ describe('read and list files', () => {
         assert.deepEqual((await list('dir=album&search=B.PNG')).files.map(file => file.name), ['album/b.png']);
     });
 
+    it('counts matching files across nested folders while the next index batch is pending', async () => {
+        const fixture = await managementFixture();
+        await fixture.seed([]);
+        const followUps = [];
+        const index = await loadFunction('functions/utils/indexManager.js', fixture.mocks, {
+            fetch: async url => {
+                followUps.push(new URL(url).searchParams.get('action'));
+                return new Response('scheduled');
+            },
+        });
+        const route = await loadFunction('functions/api/manage/list.js', { ...fixture.mocks, ...index });
+        const ctx = context('https://test/api/manage/list?dir=album&fileType=image&count=-1&sum=true');
+        for (let i = 0; i < 31; i++) {
+            const directory = i === 0 ? 'albumish/' : 'album/nested/';
+            const fileId = directory + i + (i === 1 ? '.txt' : '.png');
+            const metadata = { TimeStamp: i + 1, Directory: directory, FileType: i === 1 ? 'text/plain' : 'image/png' };
+            await fixture.db.put(fileId, 'record', { metadata });
+            await index.addFileToIndex(ctx, fileId, metadata);
+        }
+
+        const first = await route.onRequest(ctx);
+        assert.equal(first.status, 200);
+        assert.deepEqual(followUps, ['merge-operations']);
+        assert.equal((await first.json()).sum, 29);
+        const next = await route.onRequest(ctx);
+        assert.equal((await next.json()).sum, 29);
+    });
+
+    it('falls back to file records when pending operations cannot be listed and reports a failed fallback', async () => {
+        const fixture = await managementFixture();
+        await fixture.seed([]);
+        await fixture.db.put('album/a.png', 'record', { metadata: { TimeStamp: 1 } });
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        const ctx = context('https://test/api/manage/list?dir=album&count=-1&sum=true');
+        const list = fixture.db.list;
+        fixture.db.list = options => {
+            if (options.prefix.startsWith('manage@')) throw new Error('Index unavailable');
+            return list(options);
+        };
+        assert.equal((await (await route.onRequest(ctx)).json()).sum, 1);
+        fixture.db.list = async () => { throw new Error('Database unavailable'); };
+        assert.equal((await route.onRequest(ctx)).status, 503);
+    });
+
     it('returns explicit errors for malformed IDs and missing records without reading storage', async () => {
         const route = await loadFunction('functions/file/[[path]].js', {
             ...mocks, ...fileTools, ...imageTransform,

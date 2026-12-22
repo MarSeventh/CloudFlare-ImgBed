@@ -3,7 +3,8 @@
  * 使用本地文件系统模拟 Cloudflare R2 的 API 接口
  */
 
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, readdirSync, statSync, rmSync } from 'fs';
+import { constants, readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, readdirSync, statSync, rmSync } from 'fs';
+import { copyFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { createReadStream } from 'fs';
 import { Readable } from 'stream';
@@ -83,6 +84,19 @@ export class LocalR2Storage {
         }
 
         writeFileSync(filePath, buffer);
+    }
+
+    // 本地移动直接由文件系统复制，避免把大文件读入进程内存。
+    async copyIfAbsent(source, destination) {
+        const target = this._filePath(destination);
+        mkdirSync(dirname(target), { recursive: true });
+        try {
+            await copyFile(this._filePath(source), target, constants.COPYFILE_EXCL);
+            return true;
+        } catch (error) {
+            if (error.code === 'EEXIST') return false;
+            throw error;
+        }
     }
 
     /**

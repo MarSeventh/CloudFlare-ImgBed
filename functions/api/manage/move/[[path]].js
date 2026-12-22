@@ -1,265 +1,213 @@
+import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { createS3Client } from '../../../utils/storage/s3Client.js';
-import { CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
-import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
-import { moveFileInIndex, batchMoveFilesInIndex } from "../../../utils/indexManager.js";
+import { WebDAVAPI } from '../../../utils/storage/webdavAPI.js';
+import { resolveS3Credentials, resolveWebDAVCredentials } from '../../../utils/metadata/channelCredentials.js';
+import { cleanPersistedMetadata } from '../../../utils/metadata/metadataSecurity.js';
+import { purgeFileBatch } from '../../../utils/purgeCache.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
-import { sanitizeUploadFolder } from "../../../upload/uploadTools.js";
-import { WebDAVAPI } from "../../../utils/storage/webdavAPI.js";
-import {
-    resolveS3Credentials,
-    resolveWebDAVCredentials,
-} from "../../../utils/metadata/channelCredentials.js";
-import { cleanPersistedMetadata } from "../../../utils/metadata/metadataSecurity.js";
+import { batchMoveFilesInIndex } from '../../../utils/indexManager.js';
+import { mapConcurrent, resolveBatch, runBatch } from '../../../utils/fileBatch.js';
+import { isFileId } from '../../../utils/fileId.js';
+import { buildExpiryMarkerKey, getExpiresAt, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
+import { sanitizeUploadFolder } from '../../../upload/uploadTools.js';
 
 export async function onRequest(context) {
-    const { request, env, params, waitUntil } = context;
-
-    const url = new URL(request.url);
-
-    // 读取目标文件夹，并进行路径安全处理
-    const rawDist = url.searchParams.get('dist') || '';
-    const dist = sanitizeUploadFolder(rawDist);
-
-    // 读取folder参数，判断是否为文件夹移动请求
-    const folder = url.searchParams.get('folder');
-    if (folder === 'true') {
-        try {
-            params.path = decodeURIComponent(params.path);
-            // 使用队列存储需要处理的文件夹
-            const folderQueue = [{
-                path: params.path.split(',').join('/'),
-                dist: dist
-            }];
-
-            const processedFiles = [];
-            const failedFiles = [];
-
-            while (folderQueue.length > 0) {
-                const currentFolder = folderQueue.shift();
-                const curFolderName = currentFolder.path.split('/').pop();
-
-                // 获取指定目录下的所有文件
-                const listUrl = new URL(`${url.origin}/api/manage/list?count=-1&dir=${currentFolder.path}`);
-                const listRequest = new Request(listUrl, {
-                    headers: request.headers,
-                });
-                const listResponse = await fetch(listRequest);
-                const listData = await listResponse.json();
-
-                const files = listData.files;
-                const folderDist = currentFolder.dist === '' ? curFolderName : `${currentFolder.dist}/${curFolderName}`;
-
-                // 处理当前文件夹下的所有文件
-                for (const file of files) {
-                    const fileId = file.name;
-                    const fileName = file.name.split('/').pop();
-                    const newFileId = `${folderDist}/${fileName}`;
-                    const cdnUrl = `https://${url.hostname}/file/${fileId}`;
-
-                    const success = await moveFile(env, fileId, newFileId, cdnUrl, url);
-                    if (success) {
-                        processedFiles.push({ fileId: fileId, newFileId: newFileId });
-                    } else {
-                        failedFiles.push(fileId);
-                    }
-                }
-
-                // 将子文件夹添加到队列
-                const directories = listData.directories;
-                for (const dir of directories) {
-                    folderQueue.push({
-                        path: dir,
-                        dist: folderDist
-                    });
-                }
-            }
-
-            // 批量从索引中删除文件，添加新文件
-            if (processedFiles.length > 0) {
-                waitUntil(batchMoveFilesInIndex(context, processedFiles.map(file => {
-                    return {
-                        originalFileId: file.fileId,
-                        newFileId: file.newFileId,
-                    };
-                })));
-            }
-
-            // 返回处理结果
-            return new Response(JSON.stringify({
-                success: true,
-                processed: processedFiles,
-                failed: failedFiles
-            }));
-
-        } catch (e) {
-            return new Response(JSON.stringify({
-                success: false,
-                error: e.message
-            }), { status: 400 });
-        }
-    }
-
-    // 单个文件移动处理
+    const url = new URL(context.request.url);
     try {
-        // 解码params.path
-        params.path = decodeURIComponent(params.path);
-        const fileId = params.path.split(',').join('/');
-        const fileKey = fileId.split('/').pop();
-        const newFileId = dist === '' ? fileKey : `${dist}/${fileKey}`;
-        const cdnUrl = `https://${url.hostname}/file/${fileId}`;
-
-        const success = await moveFile(env, fileId, newFileId, cdnUrl, url);
-        if (!success) {
-            throw new Error('Move file failed');
-        } else {
-            // 从索引中删除旧文件，并添加新文件
-            waitUntil(moveFileInIndex(context, fileId, newFileId));
+        const path = decodeURIComponent(context.params.path).split(',').join('/');
+        const dist = url.searchParams.get('dist') || '';
+        if (url.searchParams.get('folder') === 'true') {
+            const result = await moveBatch(context, { folder: path, dist, cursor: url.searchParams.get('cursor') });
+            return Response.json(result);
         }
-
-        return new Response(JSON.stringify({
-            success: true,
-            fileId: fileId,
-            newFileId: newFileId
-        }));
-    } catch (e) {
-        return new Response(JSON.stringify({
-            success: false,
-            error: e.message
-        }), { status: 400 });
+        if (!isFileId(path)) throw new Error('Invalid file ID');
+        const result = await moveBatch(context, { fileIds: [path], dist });
+        const item = result.details[0];
+        if (!item.success) {
+            return Response.json({ success: false, error: item.error }, { status: item.error === 'CONFLICT' ? 409 : 400 });
+        }
+        return Response.json({ ...item, success: result.success, indexPending: result.indexPending }, {
+            status: result.success ? 200 : 500,
+        });
+    } catch (error) {
+        return Response.json({ success: false, error: error.message }, { status: 400 });
     }
 }
 
-// 移动单个文件的核心函数
-async function moveFile(env, fileId, newFileId, cdnUrl, url) {
-    try {
-        const db = getDatabase(env);
-
-        // 读取图片信息
-        const img = await db.getWithMetadata(fileId);
-
-        // 如果是R2渠道的图片，需要移动R2中对应的图片
-        if (img.metadata?.Channel === 'CloudflareR2') {
-            const R2DataBase = env.img_r2;
-
-            // 获取原文件内容
-            const object = await R2DataBase.get(fileId);
-            if (!object) {
-                throw new Error('R2 Object Not Found');
-            }
-
-            // 复制到新位置
-            await R2DataBase.put(newFileId, object.body);
-
-            // 删除旧文件
-            await R2DataBase.delete(fileId);
-        }
-
-        // S3 渠道的图片，需要移动S3中对应的图片
-        if (img.metadata?.Channel === 'S3') {
-            const { success, newKey, error } = await moveS3File(env, img, newFileId);
-            if (!success) {
-                throw new Error(error || 'S3 Move Failed');
-            }
-            img.metadata.S3FileKey = newKey;
-        }
-
-        // WebDAV 渠道的图片，需要移动 WebDAV 中对应的文件
-        if (img.metadata?.Channel === 'WebDAV') {
-            const { success, error } = await moveWebDAVFile(env, img, newFileId);
-            if (!success) {
-                throw new Error(error || 'WebDAV Move Failed');
-            }
-            img.metadata.WebDAVFilePath = newFileId;
-        }
-
-        // 旧版 Telegram 渠道和 Telegraph 渠道不支持移动
-        if (img.metadata?.Channel === 'Telegram' || img.metadata?.Channel === undefined) {
-            throw new Error('Unsupported Channel');
-        }
-
-        // 更新文件夹信息，根目录为空，否则为 aaa/123/ 的格式
-        const DirectoryPath = newFileId.split('/').slice(0, -1).join('/') === '' ? '' : newFileId.split('/').slice(0, -1).join('/') + '/';
-        img.metadata.Directory = DirectoryPath;
-        img.metadata = cleanPersistedMetadata(img.metadata);
-
-        // 更新KV存储
-        await db.put(newFileId, img.value, { metadata: img.metadata });
-        await db.delete(fileId);
-
-        // 清除CDN缓存
-        await purgeCFCache(env, cdnUrl);
-
-        // 清除 api/randomFileList 等API缓存
-        const normalizedFolder = fileId.split('/').slice(0, -1).join('/');
-        const normalizedDist = newFileId.split('/').slice(0, -1).join('/');
-        await purgeRandomFileListCache(url.origin, normalizedFolder, normalizedDist);
-        await purgePublicFileListCache(url.origin, normalizedFolder, normalizedDist);
-
-        return true;
-    } catch (e) {
-        console.error('Move file failed:', e);
-        return false;
-    }
+export function moveBatch(context, payload) {
+    return runBatch(context, 'move', payload, movePage);
 }
 
-// 移动 S3 渠道的图片
-async function moveS3File(env, img, newFileId) {
+async function movePage(context, payload, budget = { remaining: 45 }) {
+    const { env, request } = context;
     const db = getDatabase(env);
-    const s3Credentials = await resolveS3Credentials(db, env, img.metadata);
-    const s3Client = createS3Client(s3Credentials);
-
-    const bucketName = s3Credentials.bucketName;
-    const oldKey = s3Credentials.key;
-    const newKey = newFileId;
-
-    try {
-        // 复制文件到新位置
-        await s3Client.send(new CopyObjectCommand({
-            Bucket: bucketName,
-            CopySource: `/${bucketName}/${oldKey}`,
-            Key: newKey,
-        }));
-
-        // 复制成功后，删除旧文件
-        await s3Client.send(new DeleteObjectCommand({
-            Bucket: bucketName,
-            Key: oldKey,
-        }));
-
-        // 返回新的 S3 文件信息
-        return {
-            success: true,
-            newKey,
-            endpoint: s3Credentials.endpoint,
-            bucketName,
-            source: s3Credentials.source
-        };
-    } catch (error) {
-        console.error("S3 Move Failed:", error);
-        return { success: false, error: error.message };
+    if (typeof payload?.dist !== 'string') throw new Error('dist is required');
+    const dist = sanitizeUploadFolder(payload.dist);
+    const { folder, fileIds, nextCursor, hasMore } = await resolveBatch(db, env, 'move', payload);
+    let destination = dist ? dist + '/' : '';
+    if (folder) {
+        // WebDAV 的 MOVE 指定完整目标路径，管理端指定目标父目录。
+        const target = payload.targetFolder ?? (destination + folder.split('/').pop());
+        if (!isFileId(target)) throw new Error('Invalid folder');
+        if (target === folder) throw new Error('SAME_PATH');
+        if (target.startsWith(folder + '/')) throw new Error('DESTINATION_INSIDE_SOURCE');
+        destination = target + '/';
     }
+
+    // 扁平多选可能包含来自不同目录的同名文件，按选择顺序保留第一个目标。
+    // 为每个文件预留目标检查、复制和删除，WebDAV 建目录使用剩余额度。
+    if (env.SERVER_RUNTIME === 'node') budget.remaining = Infinity;
+    budget.remaining -= 3 * fileIds.length;
+    const batch = { db, env, budget, directories: new Map() };
+    const targets = new Set();
+    const operations = [];
+    const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
+        const relative = folder ? fileId.slice(folder.length + 1) : fileId.split('/').pop();
+        const newFileId = destination + relative;
+        const item = { fileId, newFileId, success: false };
+        if (!isFileId(fileId) || !isFileId(newFileId)) return { ...item, error: 'INVALID_FILE' };
+        if (fileId === newFileId) return { ...item, error: 'SAME_PATH' };
+        if (targets.has(newFileId)) return { ...item, error: 'CONFLICT' };
+        targets.add(newFileId);
+        try {
+            const result = await moveFile(batch, fileId, newFileId);
+            if (result.error) return { ...item, error: result.error, retryable: result.retryable };
+            operations.push({ originalFileId: fileId, newFileId, metadata: result.metadata });
+            return { ...item, success: true, cleanupPending: result.cleanupPending };
+        } catch (error) {
+            console.error('Move file failed:', error);
+            return { ...item, error: 'MOVE_FAILED', retryable: true };
+        }
+    });
+
+    let indexPending = details.some(item => item.error === 'VERIFY_MOVE');
+    if (operations.length) {
+        const index = await batchMoveFilesInIndex(context, operations);
+        indexPending ||= !index.success;
+        const sources = operations.map(item => item.originalFileId);
+        const directories = operations.flatMap(item => [item.originalFileId, item.newFileId])
+            .map(id => id.split('/').slice(0, -1).join('/'));
+        context.waitUntil(purgeFileBatch(env, new URL(request.url).origin, sources, directories));
+    }
+
+    const processed = details.filter(item => item.success).map(({ fileId, newFileId }) => ({ fileId, newFileId }));
+    const failed = details.filter(item => !item.success).map(item => item.fileId);
+    const cleanupPending = details.some(item => item.cleanupPending);
+    return {
+        success: !failed.length && !indexPending && !cleanupPending && !hasMore,
+        processed, failed, details, indexPending, cleanupPending, nextCursor, hasMore,
+    };
 }
 
-// 移动 WebDAV 渠道的图片
-async function moveWebDAVFile(env, img, newFileId) {
-    const oldPath = img.metadata?.WebDAVFilePath;
+async function moveFile(batch, fileId, newFileId) {
+    const { db } = batch;
+    const source = await db.getWithMetadata(fileId);
+    if (isMissingRecord(source)) return { error: 'MISSING' };
+    const channel = source.metadata?.Channel;
+    if (!channel || channel === 'Telegram') return { error: 'UNSUPPORTED' };
+    if (!isMissingRecord(await db.getWithMetadata(newFileId))) return { error: 'CONFLICT' };
 
-    if (!oldPath) {
-        return { success: false, error: 'WebDAV file missing required metadata for move' };
-    }
+    const metadata = cleanPersistedMetadata(source.metadata);
+    metadata.Directory = newFileId.slice(0, newFileId.lastIndexOf('/') + 1);
+    const storage = await prepareStorageMove(batch, fileId, newFileId, source.metadata, metadata);
+    if (storage.error) return storage;
 
+    // 先保存目标记录。写入失败时撤销本次复制，保留原文件。
     try {
-        const db = getDatabase(env);
-        const webdavConfig = await resolveWebDAVCredentials(db, env, img.metadata);
-        if (!webdavConfig.baseUrl) {
-            return { success: false, error: 'WebDAV channel config not found for move' };
+        if (db.moveFile) {
+            const moved = await db.moveFile(fileId, newFileId, source.value, metadata);
+            if (!moved) throw new Error('Source or destination changed');
+        } else {
+            await db.put(newFileId, source.value, { metadata });
         }
-
-        const webdavAPI = new WebDAVAPI(webdavConfig);
-        await webdavAPI.moveFile(oldPath, newFileId, true);
-        return { success: true, newKey: newFileId, webdavConfig };
     } catch (error) {
-        console.error("WebDAV Move Failed:", error);
-        return { success: false, error: error.message };
+        await storage.rollback?.();
+        throw error;
     }
+
+    if (!db.moveFile) {
+        try {
+            await db.delete(fileId);
+        } catch (error) {
+            // KV 可能已删除源记录但响应中断，保留已写入的目标，避免两边都丢失。
+            console.error('Could not confirm source deletion:', error);
+            return { error: 'VERIFY_MOVE' };
+        }
+    }
+    let cleanupPending = false;
+    try {
+        await storage.removeSource?.();
+    } catch (error) {
+        console.warn('Failed to remove old storage object:', error);
+        cleanupPending = true;
+    }
+    const expiresAt = getExpiresAt(metadata);
+    if (expiresAt !== null && !db.listExpiredFiles) {
+        try {
+            await db.delete(buildExpiryMarkerKey(expiresAt, fileId));
+        } catch (error) {
+            console.warn('Failed to remove previous expiry marker:', error);
+        }
+    }
+    return { metadata, cleanupPending };
+}
+
+async function prepareStorageMove(batch, fileId, newFileId, original, metadata) {
+    const { db, env } = batch;
+    if (original.Channel === 'CloudflareR2') {
+        const bucket = env.img_r2;
+        if (bucket.copyIfAbsent) {
+            if (!await bucket.copyIfAbsent(fileId, newFileId)) return { error: 'CONFLICT' };
+        } else {
+            const object = await bucket.get(fileId);
+            if (!object) return { error: 'MISSING' };
+            const copied = await bucket.put(newFileId, object.body, {
+                onlyIf: { etagDoesNotMatch: '*' },
+                httpMetadata: object.httpMetadata,
+                customMetadata: object.customMetadata,
+            });
+            if (copied === null) return { error: 'CONFLICT' };
+        }
+        return { rollback: () => bucket.delete(newFileId), removeSource: () => bucket.delete(fileId) };
+    }
+
+    if (original.Channel === 'S3') {
+        const credentials = await resolveS3Credentials(db, env, original, batch);
+        const { bucketName: Bucket, key } = credentials;
+        if (!Bucket || !key) return { error: 'MISSING' };
+        if (key === newFileId) return {};
+        const client = createS3Client(credentials, { maxAttempts: 1 });
+        try {
+            await client.send(new HeadObjectCommand({ Bucket, Key: newFileId }));
+            return { error: 'CONFLICT' };
+        } catch (error) {
+            if (error.$metadata?.httpStatusCode !== 404) throw error;
+        }
+        const encodedKey = key.split('/').map(encodeURIComponent).join('/');
+        await client.send(new CopyObjectCommand({ Bucket, CopySource: '/' + Bucket + '/' + encodedKey, Key: newFileId }));
+        metadata.S3FileKey = newFileId;
+        return {
+            rollback: () => client.send(new DeleteObjectCommand({ Bucket, Key: newFileId })),
+            removeSource: () => client.send(new DeleteObjectCommand({ Bucket, Key: key })),
+        };
+    }
+
+    if (original.Channel === 'WebDAV') {
+        const oldPath = original.WebDAVFilePath;
+        if (!oldPath) return { error: 'MISSING' };
+        if (oldPath === newFileId) return {};
+        const config = await resolveWebDAVCredentials(db, env, original, batch);
+        if (!config.baseUrl) return { error: 'MISSING' };
+        const api = new WebDAVAPI(config);
+        try {
+            await api.moveFile(oldPath, newFileId, false, batch);
+        } catch (error) {
+            if (error.code === 'BATCH_LIMIT') return { error: 'BATCH_LIMIT', retryable: true };
+            if (error.status === 412) return { error: 'CONFLICT' };
+            throw error;
+        }
+        metadata.WebDAVFilePath = newFileId;
+        return { rollback: () => api.moveFile(newFileId, oldPath, false, batch) };
+    }
+    return {};
 }
