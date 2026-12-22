@@ -32,23 +32,10 @@ const providers = {
         // See https://www.zstatic.net/guide/tech/unpkg-supported-filetypes/.
         supportsImages: false,
     },
-    jsdelivrFastly: jsDelivrRoute('Fastly'),
-    jsdelivrGcore: jsDelivrRoute('Gcore'),
-    jsdelivrTestingCf: jsDelivrRoute('TestingCF'),
-    jsdelivrQuantil: jsDelivrRoute('Quantil'),
 };
 
 const pageSettingsKey = 'manage@sysConfig@page';
 const nonSpaPrefix = /^\/(?:api|file|upload|dav|random|static)(?:\/|$)/;
-
-function jsDelivrRoute(name) {
-    return {
-        label: `jsDelivr / ${name}`,
-        label_en: `jsDelivr / ${name}`,
-        base: `https://${name.toLowerCase()}.jsdelivr.net/npm/`,
-        supportsImages: true,
-    };
-}
 
 function serializeInlineJson(value) {
     return JSON.stringify(value)
@@ -64,13 +51,7 @@ export function isAssetCdnProvider(value) {
 }
 
 export function isAssetCdnEnabled(stored) {
-    if (!stored || typeof stored !== 'object') {
-        return false;
-    }
-    if (typeof stored.assetCdnEnabled === 'boolean') {
-        return stored.assetCdnEnabled;
-    }
-    return Boolean(stored.assetCdnPin);
+    return stored.assetCdnEnabled === true;
 }
 
 export function resetAssetCdnRecoveryCache() {
@@ -181,11 +162,8 @@ export async function getAssetCdnFastState(context, stored = {}) {
     const providerId = stored.assetCdnProvider ?? defaultProvider;
     const validProvider = isAssetCdnProvider(providerId);
     const local = await localBuild(context);
-    const pinned = Boolean(local && sameBuild(cleanBuild(stored.assetCdnPin?.build), local));
     return {
         enabled: enabled && validProvider,
-        hasLocalBuild: Boolean(local),
-        pinned,
         fixed: !local && !enabled,
     };
 }
@@ -229,8 +207,8 @@ export function assetCdnSettings({ enabled, fixed }, providerId = defaultProvide
         default: false,
         value: enabled && validProvider,
         fixed,
-        tooltip: '加速加载前端 JS、CSS、字体与内置图片；加载失败或超时时自动回退本站。',
-        tooltip_en: 'Accelerate frontend JS, CSS, fonts and built-in images; automatically falls back to this site on failure or timeout.',
+        tooltip: '通过 CDN 加载网页脚本、样式、字体和内置图片，加载失败时自动改用本站资源',
+        tooltip_en: 'Load scripts, styles, fonts and built-in images from a CDN and fall back to this site if loading fails',
     }, {
         category: '全局设置',
         category_en: 'Global Settings',
@@ -242,8 +220,8 @@ export function assetCdnSettings({ enabled, fixed }, providerId = defaultProvide
         value: validProvider ? providerId : defaultProvider,
         fixed: false,
         options: Object.entries(providers).map(([value, { label, label_en = label }]) => ({ value, label, label_en })),
-        tooltip: '浏览器直连所选 CDN，切换线路不更换已验证版本：<br/>• jsDelivr / JSDMirror：支持全部前端静态资源<br/>• ZStatic：仅支持已备案域名，内置图片仍由本站提供',
-        tooltip_en: 'Browsers connect directly to the selected CDN with the verified version:<br/>• jsDelivr / JSDMirror: supports all frontend static assets<br/>• ZStatic: requires an ICP-filed domain; built-in images are served by this site',
+        tooltip: '<ul class="tooltip-help-list"><li>jsDelivr 和 JSDMirror 支持脚本、样式、字体和内置图片</li><li>ZStatic 仅限已备案域名使用，内置图片仍从本站加载</li></ul>',
+        tooltip_en: '<ul class="tooltip-help-list"><li>jsDelivr and JSDMirror serve scripts, styles, fonts and built-in images</li><li>ZStatic requires an ICP filing and loads built-in images from your site</li></ul>',
     }];
 }
 

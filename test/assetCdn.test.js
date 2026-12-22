@@ -15,7 +15,7 @@ const registry = `https://registry.npmjs.org/${pkg}/`;
 const cdn = `https://cdn.jsdelivr.net/npm/${pkg}@`;
 const zstatic = `https://s4.zstatic.net/npm/${pkg}@`;
 const jsdmirror = `https://cdn.jsdmirror.com/npm/${pkg}@`;
-const providerIds = ['jsdelivr', 'jsdmirror', 'zstatic', 'jsdelivrFastly', 'jsdelivrGcore', 'jsdelivrTestingCf', 'jsdelivrQuantil'];
+const providerIds = ['jsdelivr', 'jsdmirror', 'zstatic'];
 const SPA_HTML = [
     '<!doctype html><html><head>',
     ASSET_CDN_START_MARKER,
@@ -186,6 +186,7 @@ describe('frontend asset CDN', () => {
             ],
         });
         assert.equal(saveTitle.status, 200);
+        assert.deepEqual(calls, [registry + b.packageVersion]);
         assert.equal(JSON.parse(await db.get(key)).assetCdnEnabled, true);
 
         // Once commit b is published, background verification refreshes the pin and auto-recovers CDN.
@@ -230,7 +231,7 @@ describe('frontend asset CDN', () => {
         assert.equal((await toggle(true)).status, 409);
     });
 
-    it('validates providers, keeps jsDelivr routes and marks ZStatic as images: false', async () => {
+    it('validates providers and keeps CDN off when an older client saves other settings', async () => {
         const providerOption = await setting(await admin(), 'assetCdnProvider');
         assert.deepEqual(providerOption.options.map(item => item.value), providerIds);
 
@@ -247,12 +248,6 @@ describe('frontend asset CDN', () => {
             images: true,
         });
 
-        assert.equal((await select('jsdelivrFastly')).status, 200);
-        assert.deepEqual(await resolveAssetCdnConfig(ctx('/')), {
-            base: `https://fastly.jsdelivr.net/npm/${pkg}@${a.packageVersion}/frontend-dist`,
-            images: true,
-        });
-
         // Unknown providers are rejected atomically.
         const previous = await db.get(key);
         for (const bad of ['https://other.example/', '__proto__', '', null]) {
@@ -263,7 +258,10 @@ describe('frontend asset CDN', () => {
         // Turning off remembers the selected provider.
         assert.equal((await toggle(false)).status, 200);
         assert.equal(await resolveAssetCdnConfig(ctx('/')), null);
-        assert.equal((await setting(await admin(), 'assetCdnProvider')).value, 'jsdelivrFastly');
+        assert.equal((await admin({ config: [{ id: 'siteTitle', value: 'New title' }] })).status, 200);
+        assert.equal(await resolveAssetCdnConfig(ctx('/')), null);
+        assert.equal((await setting(await admin())).value, false);
+        assert.equal((await setting(await admin(), 'assetCdnProvider')).value, 'jsdmirror');
     });
 
     it('never injects into API, uploaded files, static assets, HEAD or POST responses', async () => {

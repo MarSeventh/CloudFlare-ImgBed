@@ -78,31 +78,19 @@ export async function onRequest(context) {
             body.config = body.config.filter(item => item.id !== 'assetCdn' && item.id !== 'assetCdnProvider');
         }
         const wasEnabled = isAssetCdnEnabled(stored);
-        if (toggle) {
-            if (typeof toggle.value !== 'boolean') {
-                return new Response('Invalid asset CDN setting', { status: 400 });
+        if (toggle && typeof toggle.value !== 'boolean') {
+            return new Response('Invalid asset CDN setting', { status: 400 });
+        }
+        body.assetCdnEnabled = toggle ? toggle.value : wasEnabled;
+        // 仅在主动开启时等待校验。升级后的版本由后台校验，保存其他设置无需等待 npm。
+        if (body.assetCdnEnabled && !wasEnabled) {
+            const verification = await verifyAssetCdnBuild(context, stored);
+            if (!verification.available) {
+                return new Response('No matching official frontend build', { status: 409 });
             }
-            body.assetCdnEnabled = toggle.value;
-            if (toggle.value) {
-                const verification = await verifyAssetCdnBuild(context, stored);
-                if (verification.available && verification.build) {
-                    body.assetCdnPin = { build: verification.build };
-                } else if (!wasEnabled) {
-                    return new Response('No matching official frontend build', { status: 409 });
-                } else if (stored.assetCdnPin) {
-                    // Already opted in before an upgrade: keep opt-in without failing unrelated edits.
-                    body.assetCdnPin = stored.assetCdnPin;
-                }
-            } else if (stored.assetCdnPin) {
-                body.assetCdnPin = stored.assetCdnPin;
-            }
-        } else {
-            if (wasEnabled) {
-                body.assetCdnEnabled = true;
-            }
-            if (stored.assetCdnPin) {
-                body.assetCdnPin = stored.assetCdnPin;
-            }
+            body.assetCdnPin = { build: verification.build };
+        } else if (body.assetCdnEnabled && stored.assetCdnPin) {
+            body.assetCdnPin = stored.assetCdnPin;
         }
         const settings = processAnnouncementInfo(body, previousSettings);
 
