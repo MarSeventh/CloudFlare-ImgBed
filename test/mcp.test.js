@@ -4,13 +4,14 @@ import { memoryDatabase } from './helpers/loadFunction.js';
 
 const ORIGIN = 'https://img.test';
 const INITIALIZED = { jsonrpc: '2.0', method: 'notifications/initialized' };
+const DUAL_TOOLS = ['list_channels', 'get_directory_tree', 'get_random_file'];
 const MANAGE_TOOLS = [
     'update_file_metadata', 'rename_file', 'move_file', 'get_file_tags',
     'update_file_tags', 'list_tags', 'get_quota',
 ];
 const TOOL_NAMES = [
     'upload_file', 'list_files', 'get_file_info', 'delete_file', 'delete_files',
-    ...MANAGE_TOOLS, 'list_channels', 'get_directory_tree', 'get_random_file',
+    ...MANAGE_TOOLS, ...DUAL_TOOLS,
 ];
 const EXTERNAL_UPLOAD = {
     fileName: 'external.png',
@@ -46,13 +47,14 @@ function photo(id, metadata = {}) {
 }
 
 describe('Streamable HTTP MCP', () => {
-    let onRequest, createMcpTools;
+    let onRequest, createMcpTools, createSession;
     let db, env, objects, previousCaches;
 
     before(async () => {
         await import('../deploy/server/register.mjs');
         ({ onRequest } = await import('../functions/api/mcp.js'));
         ({ createMcpTools } = await import('../functions/utils/mcp/tools.js'));
+        ({ createSession } = await import('../functions/utils/auth/sessionManager.js'));
     });
 
     beforeEach(async () => {
@@ -115,10 +117,21 @@ describe('Streamable HTTP MCP', () => {
         context.data = {};
         const response = await handler(context);
         await Promise.all(context.backgroundTasks);
-        assert.equal(response.headers.get('Access-Control-Allow-Origin'), '*');
+        const sentOrigin = context.request.headers.get('Origin');
+        const expectedAcao = response.status !== 403 && sentOrigin === ORIGIN ? ORIGIN : null;
+        assert.equal(response.headers.get('Access-Control-Allow-Origin'), expectedAcao);
+        assert.equal(response.headers.get('Vary'), 'Origin');
         assert.equal(response.headers.get('Cache-Control'), 'private, no-store, max-age=0');
         assert.equal(response.headers.has('Mcp-Session-Id'), false);
         return response;
+    }
+
+    async function listTools(options) {
+        const response = await request(rpc('tools/list'), options);
+        assert.equal(response.status, 200);
+        const { result, error } = await response.json();
+        assert.ok(result, JSON.stringify(error));
+        return result.tools.map(({ name }) => name).sort();
     }
 
     async function call(name, args, options) {
@@ -139,9 +152,10 @@ describe('Streamable HTTP MCP', () => {
 
     it('serves preflight and rejects GET and DELETE without requiring authentication', async () => {
         configureAuth();
-        const preflight = await request(undefined, { method: 'OPTIONS' });
+        const preflight = await request(undefined, { method: 'OPTIONS', headers: { Origin: ORIGIN } });
         assert.equal(preflight.status, 204);
         assert.equal(await preflight.text(), '');
+        assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), ORIGIN);
         assert.equal(preflight.headers.get('Access-Control-Allow-Methods'), 'POST, GET, DELETE, OPTIONS');
         assert.equal(preflight.headers.get('Access-Control-Allow-Headers'),
             'Content-Type, Authorization, authCode, Mcp-Session-Id, Mcp-Protocol-Version, Accept');
@@ -152,6 +166,53 @@ describe('Streamable HTTP MCP', () => {
             assert.deepEqual(await response.json(), {
                 jsonrpc: '2.0', error: { code: -32000, message: 'Method not allowed.' }, id: null,
             });
+        }
+    });
+
+    it('validates the Origin header on all methods and returns 403 for invalid origins', async () => {
+        const sameOrigin = await request(rpc('ping'), { headers: { Origin: ORIGIN } });
+        assert.equal(sameOrigin.status, 200);
+        assert.equal(sameOrigin.headers.get('Access-Control-Allow-Origin'), ORIGIN);
+        assert.deepEqual(await sameOrigin.json(), { jsonrpc: '2.0', result: {}, id: 1 });
+
+        const invalidOrigins = [
+            'https://evil.test',
+            'http://img.test',
+            'https://img.test:8443',
+            'https://img.test/',
+            'https://img.test/path',
+            'null',
+            '',
+            'not-a-url',
+        ];
+        configureAuth();
+        for (const origin of invalidOrigins) {
+            for (const method of ['POST', 'OPTIONS', 'GET']) {
+                const response = await request(method === 'POST' ? rpc('ping') : undefined, {
+                    method,
+                    headers: { Origin: origin },
+                });
+                assert.equal(response.status, 403, `Expected 403 for ${method} Origin: ${origin}`);
+                assert.equal(response.headers.get('Access-Control-Allow-Origin'), null);
+                assert.deepEqual(await response.json(), {
+                    jsonrpc: '2.0', error: { code: -32000, message: 'Forbidden origin.' }, id: null,
+                });
+            }
+        }
+    });
+
+    it('validates the MCP-Protocol-Version request header and rejects unsupported values with 400', async () => {
+        for (const version of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']) {
+            const response = await request(rpc('ping'), { headers: { 'MCP-Protocol-Version': version } });
+            assert.equal(response.status, 200);
+            assert.deepEqual(await response.json(), { jsonrpc: '2.0', result: {}, id: 1 });
+        }
+        for (const invalidVersion of ['2099-01-01', 'invalid', '', '2025-06-18, 2025-11-25']) {
+            const response = await request(rpc('ping'), { headers: { 'MCP-Protocol-Version': invalidVersion } });
+            assert.equal(response.status, 400, `Expected 400 for MCP-Protocol-Version: ${invalidVersion}`);
+            const body = await response.json();
+            assert.equal(body.id, null);
+            assert.equal(body.error.code, -32600);
         }
     });
 
@@ -170,10 +231,12 @@ describe('Streamable HTTP MCP', () => {
         }
     });
 
-    it('returns empty 202 responses for single and batched notifications', async () => {
+    it('returns empty 202 responses for notifications and JSON-RPC responses', async () => {
         const noId = { jsonrpc: '2.0', method: 'notifications/custom', params: {} };
         const toolWithoutId = { jsonrpc: '2.0', method: 'tools/call', params: { name: 'upload_file', arguments: EXTERNAL_UPLOAD } };
-        for (const message of [INITIALIZED, noId, [INITIALIZED, noId, toolWithoutId]]) {
+        const okResponse = { jsonrpc: '2.0', id: 1, result: {} };
+        const errResponse = { jsonrpc: '2.0', id: 'req-2', error: { code: -32601, message: 'Method not found' } };
+        for (const message of [INITIALIZED, noId, okResponse, errResponse, [INITIALIZED, noId, toolWithoutId]]) {
             const response = await request(message);
             assert.equal(response.status, 202);
             assert.equal(await response.text(), '');
@@ -181,10 +244,10 @@ describe('Streamable HTTP MCP', () => {
         assert.equal(await db.getWithMetadata('external.png'), null);
     });
 
-    it('answers ping before initialization and advertises all 15 tool schemas', async () => {
+    it('answers ping before initialization and advertises all 15 tool schemas when auth is unconfigured', async () => {
         const ping = await request(rpc('ping', undefined, 0));
         assert.deepEqual(await ping.json(), { jsonrpc: '2.0', result: {}, id: 0 });
-        const list = await request(rpc('tools/list'), { headers: { 'Mcp-Protocol-Version': '2025-06-18' } });
+        const list = await request(rpc('tools/list'), { headers: { 'Mcp-Protocol-Version': '2025-11-25' } });
         const { result: { tools } } = await list.json();
         assert.deepEqual(tools.map(({ name }) => name).sort(), [...TOOL_NAMES].sort());
         for (const tool of tools) {
@@ -194,24 +257,41 @@ describe('Streamable HTTP MCP', () => {
         }
     });
 
-    it('returns batch responses only for requests and malformed entries', async () => {
-        const response = await request([
-            rpc('ping', undefined, 'first'), INITIALIZED, null, rpc('ping', undefined, null),
-            rpc('unknown', {}, 8),
-        ]);
-        assert.equal(response.status, 200);
-        const batch = await response.json();
-        assert.deepEqual(batch.map(({ id }) => id), ['first', null, null, 8]);
-        assert.deepEqual(batch.map(({ error }) => error?.code), [undefined, -32600, undefined, -32601]);
-        const single = await request([rpc('ping')]);
-        assert.deepEqual(await single.json(), [{ jsonrpc: '2.0', result: {}, id: 1 }]);
+    it('gates JSON-RPC batching by protocol version', async () => {
+        for (const headers of [{}, { 'MCP-Protocol-Version': '2025-03-26' }, { 'MCP-Protocol-Version': '2024-11-05' }]) {
+            const response = await request([
+                rpc('ping', undefined, 'first'), INITIALIZED, null, rpc('ping', undefined, null),
+                rpc('unknown', {}, 8),
+            ], { headers });
+            assert.equal(response.status, 200);
+            const batch = await response.json();
+            assert.deepEqual(batch.map(({ id }) => id), ['first', null, null, 8]);
+            assert.deepEqual(batch.map(({ error }) => error?.code), [undefined, -32600, undefined, -32601]);
+            const single = await request([rpc('ping')], { headers });
+            assert.deepEqual(await single.json(), [{ jsonrpc: '2.0', result: {}, id: 1 }]);
+        }
+
+        for (const version of ['2025-06-18', '2025-11-25']) {
+            for (const payload of [[rpc('ping')], [INITIALIZED], [rpc('tools/call', { name: 'upload_file', arguments: EXTERNAL_UPLOAD })]]) {
+                const response = await request(payload, { headers: { 'MCP-Protocol-Version': version } });
+                assert.equal(response.status, 400, `Expected 400 for batch under ${version}`);
+                const body = await response.json();
+                assert.equal(body.id, null);
+                assert.equal(body.error.code, -32600);
+            }
+        }
+        assert.equal(await db.getWithMetadata('external.png'), null);
     });
 
     it('reports malformed JSON, invalid requests, unknown methods and invalid tool parameters', async () => {
         const malformed = await request('{', { raw: true });
         assert.equal(malformed.status, 400);
         assert.equal((await malformed.json()).error.code, -32700);
-        for (const payload of [[], null, 'ping', {}, rpc('ping', false), rpc('ping', {}, true)]) {
+        for (const payload of [
+            [], null, 'ping', {}, rpc('ping', false), rpc('ping', {}, true),
+            { jsonrpc: '2.0', id: 1 },
+            { jsonrpc: '2.0', id: 1, result: {}, error: { code: -1, message: 'both' } },
+        ]) {
             const response = await request(payload);
             assert.equal(response.status, 400);
             const { id, error } = await response.json();
@@ -243,18 +323,20 @@ describe('Streamable HTTP MCP', () => {
         assert.equal(expired.status, 401);
     });
 
-    it('keeps each unconfigured scope open and checks configured scopes at tool invocation', async () => {
+    it('filters tools/list and enforces execution for partially configured scopes', async () => {
         env.BASIC_USER = 'admin';
+        assert.deepEqual(await listTools(), ['upload_file', ...DUAL_TOOLS].sort());
         assert.equal((await run('upload_file', EXTERNAL_UPLOAD)).src, `${ORIGIN}/file/external.png`);
         toolError(await call('list_files'), /^Unauthorized:/);
 
         delete env.BASIC_USER;
         env.AUTH_CODE = 'user-code';
+        assert.deepEqual(await listTools(), TOOL_NAMES.filter(name => name !== 'upload_file').sort());
         assert.equal((await run('list_files')).totalCount, 1);
         toolError(await call('upload_file', EXTERNAL_UPLOAD), /^HTTP 401: Unauthorized/);
     });
 
-    it('keeps upload, list, delete and manage API token permissions independent', async () => {
+    it('filters tools/list by API token permissions and sessions while enforcing permissions on call', async () => {
         configureAuth();
         await seed(...['album/main.png', 'delete.png', 'batch.png', 'rename.png', 'move.png'].map(id => photo(id)));
         const fileId = 'album/main.png';
@@ -273,32 +355,52 @@ describe('Streamable HTTP MCP', () => {
             ],
         };
         const permissions = Object.keys(calls);
-        await putConfig('security', { apiTokens: { tokens: Object.fromEntries(permissions.map(permission => [
-            permission, { token: `${permission}-token`, permissions: [permission] },
-        ])) } });
-        const token = permission => ({ headers: { Authorization: `Bearer ${permission}-token` } });
-        for (const [required, tools] of Object.entries(calls)) {
-            for (const [name, args] of tools) {
+        await putConfig('security', { apiTokens: { tokens: {
+            ...Object.fromEntries(permissions.map(permission => [
+                permission, { token: `${permission}-token`, permissions: [permission] },
+            ])),
+            combo: { token: 'combo-token', permissions: ['upload', 'list'] },
+            full: { token: 'full-token', permissions },
+            none: { token: 'none-token', permissions: [] },
+        } } });
+        const token = name => ({ headers: { Authorization: `Bearer ${name}-token` } });
+
+        for (const [required, entries] of Object.entries(calls)) {
+            const expectedTools = [...entries.map(([name]) => name), ...DUAL_TOOLS].sort();
+            assert.deepEqual(await listTools(token(required)), expectedTools);
+            for (const [name, args] of entries) {
                 for (const other of permissions.filter(permission => permission !== required)) {
                     toolError(await call(name, args, token(other)), /^(?:Unauthorized:|HTTP 401: Unauthorized)/);
                 }
                 await run(name, args, token(required));
             }
         }
+
+        assert.deepEqual(await listTools(token('combo')), ['upload_file', 'list_files', 'get_file_info', ...DUAL_TOOLS].sort());
+        assert.deepEqual(await listTools(token('full')), [...TOOL_NAMES].sort());
+        assert.deepEqual(await listTools(token('none')), [...DUAL_TOOLS].sort());
+
+        const adminSession = await createSession(env, 'admin', 'admin');
+        const userSession = await createSession(env, 'user');
+        assert.deepEqual(await listTools({ headers: { Cookie: `admin_session=${adminSession.token}` } }), [...TOOL_NAMES].sort());
+        assert.deepEqual(await listTools({ headers: { Cookie: `user_session=${userSession.token}` } }), ['upload_file', ...DUAL_TOOLS].sort());
     });
 
-    it('preserves authCode sources and priority while denying all management tools', async () => {
+    it('preserves authCode sources and priority while hiding and denying all management tools', async () => {
         configureAuth();
         const options = {
             query: '?authCode=user%2Dcode',
             headers: { authCode: 'wrong', Referer: `${ORIGIN}/?authCode=wrong`, Cookie: 'authCode=wrong' },
         };
+        const userTools = ['upload_file', ...DUAL_TOOLS].sort();
+        assert.deepEqual(await listTools(options), userTools);
         await run('upload_file', EXTERNAL_UPLOAD, options);
         for (const headers of [
             { authCode: 'user-code' },
             { Referer: `${ORIGIN}/?authCode=user-code` },
             { Cookie: 'authCode=user%2Dcode' },
         ]) {
+            assert.deepEqual(await listTools({ headers }), userTools);
             await run('list_channels', {}, { headers });
         }
         assert.equal((await request(rpc('ping'), {
@@ -309,6 +411,21 @@ describe('Streamable HTTP MCP', () => {
         }
         await putConfig('page', { config: [{ id: 'showDirectorySuggestions', value: false }] });
         toolError(await call('get_directory_tree', {}, options), /^HTTP 403:.*Directory suggestions disabled/);
+    });
+
+    it('fails closed when admin authentication storage is unavailable', async () => {
+        env.img_url = {
+            ...env.img_url,
+            async get() { throw new Error('storage down'); },
+            async getWithMetadata() { throw new Error('storage down'); },
+        };
+        const list = await request(rpc('tools/list'));
+        assert.equal(list.status, 200);
+        const listBody = await list.json();
+        assert.equal(listBody.error.code, -32603);
+        assert.equal(listBody.result, undefined);
+
+        toolError(await call('list_files'), /^Authentication service unavailable$/);
     });
 
     it('forwards only client and authentication headers and preserves the context on the child request', async () => {

@@ -140,23 +140,35 @@ function textResult(text, isError = false) {
     return { content: [{ type: 'text', text }], ...(isError ? { isError: true } : {}) };
 }
 
+const ADMIN_ACCESS = permission => ({ authScope: AUTH_SCOPE.ADMIN, requiredPermission: permission });
+const USER_ACCESS = permission => ({ authScope: AUTH_SCOPE.USER, requiredPermission: permission });
+
 export function createMcpTools({ authenticate: checkAuth = authenticate, handlers = {} } = {}) {
     const routes = {
         upload, listFiles, getFileInfo, deleteFile, deleteFiles, updateMetadata, renameFile,
         moveFile, fileTags, listTags, listChannels, directoryTree, getQuota, randomFile, ...handlers,
     };
 
-    function tool(description, properties, required, run, requiredPermission = null) {
+    function tool(description, properties, required, run, access = null) {
         return {
             description,
             inputSchema: { type: 'object', properties, required, additionalProperties: false },
+            access,
             async call(context, args) {
                 try {
-                    if (requiredPermission) {
-                        const { env, request } = context;
-                        const { authorized } = await checkAuth({
-                            env, request, requiredPermission, authScope: AUTH_SCOPE.ADMIN,
-                        });
+                    if (access?.authScope === AUTH_SCOPE.ADMIN) {
+                        let authorized;
+                        try {
+                            ({ authorized } = await checkAuth({
+                                env: context.env,
+                                request: context.request,
+                                requiredPermission: access.requiredPermission,
+                                authScope: AUTH_SCOPE.ADMIN,
+                            }));
+                        } catch (error) {
+                            console.error('MCP tool authentication unavailable:', error);
+                            return textResult('Authentication service unavailable', true);
+                        }
                         if (!authorized) return textResult('Unauthorized: You need to login', true);
                     }
                     const response = await run(context, args);
@@ -183,7 +195,7 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
             autoRetry: BOOLEAN,
             serverCompress: BOOLEAN,
             expiry: { type: 'string', description: 'A configured expiry option, such as 7d or forever.' },
-        }, ['fileName'], route(routes.upload, 'POST', '/upload', uploadRequest)),
+        }, ['fileName'], route(routes.upload, 'POST', '/upload', uploadRequest), USER_ACCESS('upload')),
 
         list_files: tool('List files and directories with optional filters and pagination.', LIST_FILTERS, [],
             route(routes.listFiles, 'GET', '/api/manage/list', args => ({
@@ -192,19 +204,19 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
                     // The list route decodes the search value a second time.
                     search: args.search == null ? undefined : encodeURIComponent(args.search),
                 },
-            })), 'list'),
+            })), ADMIN_ACCESS('list')),
 
         get_file_info: tool('Get management metadata for a single file.', { fileId: FILE_ID }, ['fileId'],
-            routes.getFileInfo, 'list'),
+            routes.getFileInfo, ADMIN_ACCESS('list')),
 
         delete_file: tool('Delete a single file.', { fileId: FILE_ID }, ['fileId'],
-            route(routes.deleteFile, 'DELETE', '/api/manage/delete/'), 'delete'),
+            route(routes.deleteFile, 'DELETE', '/api/manage/delete/'), ADMIN_ACCESS('delete')),
 
         delete_files: tool('Delete multiple files and report the result for each ID.', { fileIds: STRINGS }, ['fileIds'],
             route(routes.deleteFiles, 'POST', '/api/manage/delete/batch', ({ fileIds }) => {
                 if (Array.isArray(fileIds)) fileIds.forEach(rejectSettingsKey);
                 return { body: { fileIds } };
-            }), 'delete'),
+            }), ADMIN_ACCESS('delete')),
 
         update_file_metadata: tool('Update a file display name, MIME type or expiry.', {
             fileId: FILE_ID,
@@ -213,22 +225,22 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
             expiresAt: { type: ['integer', 'null'], description: 'Unix time in milliseconds, or null to remove expiry.' },
         }, ['fileId'], route(routes.updateMetadata, 'PATCH', '/api/manage/metadata/', ({ fileName, fileType, expiresAt }) => ({
             body: { FileName: fileName, FileType: fileType, ExpiresAt: expiresAt },
-        })), 'manage'),
+        })), ADMIN_ACCESS('manage')),
 
         rename_file: tool('Change a file ID to the supplied new ID.', { fileId: FILE_ID, newFileId: FILE_ID },
             ['fileId', 'newFileId'], route(routes.renameFile, 'POST', '/api/manage/rename/', ({ newFileId }) => ({
                 body: { newFileId },
-            })), 'manage'),
+            })), ADMIN_ACCESS('manage')),
 
         move_file: tool('Move a file into a destination directory while keeping its basename.', {
             fileId: FILE_ID,
             dist: { type: 'string', description: 'Destination directory. Use an empty string for the root.' },
         }, ['fileId', 'dist'], route(routes.moveFile, 'POST', '/api/manage/move/', ({ dist }) => ({
             query: { dist },
-        })), 'manage'),
+        })), ADMIN_ACCESS('manage')),
 
         get_file_tags: tool('Get the tags on a single file.', { fileId: FILE_ID }, ['fileId'],
-            route(routes.fileTags, 'GET', '/api/manage/tags/'), 'manage'),
+            route(routes.fileTags, 'GET', '/api/manage/tags/'), ADMIN_ACCESS('manage')),
 
         update_file_tags: tool('Replace, add or remove tags on a single file.', {
             fileId: FILE_ID,
@@ -236,12 +248,12 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
             action: { type: 'string', enum: ['set', 'add', 'remove'], default: 'set' },
         }, ['fileId', 'tags'], route(routes.fileTags, 'POST', '/api/manage/tags/', ({ tags, action }) => ({
             body: { tags, action },
-        })), 'manage'),
+        })), ADMIN_ACCESS('manage')),
 
         list_tags: tool('List indexed tags, optionally filtered by prefix.', { prefix: STRING, limit: INTEGER }, [],
             route(routes.listTags, 'GET', '/api/manage/tags/autocomplete', ({ prefix, limit }) => ({
                 query: { prefix, limit },
-            })), 'manage'),
+            })), ADMIN_ACCESS('manage')),
 
         list_channels: tool('List upload channel names and types.', { includeDisabled: BOOLEAN }, [],
             route(routes.listChannels, 'GET', '/api/channels', ({ includeDisabled }) => ({
@@ -252,7 +264,7 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
             route(routes.directoryTree, 'GET', '/api/directoryTree')),
 
         get_quota: tool('Get indexed storage usage and file counts by channel.', {}, [],
-            route(routes.getQuota, 'GET', '/api/manage/quota'), 'manage'),
+            route(routes.getQuota, 'GET', '/api/manage/quota'), ADMIN_ACCESS('manage')),
 
         get_random_file: tool('Get a random file URL or relative path from an allowed directory.', {
             dir: STRING,
