@@ -3,6 +3,7 @@ import { APIError } from '../apiResponse.js';
 import { DEFAULT_TAG_PROMPT, TAG_PROMPT_ID } from './capabilities.js';
 
 export const AI_CONFIG_KEY = 'manage@sysConfig@ai';
+const AI_LIMITS = { providers: 16, models: 256 };
 const encoder = new TextEncoder();
 const fail = message => { throw new APIError('INVALID_CONFIG', message); };
 const text = (value, max = 200) => typeof value === 'string' && value.length <= max ? value.trim() : fail('Invalid configuration text.');
@@ -38,7 +39,8 @@ export function normalizeAIConfig(input, env = {}) {
     const config = defaultAIConfig();
     config.enabled = input.enabled === true;
     config.revision = integer(input.revision, 0, Number.MAX_SAFE_INTEGER, 0);
-    if (!Array.isArray(input.providers) || input.providers.length > 8 || !Array.isArray(input.models) || input.models.length > 16) fail('Too many providers or models.');
+    if (!Array.isArray(input.providers) || input.providers.length > AI_LIMITS.providers ||
+        !Array.isArray(input.models) || input.models.length > AI_LIMITS.models) fail('Too many providers or models.');
     const ids = new Set();
     function id(value) {
         const result = text(value, 64);
@@ -47,7 +49,7 @@ export function normalizeAIConfig(input, env = {}) {
         return result;
     }
     config.providers = input.providers.map(provider => {
-        if (!provider || provider.protocol !== 'openai-compatible') fail('Unsupported provider protocol.');
+        if (!['openai-compatible', 'openai-responses', 'anthropic'].includes(provider?.protocol)) fail('Unsupported provider protocol.');
         if (provider.credential?.source && provider.credential.source !== 'stored') fail('API Keys must be encrypted using AI_CONFIG_SECRET.');
         const credential = { source: 'stored' };
         return { id: id(provider.id), name: text(provider.name), protocol: provider.protocol,
@@ -101,6 +103,7 @@ export function maskAPIKey(apiKey) {
 
 export function publicAIConfig(config, env) {
     return { ...config,
+        limits: AI_LIMITS,
         providers: config.providers.map(provider => {
             const { apiKey, clearApiKey, ...publicProvider } = provider;
             const configured = provider.credential.source === 'stored' && !!provider.credential.encrypted;
@@ -122,7 +125,8 @@ export async function prepareAIConfig(input, old, env, temporary = false) {
     const config = normalizeAIConfig(input, env);
     for (const provider of config.providers) {
         const submitted = input.providers.find(item => item.id === provider.id);
-        const previous = old.providers.find(item => item.id === provider.id)?.credential;
+        const existing = old.providers.find(item => item.id === provider.id);
+        const previous = existing?.credential;
         if (submitted.clearApiKey === true) continue;
         const apiKey = submitted.apiKey === undefined ? '' : text(submitted.apiKey, 2048);
         if (apiKey) {
@@ -133,6 +137,9 @@ export async function prepareAIConfig(input, old, env, temporary = false) {
             provider.credential.encrypted = { iv: toBase64(iv), value: toBase64(new Uint8Array(bytes)) };
             provider.credential.maskedKey = maskAPIKey(apiKey);
         } else if (previous?.source === 'stored' && previous.encrypted) {
+            if (validateProviderURL(existing.baseUrl, env) !== provider.baseUrl) {
+                throw new APIError('PROVIDER_KEY_REQUIRED', 'Enter the API Key again after changing the Base URL.');
+            }
             provider.credential.encrypted = previous.encrypted;
             if (previous.maskedKey) provider.credential.maskedKey = previous.maskedKey;
         }
@@ -148,6 +155,7 @@ export async function prepareAIConfig(input, old, env, temporary = false) {
 export async function resolveAPIKey(provider, env) {
     if (provider.credential.source !== 'stored') throw new APIError('CREDENTIAL_CONFIG', 'Enter the API Key in AI settings to encrypt it using AI_CONFIG_SECRET.', 503);
     if (provider.credential.temporaryKey) return provider.credential.temporaryKey;
+    if (!provider.credential.encrypted) throw new APIError('PROVIDER_KEY_REQUIRED', 'Enter the API Key for this provider.');
     try {
         const encrypted = provider.credential.encrypted;
         const bytes = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64(encrypted.iv), additionalData: encoder.encode(provider.id) }, await masterKey(env), fromBase64(encrypted.value));
