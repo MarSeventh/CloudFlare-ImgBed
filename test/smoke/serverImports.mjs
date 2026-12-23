@@ -10,6 +10,7 @@ const routes = [
     ['../../functions/upload/huggingface/commitUpload.js', 'onRequestPost'],
     ['../../functions/file/[[path]].js', 'onRequest'],
     ['../../functions/dav/[[path]].js', 'onRequest'],
+    ['../../functions/api/mcp.js', 'onRequest'],
     ['../../functions/api/manage/ai/tags.js', 'onRequest'],
     ['../../functions/api/manage/list.js', 'onRequest'],
     ['../../functions/api/manage/delete/[[path]].js', 'onRequest'],
