@@ -1,5 +1,6 @@
-import { createS3Client } from '../utils/storage/s3Client.js';
+import { createS3Client, normalizeS3UserAgent } from '../utils/storage/s3Client.js';
 import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { fetchSecurityConfig } from "../utils/sysConfig";
 import { TelegramAPI } from "../utils/storage/telegramAPI";
 import { DiscordAPI } from "../utils/storage/discordAPI";
@@ -789,140 +790,86 @@ async function handleR2File(context, fileId, encodedFileName, fileType) {
     }
 }
 
-// 处理S3文件读取
+// S3 优先从渠道 CDN 读取，回源时复用同一份渠道配置。
 async function handleS3File(context, metadata, encodedFileName, fileType) {
-    const { Referer, url, request } = context;
+    const { request, env } = context;
+    const headers = new Headers();
+    setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
+    const range = request.method === 'GET' ? request.headers.get('Range') : null;
 
-    // 检查是否配置了 CDN 文件完整路径
-    const cdnFileUrl = await getS3CdnFileUrl(context.env, metadata);
-
-    // 如果配置了 CDN 文件路径，通过 CDN 读取文件
-    if (cdnFileUrl) {
-        try {
-            // 处理 HEAD 请求
-            if (request.method === 'HEAD') {
-                const headers = new Headers();
-                setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-                return handleHeadRequest(headers);
-            }
-
-            // 构建请求头
-            const fetchHeaders = {};
-
-            // 支持 Range 请求
-            const range = request.headers.get('Range');
-            if (range) {
-                fetchHeaders['Range'] = range;
-            }
-
-            // 通过 CDN 获取文件（直接使用完整路径，无需拼接）
-            const response = await fetch(cdnFileUrl, {
-                method: 'GET',
-                headers: fetchHeaders
-            });
-
-            if (!response.ok && response.status !== 206) {
-                // CDN 读取失败，回退到 S3 API
-                console.warn(`CDN fetch failed (${response.status}), falling back to S3 API`);
-                return await handleS3FileViaAPI(context, metadata, encodedFileName, fileType);
-            }
-
-            // 构建响应头
-            const headers = new Headers();
-            setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-
-            // 复制相关头部
-            if (response.headers.get('Content-Length')) {
-                headers.set('Content-Length', response.headers.get('Content-Length'));
-            }
-            if (response.headers.get('Content-Range')) {
-                headers.set('Content-Range', response.headers.get('Content-Range'));
-            }
-
-            return new Response(response.body, {
-                status: response.status,
-                headers
-            });
-
-        } catch (error) {
-            // CDN 读取出错，回退到 S3 API
-            console.error(`CDN fetch error: ${error.message}, falling back to S3 API`);
-            return await handleS3FileViaAPI(context, metadata, encodedFileName, fileType);
-        }
-    }
-
-    // 没有配置 CDN 文件路径，使用 S3 API
-    return await handleS3FileViaAPI(context, metadata, encodedFileName, fileType);
-}
-
-async function getS3CdnFileUrl(env, metadata) {
     try {
-        const db = getDatabase(env);
-        const s3Credentials = await resolveS3Credentials(db, env, metadata);
-        return buildCdnFileUrl(s3Credentials.cdnDomain, s3Credentials.key);
+        const channel = await resolveS3Credentials(getDatabase(env), env, metadata);
+        const cdnUrl = buildCdnFileUrl(channel.cdnDomain, channel.key);
+        let response;
+        if (cdnUrl) {
+            if (request.method === 'HEAD') return handleHeadRequest(headers);
+            try {
+                response = await fetch(cdnUrl, { headers: range ? { Range: range } : {} });
+                if (!response.ok && response.status !== 416) {
+                    await response.body?.cancel();
+                    response = null;
+                }
+            } catch {
+                response = null;
+            }
+        }
+
+        response ??= await fetchS3Object(channel, env, request.method, range);
+        const contentRange = response.headers.get('Content-Range');
+        if (contentRange) headers.set('Content-Range', contentRange);
+        if (response.status === 416) {
+            await response.body?.cancel();
+            headers.set('Cache-Control', 'no-store');
+            return new Response(null, { status: 416, headers });
+        }
+        if (!response.ok) {
+            await response.body?.cancel();
+            console.error('Failed to fetch from S3', response.status);
+            return new Response('Error: Failed to fetch from S3', { status: 500 });
+        }
+
+        const length = response.headers.get('Content-Length');
+        if (length !== null) headers.set('Content-Length', length);
+        if (request.method === 'HEAD') return handleHeadRequest(headers);
+        // 上游可以忽略 Range 并返回完整文件，此时保留 200。
+        return new Response(response.body, { status: response.status, headers });
     } catch (error) {
-        console.warn('Failed to build S3 CDN file URL:', error.message);
-        return '';
+        // 预签名地址包含临时访问凭据，避免把请求地址写入日志或响应。
+        console.error('Failed to fetch from S3', error.$metadata?.httpStatusCode ?? error.name);
+        return new Response('Error: Failed to fetch from S3', { status: 500 });
     }
 }
 
-// 通过 S3 API 读取文件
-async function handleS3FileViaAPI(context, metadata, encodedFileName, fileType) {
-    const { Referer, url, request, env } = context;
-    const db = getDatabase(env);
-    const s3Credentials = await resolveS3Credentials(db, env, metadata);
+async function fetchS3Object(channel, env, method, range) {
+    const client = createS3Client(channel);
+    const params = { Bucket: channel.bucketName, Key: channel.key };
 
-    const s3Client = createS3Client(s3Credentials);
+    if (range && env.SERVER_RUNTIME !== 'node') {
+        // Cloudflare 回源时可能调整 Range。先为对象生成短期读取地址，再请求所需字节。
+        const url = await getSignedUrl(client, new GetObjectCommand(params), { expiresIn: 60 });
+        const headers = new Headers({ Range: range, 'Accept-Encoding': 'identity' });
+        const userAgent = normalizeS3UserAgent(channel.userAgent);
+        if (userAgent) headers.set('User-Agent', userAgent);
+        return fetch(url, { headers, redirect: 'manual' });
+    }
 
-    const bucketName = s3Credentials.bucketName;
-    const key = s3Credentials.key;
-
+    if (range) params.Range = range;
+    const command = method === 'HEAD' ? new HeadObjectCommand(params) : new GetObjectCommand(params);
     try {
-        // 检查Range请求头
-        const range = request.headers.get('Range');
-        const commandParams = {
-            Bucket: bucketName,
-            Key: key
-        };
-
-        if (range) {
-            // 添加Range参数用于部分内容请求
-            commandParams.Range = range;
-        }
-
-        const command = request.method === 'HEAD' ? new HeadObjectCommand(commandParams) : new GetObjectCommand(commandParams);
-        const response = await s3Client.send(command);
-
-        // 设置响应头
+        const result = await client.send(command);
         const headers = new Headers();
-        setCommonHeaders(headers, encodedFileName, fileType, getFileCacheControl(context));
-
-        // 设置Content-Length和Content-Range头
-        if (response.ContentLength != null) {
-            headers.set('Content-Length', response.ContentLength.toString());
-        }
-
-        if (response.ContentRange) {
-            headers.set('Content-Range', response.ContentRange);
-        }
-
-        // 处理HEAD请求
-        if (request.method === 'HEAD') {
-            return handleHeadRequest(headers);
-        }
-
-        // 返回响应，支持流式传输
-        const statusCode = range ? 206 : 200; // Range请求返回206 Partial Content
-        return new Response(response.Body, {
-            status: statusCode,
-            headers
-        });
-
+        if (result.ContentLength != null) headers.set('Content-Length', String(result.ContentLength));
+        if (result.ContentRange) headers.set('Content-Range', result.ContentRange);
+        return new Response(result.Body, { status: result.$metadata.httpStatusCode, headers });
     } catch (error) {
-        return new Response(`Error: Failed to fetch from S3 - ${error.message}`, { status: 500 });
+        if (error.$metadata?.httpStatusCode !== 416) throw error;
+        const contentRange = error.$response?.headers?.['content-range'];
+        return new Response(null, {
+            status: 416,
+            headers: contentRange ? { 'Content-Range': contentRange } : {},
+        });
     }
 }
-
 
 // 处理 Discord 文件读取
 async function handleDiscordFile(context, metadata, encodedFileName, fileType) {
