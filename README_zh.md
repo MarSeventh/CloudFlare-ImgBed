@@ -53,6 +53,11 @@ https://github.com/user-attachments/assets/5de3b74c-7d55-44f0-834e-0728e4c3e873
     <td>入选 Codex for Open Source 计划，提供高级 AI 模型访问权限及代码安全审计支持。</td>
   </tr>
   <tr>
+    <td align="center" width="16%"><strong><a href="https://qoder.com/">Qoder</a></strong></td>
+    <td align="center" width="22%"><a href="https://qoder.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/qoder-logo-dark.png"><img src="readme/partners/qoder-logo.png" alt="Qoder Logo" width="108" align="absmiddle"></picture></a>&emsp;</td>
+    <td>入选 Qoder Developer Pass 计划，提供高级模型访问权限和编程额度。</td>
+  </tr>
+  <tr>
     <td align="center" width="16%"><strong><a href="https://edgeone.ai/?from=github">EdgeOne</a></strong></td>
     <td align="center" width="22%"><a href="https://edgeone.ai/?from=github"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/edgeone-logo-dark.png"><img src="readme/partners/edgeone-logo.png" alt="EdgeOne Logo" width="124" align="absmiddle"></picture></a></td>
     <td>入选开发者合作计划，提供高级 CDN 加速及安全防护。</td>

@@ -53,6 +53,11 @@ Built on an isomorphic core, the engine runs seamlessly across Pages, Workers, a
     <td>Selected for the Codex for Open Source program, with access to advanced AI models and code security auditing tools.</td>
   </tr>
   <tr>
+    <td align="center" width="16%"><strong><a href="https://qoder.com/">Qoder</a></strong></td>
+    <td align="center" width="22%"><a href="https://qoder.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/qoder-logo-dark.png"><img src="readme/partners/qoder-logo.png" alt="Qoder logo" width="108" align="absmiddle"></picture></a>&emsp;</td>
+    <td>Selected for the Qoder Developer Pass program, with access to advanced AI models and credits for AI-assisted coding.</td>
+  </tr>
+  <tr>
     <td align="center" width="16%"><strong><a href="https://edgeone.ai/?from=github">EdgeOne</a></strong></td>
     <td align="center" width="22%"><a href="https://edgeone.ai/?from=github"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/edgeone-logo-dark.png"><img src="readme/partners/edgeone-logo.png" alt="EdgeOne logo" width="124" align="absmiddle"></picture></a></td>
     <td>Selected for the developer partnership program, receiving advanced CDN acceleration and security protection.</td>
