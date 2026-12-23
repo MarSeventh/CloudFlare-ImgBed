@@ -50,7 +50,7 @@ https://github.com/user-attachments/assets/5de3b74c-7d55-44f0-834e-0728e4c3e873
   <tr>
     <td align="center" width="16%"><strong><a href="https://openai.com/">OpenAI</a></strong></td>
     <td align="center" width="22%"><a href="https://openai.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/openai-logo-dark.png"><img src="readme/partners/openai-logo.png" alt="OpenAI Logo" width="124"></picture></a></td>
-    <td><sub>入选 Codex for Open Source 计划。</sub></td>
+    <td><sub>入选 Codex for Open Source 计划，提供高级 AI 模型访问权限及代码安全审计支持。</sub></td>
   </tr>
   <tr>
     <td align="center" width="16%"><strong><a href="https://edgeone.ai/?from=github">EdgeOne</a></strong></td>

@@ -50,7 +50,7 @@ Built on an isomorphic core, the engine runs seamlessly across Pages, Workers, a
   <tr>
     <td align="center" width="16%"><strong><a href="https://openai.com/">OpenAI</a></strong></td>
     <td align="center" width="22%"><a href="https://openai.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/openai-logo-dark.png"><img src="readme/partners/openai-logo.png" alt="OpenAI logo" width="124"></picture></a></td>
-    <td><sub>Selected for the Codex for Open Source program.</sub></td>
+    <td><sub>Selected for the Codex for Open Source program, with access to advanced AI models and code security auditing tools.</sub></td>
   </tr>
   <tr>
     <td align="center" width="16%"><strong><a href="https://edgeone.ai/?from=github">EdgeOne</a></strong></td>
