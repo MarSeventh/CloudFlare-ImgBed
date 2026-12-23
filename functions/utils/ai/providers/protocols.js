@@ -1,31 +1,31 @@
-function chatRequest(model, prompt, image) {
+function chatRequest({ model, prompt, image, execution }) {
     const content = image ? [
         { type: 'text', text: prompt },
         { type: 'image_url', image_url: { url: image, detail: 'low' } }
     ] : prompt;
     const body = {
-        model: model.model,
+        model,
         messages: [{ role: 'user', content }],
-        max_tokens: model.maxOutputTokens
+        max_tokens: execution.maxOutputTokens
     };
-    if (image && model.structuredOutput === 'json') body.response_format = { type: 'json_object' };
+    if (image && execution.structuredOutput === 'json') body.response_format = { type: 'json_object' };
     return body;
 }
 
-function responsesRequest(model, prompt, image) {
+function responsesRequest({ model, prompt, image, execution }) {
     const content = [{ type: 'input_text', text: prompt }];
     if (image) content.push({ type: 'input_image', image_url: image, detail: 'low' });
     const body = {
-        model: model.model,
+        model,
         input: [{ role: 'user', content }],
-        max_output_tokens: model.maxOutputTokens,
+        max_output_tokens: execution.maxOutputTokens,
         store: false
     };
-    if (image && model.structuredOutput === 'json') body.text = { format: { type: 'json_object' } };
+    if (image && execution.structuredOutput === 'json') body.text = { format: { type: 'json_object' } };
     return body;
 }
 
-function anthropicRequest(model, prompt, image) {
+function anthropicRequest({ model, prompt, image, execution }) {
     const content = [];
     if (image) {
         const separator = image.indexOf(',');
@@ -36,11 +36,11 @@ function anthropicRequest(model, prompt, image) {
     }
     content.push({ type: 'text', text: prompt });
     const body = {
-        model: model.model,
+        model,
         messages: [{ role: 'user', content }],
-        max_tokens: model.maxOutputTokens
+        max_tokens: execution.maxOutputTokens
     };
-    if (image && model.structuredOutput === 'json') {
+    if (image && execution.structuredOutput === 'json') {
         body.output_config = { format: {
             type: 'json_schema',
             schema: {

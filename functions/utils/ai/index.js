@@ -1,7 +1,7 @@
 import { getAIConfig, resolveAPIKey } from './config.js';
 import { capabilities, assemblePrompt } from './capabilities.js';
 import { APIError } from '../apiResponse.js';
-import { callProvider, listModels } from './providers/client.js';
+import { callProvider, listModels, ProviderError } from './providers/client.js';
 
 export function createAIContext(env, { config, fetcher } = {}) {
     let configPromise;
@@ -17,9 +17,9 @@ export function createAIContext(env, { config, fetcher } = {}) {
             if (!keyPromises.has(provider.id)) keyPromises.set(provider.id, resolveAPIKey(provider, env));
             return await operation({ provider, apiKey: await keyPromises.get(provider.id), signal: controller.signal, env, fetcher });
         } catch (error) {
-            if (controller.signal.aborted) throw new APIError('TIMEOUT', 'AI request timed out or was cancelled.', 504);
+            if (controller.signal.aborted) throw new ProviderError('TIMEOUT', 'AI request timed out or was cancelled.');
             if (error instanceof APIError) throw error;
-            throw new APIError('PROVIDER_UNAVAILABLE', 'Cannot reach the AI provider.', 502);
+            throw new ProviderError('PROVIDER_UNAVAILABLE', 'Cannot reach the AI provider.');
         } finally {
             clearTimeout(timer);
             signal?.removeEventListener('abort', abort);
@@ -46,7 +46,7 @@ export function createAIContext(env, { config, fetcher } = {}) {
             if (!model || !provider?.enabled) throw new APIError('INVALID_CONFIG', 'No enabled provider/model is selected.', 503);
             if (!test && definition.vision && (!model.vision || !input.image)) throw new APIError('UNSUPPORTED_INPUT', 'A vision model and an image are required.');
             const timeout = Math.min(settings.execution.providerTimeoutMs, deadlineAt - Date.now());
-            if (timeout < 1000) throw new APIError('TIMEOUT', 'Request time budget exhausted. Retry this image.', 504);
+            if (timeout < 1000) throw new ProviderError('TIMEOUT', 'Request time budget exhausted. Retry this image.');
             const started = Date.now();
             const template = test ? '' : settings.promptOverrides[definition.promptId]?.template ?? definition.defaultPrompt;
             const prompt = test ? 'Reply with the word OK.' : assemblePrompt(definition, template, {
@@ -54,7 +54,7 @@ export function createAIContext(env, { config, fetcher } = {}) {
                 preferredTags: JSON.stringify(options.preferredTags)
             });
             const response = await run(provider, timeout, signal, options =>
-                callProvider({ ...options, model, prompt, image: input.image }));
+                callProvider({ ...options, model: model.model, execution: settings.execution, prompt, image: input.image }));
             const data = test ? { connected: true } : definition.parse(response.text, options);
             return { data, modelId: model.id, usage: response.usage, elapsedMs: Date.now() - started };
         }
