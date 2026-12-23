@@ -45,13 +45,39 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.GITHUB_TOKEN }}
-          test_mode: false
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "GH Action - Upstream Sync"
+          git config user.email "action@github.com"
+
+          # Reuse the full history already checked out by actions/checkout (fetch-depth: 0).
+          # Fetching the upstream branch without any shallow options keeps the history complete,
+          # so git can always find the correct merge base.
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream https://github.com/MarSeventh/CloudFlare-ImgBed.git
+          else
+            git remote add upstream https://github.com/MarSeventh/CloudFlare-ImgBed.git
+          fi
+          git fetch --no-tags upstream +refs/heads/main:refs/remotes/upstream/main
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Fork main already contains upstream/main; nothing to sync."
+            exit 0
+          fi
+
+          echo "New commits on upstream/main:"
+          git log --oneline HEAD..upstream/main
+
+          if ! git merge --no-edit upstream/main; then
+            echo "::error::Merging upstream/main failed because of conflicts. Resolve them manually (for example with Sync fork on GitHub) and rerun this workflow."
+            git merge --abort || true
+            exit 1
+          fi
+
+          # Uses the credentials persisted by actions/checkout (persist-credentials defaults to true).
+          git push origin HEAD:main
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
