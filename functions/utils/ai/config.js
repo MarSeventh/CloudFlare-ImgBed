@@ -3,8 +3,8 @@ import { APIError } from '../apiResponse.js';
 import { DEFAULT_TAG_PROMPT, TAG_PROMPT_ID } from './capabilities.js';
 
 export const AI_CONFIG_KEY = 'manage@sysConfig@ai';
-const AI_LIMITS = { providers: 16, models: 256 };
-const DEFAULT_OUTPUT = { maxOutputTokens: 256, structuredOutput: 'none' };
+const AI_LIMITS = { providers: 16, models: 256, maxOutputTokens: 8192 };
+const DEFAULT_OUTPUT = { maxOutputTokens: AI_LIMITS.maxOutputTokens, structuredOutput: 'none' };
 const encoder = new TextEncoder();
 const fail = message => { throw new APIError('INVALID_CONFIG', message); };
 const text = (value, max = 200) => typeof value === 'string' && value.length <= max ? value.trim() : fail('Invalid configuration text.');
@@ -33,19 +33,6 @@ export function validateProviderURL(value, env = {}) {
     if (env.AI_ALLOW_PRIVATE_ENDPOINTS !== 'true' && (local || url.protocol !== 'https:')) fail('Use a public HTTPS provider URL.');
     if (!['http:', 'https:'].includes(url.protocol)) fail('Unsupported provider URL protocol.');
     return url.toString().replace(/\/$/, '');
-}
-
-// 旧版把输出参数保存在模型上，升级时沿用图片标签识别所选模型的设置。
-function outputSettings(input) {
-    const execution = input.execution ?? {};
-    const modelId = input.capabilities?.['image.tags']?.modelId;
-    const selected = modelId ? input.models.find(model => model.id === modelId) : undefined;
-    const structuredOutput = execution.structuredOutput ?? selected?.structuredOutput ?? DEFAULT_OUTPUT.structuredOutput;
-    if (!['none', 'json'].includes(structuredOutput)) fail('Invalid structured output mode.');
-    return {
-        maxOutputTokens: integer(execution.maxOutputTokens ?? selected?.maxOutputTokens, 64, 2048, DEFAULT_OUTPUT.maxOutputTokens),
-        structuredOutput
-    };
 }
 
 export function normalizeAIConfig(input, env = {}) {
@@ -90,8 +77,11 @@ export function normalizeAIConfig(input, env = {}) {
         config.promptOverrides[TAG_PROMPT_ID] = { template };
     }
     const execution = input.execution ?? {};
+    const structuredOutput = execution.structuredOutput ?? DEFAULT_OUTPUT.structuredOutput;
+    if (!['none', 'json'].includes(structuredOutput)) fail('Invalid structured output mode.');
     config.execution = {
-        ...outputSettings(input),
+        maxOutputTokens: integer(execution.maxOutputTokens, 64, AI_LIMITS.maxOutputTokens, DEFAULT_OUTPUT.maxOutputTokens),
+        structuredOutput,
         requestDeadlineMs: integer(execution.requestDeadlineMs, 5000, 25000, 25000),
         providerTimeoutMs: integer(execution.providerTimeoutMs, 1000, 20000, 20000),
         maxBatchSize: integer(execution.maxBatchSize, 1, 3, 3), concurrency: integer(execution.concurrency, 1, 2, 2)
@@ -108,10 +98,7 @@ export async function getAIConfig(env) {
     if (!value) return defaultAIConfig();
     try {
         const config = JSON.parse(value);
-        if (config.execution.maxOutputTokens == null || config.execution.structuredOutput == null) {
-            config.execution = { ...config.execution, ...outputSettings(config) };
-            config.models = config.models.map(({ id, providerId, model, vision }) => ({ id, providerId, model, vision }));
-        }
+        config.execution = { ...DEFAULT_OUTPUT, ...config.execution };
         return config;
     }
     catch { throw new APIError('INVALID_CONFIG', 'Saved AI settings are invalid.', 503); }
