@@ -54,7 +54,7 @@ https://github.com/user-attachments/assets/5de3b74c-7d55-44f0-834e-0728e4c3e873
   </tr>
   <tr>
     <td align="center" width="16%"><strong><a href="https://qoder.com/">Qoder</a></strong></td>
-    <td align="center" width="22%"><a href="https://qoder.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/qoder-logo-dark.png"><img src="readme/partners/qoder-logo.png" alt="Qoder Logo" width="108" align="absmiddle"></picture></a>&emsp;</td>
+    <td align="center" width="22%"><a href="https://qoder.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/qoder-logo-dark.svg"><img src="readme/partners/qoder-logo.svg" alt="Qoder Logo" width="124" align="absmiddle"></picture></a></td>
     <td>入选 Qoder Developer Pass 计划，提供高级模型访问权限和编程额度。</td>
   </tr>
   <tr>
