@@ -11,10 +11,25 @@ import { onRequest as listChannels } from '../../api/channels.js';
 import { onRequestGet as directoryTree } from '../../api/directoryTree.js';
 import { onRequest as getQuota } from '../../api/manage/quota.js';
 import { onRequest as randomFile } from '../../random/index.js';
+import { sanitizeUploadFolder } from '../../upload/uploadTools.js';
 import { authenticate, AUTH_SCOPE } from '../auth/authCore.js';
 import { getDatabase } from '../databaseAdapter.js';
 import { isExpired, isMissingRecord } from '../fileExpiryHelpers.js';
+import { isFileId } from '../fileId.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../metadata/metadataView.js';
+
+export const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
+const UPLOAD_CHANNELS = new Set(['telegram', 'cfr2', 's3', 'discord', 'huggingface', 'webdav', 'external']);
+const RETURN_FORMATS = new Set(['full', 'default']);
+const ORIENTATIONS = new Set(['landscape', 'portrait', 'square', 'auto']);
+const RANDOM_TYPES = new Set(['url', 'path']);
+
+class ToolInputError extends Error {
+    constructor(message) {
+        super(message);
+        this.name = 'ToolInputError';
+    }
+}
 
 const FORWARDED_HEADERS = [
     'authorization', 'cookie', 'authcode', 'referer', 'cf-connecting-ip',
@@ -52,16 +67,50 @@ function select(args, keys) {
 }
 
 // File tools share the database with settings, sessions and index records.
-function rejectSettingsKey(fileId) {
-    if (typeof fileId === 'string' && /^\/*manage@/.test(fileId.trim())) {
-        throw new Error('Invalid file ID.');
+function normalizeFileId(fileId, fieldName = 'fileId') {
+    if (typeof fileId !== 'string' || !fileId.trim()) {
+        throw new ToolInputError(`${fieldName} is required.`);
     }
+    const normalized = fileId.trim().replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/');
+    if (normalized.includes(',') || !isFileId(normalized)) {
+        throw new ToolInputError('Invalid file ID.');
+    }
+    return normalized;
 }
 
-function requireFileId(fileId) {
-    if (typeof fileId !== 'string' || !fileId.trim()) throw new Error('fileId is required.');
-    rejectSettingsKey(fileId);
-    return fileId;
+const MAX_DATA_URL_HEADER_CHARS = 256;
+
+function decodeBase64(contentBase64, maxBytes) {
+    const maxBase64Chars = Math.ceil(maxBytes / 3) * 4;
+    const maxRawChars = maxBase64Chars + Math.max(64, Math.ceil(maxBase64Chars * 0.1));
+    if (contentBase64.length > maxRawChars + MAX_DATA_URL_HEADER_CHARS) {
+        throw new ToolInputError(`contentBase64 exceeds maximum allowed size of ${maxBytes} bytes.`);
+    }
+    const dataUrl = /^data:([^,]{0,255});base64,/i.exec(contentBase64);
+    const raw = dataUrl ? contentBase64.slice(dataUrl[0].length) : contentBase64;
+    if (raw.length > maxRawChars) {
+        throw new ToolInputError(`contentBase64 exceeds maximum allowed size of ${maxBytes} bytes.`);
+    }
+    const normalized = /[\t\n\f\r ]/.test(raw) ? raw.replace(/[\t\n\f\r ]+/g, '') : raw;
+    const padding = normalized.endsWith('==') ? 2 : normalized.endsWith('=') ? 1 : 0;
+    const estimatedBytes = Math.floor(normalized.length * 3 / 4) - padding;
+    if (estimatedBytes > maxBytes) {
+        throw new ToolInputError(`contentBase64 exceeds maximum allowed size of ${maxBytes} bytes.`);
+    }
+    let binary;
+    try {
+        binary = atob(normalized);
+    } catch {
+        throw new ToolInputError('contentBase64 is not valid base64.');
+    }
+    if (binary.length > maxBytes) {
+        throw new ToolInputError(`contentBase64 exceeds maximum allowed size of ${maxBytes} bytes.`);
+    }
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return { bytes, mimeType: dataUrl?.[1] };
 }
 
 function route(handler, method, pathname, prepare = () => ({})) {
@@ -69,8 +118,8 @@ function route(handler, method, pathname, prepare = () => ({})) {
         const params = {};
         const url = new URL(pathname, context.request.url);
         if (pathname.endsWith('/')) {
-            params.path = requireFileId(args.fileId).split('/').filter(Boolean).map(encodeURIComponent);
-            if (params.path.length === 0) throw new Error('fileId is required.');
+            const fileId = normalizeFileId(args.fileId);
+            params.path = fileId.split('/').map(encodeURIComponent);
             url.pathname += params.path.join('/');
         }
 
@@ -97,36 +146,45 @@ function route(handler, method, pathname, prepare = () => ({})) {
     };
 }
 
-function uploadRequest(args) {
-    const { fileName, contentBase64, externalUrl, uploadChannel, mimeType } = args;
-    if (typeof fileName !== 'string' || !fileName) throw new Error('fileName is required.');
+function createUploadRequest(maxUploadBytes) {
+    return function uploadRequest(args) {
+        const { fileName, contentBase64, externalUrl, uploadChannel, mimeType, returnFormat } = args;
+        if (typeof fileName !== 'string' || !fileName) throw new ToolInputError('fileName is required.');
+        if (mimeType !== undefined && typeof mimeType !== 'string') {
+            throw new ToolInputError('mimeType must be a string.');
+        }
+        if (uploadChannel !== undefined && !UPLOAD_CHANNELS.has(uploadChannel)) {
+            throw new ToolInputError(`uploadChannel must be one of: ${[...UPLOAD_CHANNELS].join(', ')}.`);
+        }
+        if (returnFormat !== undefined && !RETURN_FORMATS.has(returnFormat)) {
+            throw new ToolInputError(`returnFormat must be one of: ${[...RETURN_FORMATS].join(', ')}.`);
+        }
 
-    const body = new FormData();
-    if (uploadChannel === 'external') {
-        // The upload handler reads a File for metadata even for an external link.
-        body.set('file', new File([], fileName, { type: mimeType ?? '' }));
-        if (typeof externalUrl === 'string' && externalUrl) body.set('url', externalUrl);
-    } else {
-        if (typeof contentBase64 !== 'string') throw new Error('contentBase64 is required.');
-        const dataUrl = /^data:([^,]*);base64,/i.exec(contentBase64);
-        const base64 = dataUrl ? contentBase64.slice(dataUrl[0].length) : contentBase64;
-        const bytes = Uint8Array.from(atob(base64), character => character.charCodeAt(0));
-        body.set('file', new File([bytes], fileName, { type: mimeType ?? dataUrl?.[1] ?? '' }));
-    }
+        const body = new FormData();
+        if (uploadChannel === 'external') {
+            // The upload handler reads a File for metadata even for an external link.
+            body.set('file', new File([], fileName, { type: mimeType ?? '' }));
+            if (typeof externalUrl === 'string' && externalUrl) body.set('url', externalUrl);
+        } else {
+            if (typeof contentBase64 !== 'string') throw new ToolInputError('contentBase64 is required.');
+            const { bytes, mimeType: dataUrlMimeType } = decodeBase64(contentBase64, maxUploadBytes);
+            body.set('file', new File([bytes], fileName, { type: mimeType ?? dataUrlMimeType ?? '' }));
+        }
 
-    return {
-        body,
-        query: {
-            ...select(args, UPLOAD_OPTIONS),
-            returnFormat: args.returnFormat ?? 'full',
-            expire: args.expiry,
-            responseFormat: 'object',
-        },
+        return {
+            body,
+            query: {
+                ...select(args, UPLOAD_OPTIONS),
+                returnFormat: returnFormat ?? 'full',
+                expire: args.expiry,
+                responseFormat: 'object',
+            },
+        };
     };
 }
 
 async function getFileInfo({ env }, args) {
-    const id = requireFileId(args.fileId);
+    const id = normalizeFileId(args.fileId);
     const db = getDatabase(env);
     const record = await db.getWithMetadata(id);
     if (isMissingRecord(record) || !record.metadata || isExpired(record.metadata)) {
@@ -142,8 +200,9 @@ function textResult(text, isError = false) {
 
 const ADMIN_ACCESS = permission => ({ authScope: AUTH_SCOPE.ADMIN, requiredPermission: permission });
 const USER_ACCESS = permission => ({ authScope: AUTH_SCOPE.USER, requiredPermission: permission });
+const EITHER_ACCESS = { authScope: AUTH_SCOPE.EITHER, requiredPermission: null };
 
-export function createMcpTools({ authenticate: checkAuth = authenticate, handlers = {} } = {}) {
+export function createMcpTools({ authenticate: injectedAuth, handlers = {}, maxUploadBytes = MAX_UPLOAD_BYTES } = {}) {
     const routes = {
         upload, listFiles, getFileInfo, deleteFile, deleteFiles, updateMetadata, renameFile,
         moveFile, fileTags, listTags, listChannels, directoryTree, getQuota, randomFile, ...handlers,
@@ -154,16 +213,19 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
             description,
             inputSchema: { type: 'object', properties, required, additionalProperties: false },
             access,
-            async call(context, args) {
+            async call(context, args, options = {}) {
                 try {
-                    if (access?.authScope === AUTH_SCOPE.ADMIN) {
+                    if (access) {
+                        const checkAuth = options.authenticate ?? injectedAuth ?? authenticate;
                         let authorized;
                         try {
                             ({ authorized } = await checkAuth({
                                 env: context.env,
                                 request: context.request,
+                                url: new URL(context.request.url),
                                 requiredPermission: access.requiredPermission,
-                                authScope: AUTH_SCOPE.ADMIN,
+                                authScope: access.authScope,
+                                throwOnError: true,
                             }));
                         } catch (error) {
                             console.error('MCP tool authentication unavailable:', error);
@@ -173,9 +235,18 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
                     }
                     const response = await run(context, args);
                     const text = await response.text();
-                    return response.ok ? textResult(text) : textResult(`HTTP ${response.status}: ${text}`, true);
+                    if (response.ok) return textResult(text);
+                    if (response.status >= 500) {
+                        console.error(`MCP tool upstream HTTP ${response.status}:`, text);
+                        return textResult('Internal tool error.', true);
+                    }
+                    return textResult(`HTTP ${response.status}: ${text}`, true);
                 } catch (error) {
-                    return textResult(String(error?.message ?? error), true);
+                    if (error instanceof ToolInputError) {
+                        return textResult(error.message, true);
+                    }
+                    console.error('MCP tool execution failed:', error);
+                    return textResult('Internal tool error.', true);
                 }
             },
         };
@@ -187,15 +258,15 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
             contentBase64: { type: 'string', description: 'Base64 or a base64 data URL. Required for storage channels.' },
             externalUrl: { type: 'string', description: 'File URL required when uploadChannel is external.' },
             mimeType: STRING,
-            uploadChannel: { type: 'string', enum: ['telegram', 'cfr2', 's3', 'discord', 'huggingface', 'webdav', 'external'] },
+            uploadChannel: { type: 'string', enum: [...UPLOAD_CHANNELS] },
             channelName: STRING,
             uploadFolder: STRING,
             uploadNameType: STRING,
-            returnFormat: { type: 'string', enum: ['full', 'default'], default: 'full' },
+            returnFormat: { type: 'string', enum: [...RETURN_FORMATS], default: 'full' },
             autoRetry: BOOLEAN,
             serverCompress: BOOLEAN,
             expiry: { type: 'string', description: 'A configured expiry option, such as 7d or forever.' },
-        }, ['fileName'], route(routes.upload, 'POST', '/upload', uploadRequest), USER_ACCESS('upload')),
+        }, ['fileName'], route(routes.upload, 'POST', '/upload', createUploadRequest(maxUploadBytes)), USER_ACCESS('upload')),
 
         list_files: tool('List files and directories with optional filters and pagination.', LIST_FILTERS, [],
             route(routes.listFiles, 'GET', '/api/manage/list', args => ({
@@ -214,8 +285,10 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
 
         delete_files: tool('Delete multiple files and report the result for each ID.', { fileIds: STRINGS }, ['fileIds'],
             route(routes.deleteFiles, 'POST', '/api/manage/delete/batch', ({ fileIds }) => {
-                if (Array.isArray(fileIds)) fileIds.forEach(rejectSettingsKey);
-                return { body: { fileIds } };
+                if (!Array.isArray(fileIds)) {
+                    throw new ToolInputError('fileIds must be an array of strings.');
+                }
+                return { body: { fileIds: fileIds.map(id => normalizeFileId(id)) } };
             }), ADMIN_ACCESS('delete')),
 
         update_file_metadata: tool('Update a file display name, MIME type or expiry.', {
@@ -228,16 +301,23 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
         })), ADMIN_ACCESS('manage')),
 
         rename_file: tool('Change a file ID to the supplied new ID.', { fileId: FILE_ID, newFileId: FILE_ID },
-            ['fileId', 'newFileId'], route(routes.renameFile, 'POST', '/api/manage/rename/', ({ newFileId }) => ({
-                body: { newFileId },
-            })), ADMIN_ACCESS('manage')),
+            ['fileId', 'newFileId'], route(routes.renameFile, 'POST', '/api/manage/rename/', ({ newFileId }) => {
+                const normalized = normalizeFileId(newFileId, 'newFileId');
+                if (!isFileId(sanitizeUploadFolder(normalized))) {
+                    throw new ToolInputError('Invalid file ID.');
+                }
+                return { body: { newFileId: normalized } };
+            }), ADMIN_ACCESS('manage')),
 
         move_file: tool('Move a file into a destination directory while keeping its basename.', {
             fileId: FILE_ID,
             dist: { type: 'string', description: 'Destination directory. Use an empty string for the root.' },
-        }, ['fileId', 'dist'], route(routes.moveFile, 'POST', '/api/manage/move/', ({ dist }) => ({
-            query: { dist },
-        })), ADMIN_ACCESS('manage')),
+        }, ['fileId', 'dist'], route(routes.moveFile, 'POST', '/api/manage/move/', ({ dist }) => {
+            if (typeof dist !== 'string') {
+                throw new ToolInputError('dist is required and must be a string.');
+            }
+            return { query: { dist } };
+        }), ADMIN_ACCESS('manage')),
 
         get_file_tags: tool('Get the tags on a single file.', { fileId: FILE_ID }, ['fileId'],
             route(routes.fileTags, 'GET', '/api/manage/tags/'), ADMIN_ACCESS('manage')),
@@ -258,10 +338,10 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
         list_channels: tool('List upload channel names and types.', { includeDisabled: BOOLEAN }, [],
             route(routes.listChannels, 'GET', '/api/channels', ({ includeDisabled }) => ({
                 query: { includeDisabled },
-            }))),
+            })), EITHER_ACCESS),
 
         get_directory_tree: tool('Get the indexed directory tree.', {}, [],
-            route(routes.directoryTree, 'GET', '/api/directoryTree')),
+            route(routes.directoryTree, 'GET', '/api/directoryTree'), EITHER_ACCESS),
 
         get_quota: tool('Get indexed storage usage and file counts by channel.', {}, [],
             route(routes.getQuota, 'GET', '/api/manage/quota'), ADMIN_ACCESS('manage')),
@@ -269,11 +349,14 @@ export function createMcpTools({ authenticate: checkAuth = authenticate, handler
         get_random_file: tool('Get a random file URL or relative path from an allowed directory.', {
             dir: STRING,
             content: MULTI_FILTER,
-            orientation: { type: 'string', enum: ['landscape', 'portrait', 'square', 'auto'] },
-            type: { type: 'string', enum: ['url', 'path'], default: 'url' },
+            orientation: { type: 'string', enum: [...ORIENTATIONS] },
+            type: { type: 'string', enum: [...RANDOM_TYPES], default: 'url' },
         }, [], route(routes.randomFile, 'GET', '/random', ({ dir, content, orientation, type = 'url' }) => {
-            if (type !== 'url' && type !== 'path') throw new Error('Random file type must be url or path.');
+            if (!RANDOM_TYPES.has(type)) throw new ToolInputError('Random file type must be url or path.');
+            if (orientation !== undefined && !ORIENTATIONS.has(orientation)) {
+                throw new ToolInputError(`orientation must be one of: ${[...ORIENTATIONS].join(', ')}.`);
+            }
             return { query: { dir, content, orientation, type } };
-        })),
+        }), EITHER_ACCESS),
     };
 }

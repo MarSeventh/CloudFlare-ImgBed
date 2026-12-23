@@ -47,13 +47,14 @@ function photo(id, metadata = {}) {
 }
 
 describe('Streamable HTTP MCP', () => {
-    let onRequest, createMcpTools, createSession;
+    let onRequest, createMcpTools, MAX_UPLOAD_BYTES, handleMcpRequest, MAX_BATCH_SIZE, MAX_REQUEST_BODY_BYTES, createSession;
     let db, env, objects, previousCaches;
 
     before(async () => {
         await import('../deploy/server/register.mjs');
         ({ onRequest } = await import('../functions/api/mcp.js'));
-        ({ createMcpTools } = await import('../functions/utils/mcp/tools.js'));
+        ({ createMcpTools, MAX_UPLOAD_BYTES } = await import('../functions/utils/mcp/tools.js'));
+        ({ handleMcpRequest, MAX_BATCH_SIZE, MAX_REQUEST_BODY_BYTES } = await import('../functions/utils/mcp/protocol.js'));
         ({ createSession } = await import('../functions/utils/auth/sessionManager.js'));
     });
 
@@ -156,7 +157,7 @@ describe('Streamable HTTP MCP', () => {
         assert.equal(preflight.status, 204);
         assert.equal(await preflight.text(), '');
         assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), ORIGIN);
-        assert.equal(preflight.headers.get('Access-Control-Allow-Methods'), 'POST, GET, DELETE, OPTIONS');
+        assert.equal(preflight.headers.get('Access-Control-Allow-Methods'), 'POST, OPTIONS');
         assert.equal(preflight.headers.get('Access-Control-Allow-Headers'),
             'Content-Type, Authorization, authCode, Mcp-Session-Id, Mcp-Protocol-Version, Accept');
         for (const method of ['GET', 'DELETE']) {
@@ -187,7 +188,7 @@ describe('Streamable HTTP MCP', () => {
         ];
         configureAuth();
         for (const origin of invalidOrigins) {
-            for (const method of ['POST', 'OPTIONS', 'GET']) {
+            for (const method of ['POST', 'OPTIONS', 'GET', 'DELETE']) {
                 const response = await request(method === 'POST' ? rpc('ping') : undefined, {
                     method,
                     headers: { Origin: origin },
@@ -216,19 +217,45 @@ describe('Streamable HTTP MCP', () => {
         }
     });
 
-    it('negotiates all supported versions and falls back to 2025-03-26', async () => {
+    it('negotiates all supported versions and falls back to the latest supported version 2025-11-25', async () => {
         for (const version of ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05', '2099-01-01', undefined]) {
             const response = await request(rpc('initialize', { protocolVersion: version }, 'init'));
             assert.equal(response.status, 200);
             assert.match(response.headers.get('Content-Type'), /^application\/json/);
             assert.deepEqual(await response.json(), {
                 jsonrpc: '2.0', id: 'init', result: {
-                    protocolVersion: version && version !== '2099-01-01' ? version : '2025-03-26',
+                    protocolVersion: version && version !== '2099-01-01' ? version : '2025-11-25',
                     capabilities: { tools: { listChanged: false } },
                     serverInfo: { name: 'cloudflare-imgbed', version: '1.0.0' },
                 },
             });
         }
+    });
+
+    it('requires application/json Content-Type on POST requests', async () => {
+        for (const contentType of ['application/json', 'application/json; charset=utf-8', 'APPLICATION/JSON;charset=UTF-8']) {
+            const ok = await request(rpc('ping'), { headers: { 'Content-Type': contentType } });
+            assert.equal(ok.status, 200, `Expected 200 for Content-Type: ${contentType}`);
+        }
+        for (const contentType of ['text/plain', 'multipart/form-data', 'application/json-patch+json', '']) {
+            const bad = await request(rpc('ping'), { headers: { 'Content-Type': contentType } });
+            assert.equal(bad.status, 415, `Expected 415 for Content-Type: ${contentType}`);
+            const body = await bad.json();
+            assert.equal(body.id, null);
+            assert.equal(body.error.code, -32600);
+        }
+        const noHeaderCtx = createContext(`${ORIGIN}/api/mcp`, {
+            env, method: 'POST', body: JSON.stringify(rpc('ping')),
+        });
+        noHeaderCtx.data = {};
+        const missingContentType = await onRequest(noHeaderCtx);
+        assert.equal(missingContentType.status, 415);
+
+        const oversized = await request(rpc('ping'), {
+            headers: { 'Content-Length': String(MAX_REQUEST_BODY_BYTES + 1) },
+        });
+        assert.equal(oversized.status, 413);
+        assert.equal((await oversized.json()).error.code, -32600);
     });
 
     it('returns empty 202 responses for notifications and JSON-RPC responses', async () => {
@@ -283,6 +310,51 @@ describe('Streamable HTTP MCP', () => {
         assert.equal(await db.getWithMetadata('external.png'), null);
     });
 
+    it('enforces a batch size cap and caches auth checks across a single HTTP request', async () => {
+        const atLimit = Array.from({ length: MAX_BATCH_SIZE }, (_, i) => rpc('ping', undefined, i));
+        const ok = await request(atLimit);
+        assert.equal(ok.status, 200);
+        assert.equal((await ok.json()).length, MAX_BATCH_SIZE);
+
+        const overLimit = [
+            ...atLimit,
+            rpc('tools/call', { name: 'upload_file', arguments: EXTERNAL_UPLOAD }, 'extra'),
+        ];
+        const rejected = await request(overLimit);
+        assert.equal(rejected.status, 400);
+        const rejectedBody = await rejected.json();
+        assert.equal(rejectedBody.id, null);
+        assert.equal(rejectedBody.error.code, -32600);
+        assert.equal(await db.getWithMetadata('external.png'), null);
+
+        const authCalls = [];
+        let activeCalls = 0;
+        let maxConcurrency = 0;
+        const trackingAuth = async options => {
+            authCalls.push(`${options.authScope}:${options.requiredPermission ?? ''}`);
+            activeCalls += 1;
+            maxConcurrency = Math.max(maxConcurrency, activeCalls);
+            await Promise.resolve();
+            activeCalls -= 1;
+            return { authorized: true, authType: 'admin' };
+        };
+        const tools = createMcpTools({
+            handlers: {
+                async listFiles() { return Response.json({ files: [], totalCount: 0 }); },
+            },
+        });
+        const handler = ctx => handleMcpRequest(ctx, tools, trackingAuth);
+        const batchResponse = await request([
+            rpc('tools/list', {}, 1),
+            rpc('tools/list', {}, 2),
+            rpc('tools/call', { name: 'list_files', arguments: {} }, 3),
+            rpc('tools/call', { name: 'list_files', arguments: {} }, 4),
+        ], { handler });
+        assert.equal(batchResponse.status, 200);
+        assert.equal(new Set(authCalls).size, authCalls.length);
+        assert.ok(maxConcurrency > 1, `Expected concurrent auth checks in tools/list, saw max concurrency ${maxConcurrency}`);
+    });
+
     it('reports malformed JSON, invalid requests, unknown methods and invalid tool parameters', async () => {
         const malformed = await request('{', { raw: true });
         assert.equal(malformed.status, 400);
@@ -333,7 +405,7 @@ describe('Streamable HTTP MCP', () => {
         env.AUTH_CODE = 'user-code';
         assert.deepEqual(await listTools(), TOOL_NAMES.filter(name => name !== 'upload_file').sort());
         assert.equal((await run('list_files')).totalCount, 1);
-        toolError(await call('upload_file', EXTERNAL_UPLOAD), /^HTTP 401: Unauthorized/);
+        toolError(await call('upload_file', EXTERNAL_UPLOAD), /^Unauthorized:/);
     });
 
     it('filters tools/list by API token permissions and sessions while enforcing permissions on call', async () => {
@@ -384,6 +456,12 @@ describe('Streamable HTTP MCP', () => {
         const userSession = await createSession(env, 'user');
         assert.deepEqual(await listTools({ headers: { Cookie: `admin_session=${adminSession.token}` } }), [...TOOL_NAMES].sort());
         assert.deepEqual(await listTools({ headers: { Cookie: `user_session=${userSession.token}` } }), ['upload_file', ...DUAL_TOOLS].sort());
+
+        const rawListToken = { headers: { Authorization: 'list-token' } };
+        assert.deepEqual(await listTools(rawListToken), ['list_files', 'get_file_info', ...DUAL_TOOLS].sort());
+        await run('list_files', {}, rawListToken);
+        toolError(await call('upload_file', EXTERNAL_UPLOAD, rawListToken), /^Unauthorized:/);
+        toolError(await call('delete_file', { fileId }, rawListToken), /^Unauthorized:/);
     });
 
     it('preserves authCode sources and priority while hiding and denying all management tools', async () => {
@@ -413,19 +491,37 @@ describe('Streamable HTTP MCP', () => {
         toolError(await call('get_directory_tree', {}, options), /^HTTP 403:.*Directory suggestions disabled/);
     });
 
-    it('fails closed when admin authentication storage is unavailable', async () => {
-        env.img_url = {
-            ...env.img_url,
-            async get() { throw new Error('storage down'); },
-            async getWithMetadata() { throw new Error('storage down'); },
-        };
-        const list = await request(rpc('tools/list'));
-        assert.equal(list.status, 200);
-        const listBody = await list.json();
-        assert.equal(listBody.error.code, -32603);
-        assert.equal(listBody.result, undefined);
+    it('fails closed with 503 when authentication storage is unavailable', async () => {
+        for (const withAuth of [false, true]) {
+            if (withAuth) configureAuth();
+            env.img_url = {
+                ...env.img_url,
+                async get() { throw new Error('storage down'); },
+                async getWithMetadata() { throw new Error('storage down'); },
+            };
+            for (const payload of [
+                rpc('ping'),
+                rpc('tools/list'),
+                rpc('tools/call', { name: 'list_files', arguments: {} }),
+                rpc('tools/call', { name: 'upload_file', arguments: EXTERNAL_UPLOAD }),
+                rpc('tools/call', { name: 'list_channels', arguments: {} }),
+                rpc('tools/call', { name: 'get_directory_tree', arguments: {} }),
+            ]) {
+                const response = await request(payload);
+                assert.equal(response.status, 503, `Expected 503 (withAuth=${withAuth}) for ${payload.method}`);
+                const body = await response.json();
+                assert.equal(body.error.code, -32603);
+                assert.equal(body.result, undefined);
+            }
 
-        toolError(await call('list_files'), /^Authentication service unavailable$/);
+            const directTools = createMcpTools();
+            const directContext = createContext(`${ORIGIN}/api/mcp`, { method: 'POST', env });
+            toolError(await directTools.list_files.call(directContext, {}), /^Authentication service unavailable$/);
+            toolError(await directTools.upload_file.call(directContext, EXTERNAL_UPLOAD), /^Authentication service unavailable$/);
+            toolError(await directTools.list_channels.call(directContext, {}), /^Authentication service unavailable$/);
+            toolError(await directTools.get_directory_tree.call(directContext, {}), /^Authentication service unavailable$/);
+            toolError(await directTools.get_random_file.call(directContext, {}), /^Authentication service unavailable$/);
+        }
     });
 
     it('forwards only client and authentication headers and preserves the context on the child request', async () => {
@@ -501,6 +597,78 @@ describe('Streamable HTTP MCP', () => {
         assert.equal(objects.has('external.png'), false);
     });
 
+    it('authenticates upload_file before decoding, enforces size and enum validation, and respects blocked IPs', async () => {
+        configureAuth();
+        await putConfig('security', { apiTokens: { tokens: {
+            listOnly: { token: 'list-only-token', permissions: ['list'] },
+            uploadOnly: { token: 'upload-only-token', permissions: ['upload'] },
+        } } });
+
+        // Unauthorized callers fail on auth before argument validation or base64 decoding.
+        const listAuth = { headers: { Authorization: 'Bearer list-only-token' } };
+        toolError(await call('upload_file', {}, listAuth), /^Unauthorized:/);
+        toolError(await call('upload_file', { fileName: 'bad.png', contentBase64: '!!!invalid!!!' }, listAuth), /^Unauthorized:/);
+
+        // Injected authenticate is enforced for USER_ACCESS tools before handler execution.
+        let handlerCalled = false;
+        let seenAuth = null;
+        const injectedTools = createMcpTools({
+            authenticate: async opts => {
+                seenAuth = opts;
+                return { authorized: false, authType: null };
+            },
+            handlers: {
+                async upload() { handlerCalled = true; return Response.json({ src: '/file/x.png' }); },
+            },
+        });
+        const directCtx = createContext(`${ORIGIN}/api/mcp?authCode=user-code`, { method: 'POST', env });
+        toolError(await injectedTools.upload_file.call(directCtx, { fileName: 'x.png', contentBase64: 'eA==' }), /^Unauthorized:/);
+        assert.equal(handlerCalled, false);
+        assert.equal(seenAuth.authScope, 'user');
+        assert.equal(seenAuth.requiredPermission, 'upload');
+        assert.equal(seenAuth.url.searchParams.get('authCode'), 'user-code');
+        assert.equal(seenAuth.throwOnError, true);
+
+        const uploadAuth = { headers: { Authorization: 'Bearer upload-only-token' } };
+        // Invalid enum values are rejected instead of falling back silently.
+        toolError(await call('upload_file', {
+            fileName: 'bad.png', contentBase64: 'eA==', uploadChannel: 'r2',
+        }, uploadAuth), /uploadChannel/);
+        toolError(await call('upload_file', {
+            fileName: 'bad.png', contentBase64: 'eA==', uploadChannel: 'cfr2', returnFormat: 'xml',
+        }, uploadAuth), /returnFormat/);
+        toolError(await call('upload_file', {
+            fileName: 'bad.png', contentBase64: '!!!not-base64!!!', uploadChannel: 'cfr2',
+        }, uploadAuth), /base64/i);
+        toolError(await call('upload_file', {
+            fileName: 'bad.png', contentBase64: 'eA==', mimeType: 123, uploadChannel: 'cfr2',
+        }, uploadAuth), /mimeType must be a string/);
+
+        // Oversized contentBase64 and oversized data-URL prefixes are rejected before decoding/handler execution.
+        let oversizedHandlerCalled = false;
+        const sizeTools = createMcpTools({
+            authenticate: async () => ({ authorized: true, authType: 'user' }),
+            handlers: {
+                async upload() { oversizedHandlerCalled = true; return Response.json({ src: '/file/big.bin' }); },
+            },
+        });
+        const oversizedBase64 = 'A'.repeat(Math.ceil(MAX_UPLOAD_BYTES / 3) * 4 + 4);
+        toolError(await sizeTools.upload_file.call(directCtx, {
+            fileName: 'big.bin', contentBase64: oversizedBase64, uploadChannel: 'cfr2',
+        }), /exceeds maximum/i);
+        const oversizedDataUrlPrefix = `data:${'a'.repeat(300)};base64,eA==`;
+        toolError(await sizeTools.upload_file.call(directCtx, {
+            fileName: 'big-prefix.bin', contentBase64: oversizedDataUrlPrefix, uploadChannel: 'cfr2',
+        }), /base64/i);
+        assert.equal(oversizedHandlerCalled, false);
+
+        // Blocked upload IP is rejected by the upload route.
+        await db.put('manage@blockipList', '192.0.2.99');
+        toolError(await call('upload_file', EXTERNAL_UPLOAD, {
+            headers: { Authorization: 'Bearer upload-only-token', 'CF-Connecting-IP': '192.0.2.99' },
+        }), /^HTTP 403:.*IP is blocked/);
+    });
+
     it('lists filtered files and returns redacted file details with 404 for expired or missing files', async () => {
         const record = photo('album/秋/scene%.png', { Tags: ['travel'], TgBotToken: 'legacy-secret', ExpiryCleanupRetryAt: 1 });
         await seed(record, photo('album/archived%.png', { Tags: ['travel', 'archived'] }),
@@ -541,6 +709,28 @@ describe('Streamable HTTP MCP', () => {
         assert.deepEqual([...objects], [[moved.newFileId, Uint8Array.of(1, 2, 3)]]);
     });
 
+    it('requires an explicit string dist on move_file and allows empty string for root', async () => {
+        const file = photo('album/nested/stay.png');
+        await seed(file);
+
+        for (const badArgs of [
+            { fileId: file.id },
+            { fileId: file.id, dist: null },
+            { fileId: file.id, dist: 123 },
+            { fileId: file.id, dist: { dir: 'archive' } },
+            { fileId: file.id, destination: 'archive' },
+        ]) {
+            toolError(await call('move_file', badArgs), /dist is required and must be a string/);
+            assert.ok(await db.getWithMetadata(file.id), 'file must remain in place when dist is invalid');
+            assert.equal(await db.getWithMetadata('stay.png'), null);
+        }
+
+        const toRoot = await run('move_file', { fileId: file.id, dist: '' });
+        assert.equal(toRoot.newFileId, 'stay.png');
+        assert.equal(await db.getWithMetadata(file.id), null);
+        assert.ok(await db.getWithMetadata('stay.png'));
+    });
+
     it('gets, sets, adds, removes and autocompletes tags on a nested file', async () => {
         const fileId = 'album/秋/图%.png';
         await seed(photo(fileId));
@@ -566,12 +756,59 @@ describe('Streamable HTTP MCP', () => {
         assert.deepEqual((await run('list_files', { dir: 'album', recursive: true })).files.map(({ name }) => name), [keep]);
     });
 
-    it('keeps settings records outside file tool operations', async () => {
+    it('normalizes and validates fileIds consistently with isFileId across all file tools', async () => {
+        const record = photo('album/photo.png');
+        await seed(record);
+
+        // Leading/duplicate slashes work consistently in get_file_info and route-based tools.
+        const info = await run('get_file_info', { fileId: '/album//photo.png' });
+        assert.equal(info.name, record.id);
+        const updated = await run('update_file_metadata', { fileId: '/album/photo.png', fileName: 'norm.png' });
+        assert.equal(updated.metadata.FileName, 'norm.png');
+
         await putConfig('others', {});
         const key = 'manage@sysConfig@others';
-        toolError(await call('delete_file', { fileId: key }), /Invalid file ID/);
-        toolError(await call('delete_files', { fileIds: [` /${key} `] }), /Invalid file ID/);
+        for (const badId of [
+            key, ` /${key} `, '../escape.png', 'album/../escape.png', './dot.png',
+            'album\\win.png', 'album/ctrl\u0000.png', 'album/nl\n.png',
+            'album/a,b.png', 'album,..,target.png',
+        ]) {
+            toolError(await call('get_file_info', { fileId: badId }), /Invalid file ID/);
+            toolError(await call('delete_file', { fileId: badId }), /Invalid file ID/);
+            toolError(await call('delete_files', { fileIds: [badId] }), /Invalid file ID/);
+            toolError(await call('move_file', { fileId: badId, dist: 'archive' }), /Invalid file ID/);
+            toolError(await call('rename_file', { fileId: badId, newFileId: 'album/ok.png' }), /Invalid file ID/);
+            toolError(await call('rename_file', { fileId: record.id, newFileId: badId }), /Invalid file ID/);
+            toolError(await call('update_file_metadata', { fileId: badId, fileName: 'x.png' }), /Invalid file ID/);
+            toolError(await call('get_file_tags', { fileId: badId }), /Invalid file ID/);
+            toolError(await call('update_file_tags', { fileId: badId, tags: ['t'] }), /Invalid file ID/);
+        }
+        toolError(await call('rename_file', { fileId: record.id, newFileId: 'album/ctrl%00.png' }), /Invalid file ID/);
         assert.equal(await db.get(key), '{}');
+        assert.ok(await db.getWithMetadata(record.id));
+    });
+
+    it('sanitizes unexpected internal handler errors and HTTP 5xx responses while preserving input validation errors', async () => {
+        const tools = createMcpTools({
+            authenticate: async () => ({ authorized: true, authType: 'admin' }),
+            handlers: {
+                async getQuota() {
+                    throw new Error('SQLITE_ERROR: unable to open /var/lib/internal.db');
+                },
+                async listTags() {
+                    return new Response(JSON.stringify({ error: 'D1_ERROR: /var/lib/secret.sqlite' }), { status: 500 });
+                },
+            },
+        });
+        const directContext = createContext(`${ORIGIN}/api/mcp`, { method: 'POST', env });
+        const internal = await tools.get_quota.call(directContext, {});
+        toolError(internal, /^Internal tool error\.$/);
+        assert.equal(internal.content[0].text.includes('SQLITE_ERROR'), false);
+        assert.equal(internal.content[0].text.includes('/var/lib/internal.db'), false);
+
+        const upstream500 = await tools.list_tags.call(directContext, {});
+        toolError(upstream500, /^Internal tool error\.$/);
+        assert.equal(upstream500.content[0].text.includes('D1_ERROR'), false);
     });
 
     it('lists enabled or all channels, gets the directory tree and reads index quota', async () => {

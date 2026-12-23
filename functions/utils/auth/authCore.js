@@ -88,6 +88,7 @@ async function checkUser({ env, request, url, authCodeConfigured, userAuthCode }
  * @param {URL} [options.url] - 请求URL（authCode 提取需要）
  * @param {string|null} [options.requiredPermission] - API Token 所需权限
  * @param {'admin'|'user'|'either'} [options.authScope='either'] - 认证范围
+ * @param {boolean} [options.throwOnError] - 安全配置读取失败时是否抛出异常（默认仅 admin 为 true）
  * @returns {Promise<{authorized: boolean, authType: 'admin'|'user'|null}>}
  */
 export async function authenticate({
@@ -96,10 +97,11 @@ export async function authenticate({
     url = null,
     requiredPermission = null,
     authScope = AUTH_SCOPE.EITHER,
+    throwOnError = authScope === AUTH_SCOPE.ADMIN,
 }) {
     // 读取安全配置
-    // 管理端必须能确认站点的认证设置，读取失败时不能按未设置密码处理。
-    const securityConfig = await fetchSecurityConfig(env, { throwOnError: authScope === AUTH_SCOPE.ADMIN });
+    // 管理端（或显式要求 fail-closed 的调用方）必须能确认站点的认证设置，读取失败时不能按未设置密码处理。
+    const securityConfig = await fetchSecurityConfig(env, { throwOnError });
     const adminUsername = securityConfig.auth.admin.adminUsername;
     const adminPassword = securityConfig.auth.admin.adminPassword;
     const userAuthCode = securityConfig.auth.user.authCode;
