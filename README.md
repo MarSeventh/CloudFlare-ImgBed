@@ -41,37 +41,30 @@ The layered architecture separates business logic from runtime environments and 
 
 <table width="100%">
   <tr>
-    <td align="center" width="16%"><strong><a href="https://www.cloudflare.com/">Cloudflare</a></strong></td>
     <td align="center" width="22%"><a href="https://www.cloudflare.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/cloudflare-logo-dark.png"><img src="readme/partners/cloudflare-logo.png" alt="Cloudflare logo" width="124" align="absmiddle"></picture></a></td>
     <td>Selected for Project Alexandria, receiving advanced CDN acceleration and security protection.</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://openai.com/">OpenAI</a></strong></td>
     <td align="center" width="22%"><a href="https://openai.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/openai-logo-dark.png"><img src="readme/partners/openai-logo.png" alt="OpenAI logo" width="124" align="absmiddle"></picture></a></td>
     <td>Selected for the Codex for Open Source program, with access to advanced AI models and code security auditing tools.</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://qoder.com/">Qoder</a></strong></td>
     <td align="center" width="22%"><a href="https://qoder.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/qoder-logo-dark.svg"><img src="readme/partners/qoder-logo.svg" alt="Qoder logo" width="124" align="absmiddle"></picture></a></td>
     <td>Selected for the Qoder Developer Pass program, with access to advanced AI models and credits for AI-assisted coding.</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://edgeone.ai/?from=github">EdgeOne</a></strong></td>
     <td align="center" width="22%"><a href="https://edgeone.ai/?from=github"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/edgeone-logo-dark.png"><img src="readme/partners/edgeone-logo.png" alt="EdgeOne logo" width="124" align="absmiddle"></picture></a></td>
     <td>Selected for the developer partnership program, receiving advanced CDN acceleration and security protection.</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://www.hncloud.com/activity/activity_2026summer.html?k=MarSeventh">Hncloud</a></strong></td>
     <td align="center" width="22%"><a href="https://www.hncloud.com/activity/activity_2026summer.html?k=MarSeventh"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/hncloud-logo-dark.png"><img src="readme/partners/hncloud-logo.png" alt="HuaNa Cloud logo" width="124" align="absmiddle"></picture></a></td>
     <td>Provides stable and high-quality cloud computing resources. Sign up via our link for exclusive discounts!</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://www.svyun.com/recommend/AELZ0UeMz8K11Zg7pEXC">Svyun</a></strong></td>
     <td align="center" width="22%"><a href="https://www.svyun.com/recommend/AELZ0UeMz8K11Zg7pEXC"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/svyun-logo-dark.png"><img src="readme/partners/svyun-logo.png" alt="SuWei Cloud logo" width="124" align="absmiddle"></picture></a></td>
     <td>Provides stable and high-quality cloud computing resources. Sign up via our link for exclusive discounts!</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://linux.do/t/topic/2578561">Linux DO</a></strong></td>
     <td align="center" width="22%"><a href="https://linux.do/t/topic/2578561"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/linuxdo-logo.png"><img src="readme/partners/linuxdo-logo-light.png" alt="Linux DO logo" width="124" align="absmiddle"></picture></a></td>
     <td>Provides community support.</td>
   </tr>
