@@ -166,7 +166,7 @@ describe('upload', () => {
         const tail = await loadFunction('functions/upload/uploadTools.js', {
             purgeRandomFileListCache: async () => {}, purgePublicFileListCache: async () => {}, purgeCFCache: async () => {},
             addFileToIndex: async () => ({ success: true }),
-            autoTagUploadedFile: async () => { started = true; await gate; finished = true; },
+            analyzeUploadedImage: async () => { started = true; await gate; finished = true; },
         });
         const route = await loadFunction('functions/upload/index.js', { ...mocks, endUpload: tail.endUpload });
         const form = new FormData();

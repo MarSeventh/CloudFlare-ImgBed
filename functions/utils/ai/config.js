@@ -1,9 +1,9 @@
 import { getDatabase } from '../databaseAdapter.js';
 import { APIError } from '../apiResponse.js';
-import { DEFAULT_TAG_PROMPT, TAG_PROMPT_ID } from './capabilities.js';
+import { capabilities, DEFAULT_TAG_PROMPT, DEFAULT_DESCRIPTION_LENGTH, MAX_DESCRIPTION_LENGTH } from './capabilities.js';
 
 export const AI_CONFIG_KEY = 'manage@sysConfig@ai';
-const AI_LIMITS = { providers: 16, models: 256, maxOutputTokens: 8192 };
+const AI_LIMITS = { providers: 16, models: 256, maxOutputTokens: 8192, descriptionLength: { min: 10, max: MAX_DESCRIPTION_LENGTH } };
 const DEFAULT_OUTPUT = { maxOutputTokens: AI_LIMITS.maxOutputTokens, structuredOutput: 'none' };
 const encoder = new TextEncoder();
 const fail = message => { throw new APIError('INVALID_CONFIG', message); };
@@ -18,7 +18,11 @@ export function defaultAIConfig() {
     return {
         schemaVersion: 1, revision: 0, enabled: false,
         providers: [], models: [], defaultModelId: '', promptOverrides: {},
-        capabilities: { 'image.tags': { enabled: true, autoTagOnUpload: false, modelId: '', promptId: TAG_PROMPT_ID, language: 'zh-CN', maxTags: 6, preferredTags: [] } },
+        capabilities: {
+            'image.tags': { enabled: true, autoTagOnUpload: false, modelId: '', promptId: capabilities['image.tags'].promptId, language: 'zh-CN', maxTags: 6, preferredTags: [] },
+            'image.description': { enabled: false, autoDescribeOnUpload: false, maxLength: DEFAULT_DESCRIPTION_LENGTH, modelId: '', promptId: capabilities['image.description'].promptId, language: 'zh-CN' },
+            'image.ocr': { enabled: false, modelId: '', promptId: capabilities['image.ocr'].promptId }
+        },
         execution: { ...DEFAULT_OUTPUT, requestDeadlineMs: 25000, providerTimeoutMs: 20000, maxBatchSize: 3, concurrency: 2 }
     };
 }
@@ -73,20 +77,37 @@ export function normalizeAIConfig(input, env = {}) {
             fail('Choose a default model from an enabled provider.');
         }
     }
-    const options = input.capabilities?.['image.tags'] || {};
-    const modelId = text(options.modelId ?? '', 64);
-    if (modelId && !config.models.some(model => model.id === modelId)) fail('Tagging refers to a missing model.');
-    if (!['zh-CN', 'en'].includes(options.language ?? 'zh-CN')) fail('Unsupported tag language.');
+    for (const [key, options] of Object.entries(config.capabilities)) {
+        const submitted = input.capabilities?.[key] ?? {};
+        options.enabled = (submitted.enabled ?? options.enabled) === true;
+        options.modelId = text(submitted.modelId ?? '', 64);
+        if (options.modelId && !config.models.some(model => model.id === options.modelId)) fail('Feature refers to a missing model.');
+        if (config.enabled && options.enabled) {
+            const model = config.models.find(model => model.id === capabilityModelId(config, key));
+            if (!model?.vision || !config.providers.find(item => item.id === model.providerId)?.enabled) fail('Choose an enabled vision model.');
+        }
+        if ('language' in options) {
+            options.language = submitted.language ?? options.language;
+            if (!['zh-CN', 'en'].includes(options.language)) fail('Unsupported output language.');
+        }
+        const override = input.promptOverrides?.[options.promptId];
+        if (override) {
+            const template = text(override.template, 8000);
+            if (!template) fail('Prompt cannot be empty.');
+            config.promptOverrides[options.promptId] = { template };
+        }
+    }
+    const options = input.capabilities?.['image.tags'] ?? {};
     const preferredTags = options.preferredTags ?? [];
     if (!Array.isArray(preferredTags) || preferredTags.length > 100 || preferredTags.some(tag => typeof tag !== 'string' || Array.from(tag).length > 24)) fail('Invalid preferred tags.');
-    config.capabilities['image.tags'] = { enabled: options.enabled !== false, autoTagOnUpload: options.autoTagOnUpload === true, modelId, promptId: TAG_PROMPT_ID,
-        language: options.language ?? 'zh-CN', maxTags: integer(options.maxTags, 1, 10, 6), preferredTags: preferredTags.map(tag => tag.trim()).filter(Boolean) };
-    const override = input.promptOverrides?.[TAG_PROMPT_ID];
-    if (override) {
-        const template = text(override.template, 8000);
-        if (!template) fail('Prompt cannot be empty.');
-        config.promptOverrides[TAG_PROMPT_ID] = { template };
-    }
+    const tags = config.capabilities['image.tags'];
+    tags.autoTagOnUpload = options.autoTagOnUpload === true;
+    tags.maxTags = integer(options.maxTags, 1, 10, 6);
+    tags.preferredTags = preferredTags.map(tag => tag.trim()).filter(Boolean);
+    const description = config.capabilities['image.description'];
+    const submittedDescription = input.capabilities?.['image.description'];
+    description.autoDescribeOnUpload = submittedDescription?.autoDescribeOnUpload === true;
+    description.maxLength = integer(submittedDescription?.maxLength, AI_LIMITS.descriptionLength.min, AI_LIMITS.descriptionLength.max, description.maxLength);
     const execution = input.execution ?? {};
     const structuredOutput = execution.structuredOutput ?? DEFAULT_OUTPUT.structuredOutput;
     if (!['none', 'json'].includes(structuredOutput)) fail('Invalid structured output mode.');
@@ -97,11 +118,6 @@ export function normalizeAIConfig(input, env = {}) {
         providerTimeoutMs: integer(execution.providerTimeoutMs, 1000, 20000, 20000),
         maxBatchSize: integer(execution.maxBatchSize, 1, 3, 3), concurrency: integer(execution.concurrency, 1, 2, 2)
     };
-    if (config.enabled && options.enabled !== false) {
-        const selectedId = capabilityModelId(config, 'image.tags');
-        const model = config.models.find(item => item.id === selectedId);
-        if (!model?.vision || !config.providers.find(item => item.id === model.providerId)?.enabled) fail('Choose an enabled vision model for tagging.');
-    }
     return config;
 }
 
@@ -111,6 +127,7 @@ export async function getAIConfig(env) {
     try {
         const config = JSON.parse(value);
         config.defaultModelId ??= '';
+        config.capabilities = { ...defaultAIConfig().capabilities, ...config.capabilities };
         config.execution = { ...DEFAULT_OUTPUT, ...config.execution };
         return config;
     }
@@ -130,7 +147,11 @@ export function publicAIConfig(config, env) {
             const maskedKey = configured ? provider.credential.maskedKey || '******' : '';
             return { ...publicProvider, credential: { source: 'stored', configured, maskedKey } };
         }),
-        defaults: { tagPrompt: DEFAULT_TAG_PROMPT }, canStoreCredentials: typeof env.AI_CONFIG_SECRET === 'string' && env.AI_CONFIG_SECRET.length >= 32
+        defaults: {
+            tagPrompt: DEFAULT_TAG_PROMPT,
+            prompts: Object.fromEntries(Object.values(capabilities).map(item => [item.promptId, item.defaultPrompt]))
+        },
+        canStoreCredentials: typeof env.AI_CONFIG_SECRET === 'string' && env.AI_CONFIG_SECRET.length >= 32
     };
 }
 
@@ -166,8 +187,8 @@ export async function prepareAIConfig(input, old, env, temporary = false) {
         }
     }
     const selectedIds = new Set([config.defaultModelId]);
-    if (config.enabled && config.capabilities['image.tags'].enabled) {
-        selectedIds.add(capabilityModelId(config, 'image.tags'));
+    for (const [key, options] of Object.entries(config.capabilities)) {
+        if (config.enabled && options.enabled) selectedIds.add(capabilityModelId(config, key));
     }
     for (const model of config.models) {
         if (!selectedIds.has(model.id)) continue;

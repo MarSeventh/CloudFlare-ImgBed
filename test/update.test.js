@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { loadFunction } from './helpers/loadFunction.js';
+import { defaultAIConfig } from '../functions/utils/ai/config.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
 
 describe('update files', () => {
     let fixture, metadata, rename, move;
+    const updates = loadFunction('functions/utils/metadata/fileUpdates.js');
     const original = {
         Channel: 'CloudflareR2', FileName: 'original.png', FileType: 'image/png',
         FileSizeBytes: 12, TimeStamp: 123, Directory: 'album/', Tags: ['keep'],
@@ -12,7 +14,8 @@ describe('update files', () => {
 
     beforeEach(async () => {
         fixture = await managementFixture();
-        metadata = await loadFunction('functions/api/manage/metadata/[[path]].js', fixture.mocks);
+        const { fileIdentity, exceedsKVLimit } = await updates;
+        metadata = await loadFunction('functions/api/manage/metadata/[[path]].js', { ...fixture.mocks, fileIdentity, exceedsKVLimit, getAIConfig: defaultAIConfig });
         rename = await loadFunction('functions/api/manage/rename/[[path]].js', fixture.mocks);
         move = await loadFunction('functions/api/manage/move/[[path]].js', fixture.mocks);
         await fixture.seed([{ id: 'album/photo.png', metadata: original }]);
@@ -38,6 +41,21 @@ describe('update files', () => {
         const index = await fixture.readFiles(ctx);
         assert.equal(index.success, true);
         assert.deepEqual(index.files, [{ id: 'album/photo.png', metadata: expected }]);
+    });
+
+    it('saves and clears descriptions and rejects stale results and oversize KV writes', async () => {
+        const save = body => metadata.onRequest(context('metadata', { method: 'PATCH', body }));
+        const { fileIdentity } = await updates;
+        const sourceIdentity = await fileIdentity(original);
+        const response = await save({ Description: ' A cat. ', sourceIdentity });
+        assert.deepEqual((await response.json()).metadata, { ...original, Description: 'A cat.' });
+        assert.equal((await save({ Description: 'test', sourceIdentity: 'stale' })).status, 409);
+        assert.equal((await save({ Description: 'x'.repeat(51) })).status, 400);
+        assert.deepEqual((await (await save({ Description: '' })).json()).metadata, original);
+        const large = context('metadata', { method: 'PATCH', body: { FileName: 'x'.repeat(970), Description: 'test' } });
+        large.env.img_url = {};
+        assert.equal((await metadata.onRequest(large)).status, 413);
+        assert.deepEqual((await fixture.db.getWithMetadata('album/photo.png')).metadata, original);
     });
 
     it('removes historical credentials from persisted metadata, response and index when editing', async () => {

@@ -7,7 +7,7 @@ import { png } from './helpers/files.js';
 import { defaultAIConfig, normalizeAIConfig, prepareAIConfig } from '../functions/utils/ai/config.js';
 import { createAIContext } from '../functions/utils/ai/index.js';
 
-describe('AI tagging', () => {
+describe('Image analysis', () => {
     let db, mocks;
 
     beforeEach(() => {
@@ -56,9 +56,57 @@ describe('AI tagging', () => {
         ]);
     });
 
+    it('uses the requested output fields across protocols and keeps valid partial results', async () => {
+        for (const protocol of ['openai-compatible', 'openai-responses', 'anthropic']) {
+            const input = defaultAIConfig();
+            input.enabled = true;
+            input.defaultModelId = 'vision';
+            input.providers = [{ id: 'provider', name: 'Test', protocol, baseUrl: 'https://example.org/v1', apiKey: 'test' }];
+            input.models = [{ id: 'vision', providerId: 'provider', model: 'test', vision: true }];
+            input.execution.structuredOutput = 'json';
+            input.capabilities['image.description'].enabled = true;
+            input.capabilities['image.description'].language = 'en';
+            input.capabilities['image.description'].maxLength = 12;
+            input.capabilities['image.ocr'].enabled = true;
+            const promptId = input.capabilities['image.description'].promptId;
+            input.promptOverrides[promptId] = { template: 'Describe in {language}.' };
+            const config = await prepareAIConfig(input, defaultAIConfig(), { AI_CONFIG_SECRET: 'x'.repeat(32) }, true);
+            let reply, body;
+            const fetcher = async (_, options) => {
+                body = JSON.parse(options.body);
+                const text = JSON.stringify(reply);
+                if (protocol === 'anthropic') return Response.json({ content: [{ type: 'text', text }] });
+                if (protocol === 'openai-responses') return Response.json({ output: [{ type: 'message', content: [{ type: 'output_text', text }] }] });
+                return Response.json({ choices: [{ message: { content: text } }] });
+            };
+            const ai = createAIContext({}, { config, fetcher });
+            const invoke = capability => ai.invoke({ capability, input: { image: 'data:image/png;base64,AA==' } });
+            reply = { tags: ['cat'], description: 'A cat.' };
+            const both = ['image.tags', 'image.description'];
+            assert.deepEqual((await invoke(both)).data, reply);
+            assert.match(JSON.stringify(body), /Describe in English/);
+            if (protocol === 'anthropic') assert.deepEqual(body.output_config.format.schema.required, ['tags', 'description']);
+            assert.match(JSON.stringify(body), /at most 12 characters/);
+            reply = { description: '🐈'.repeat(15) };
+            assert.equal((await invoke('image.description')).data.description, '🐈'.repeat(12));
+            reply = { tags: ['cat'], description: null };
+            assert.deepEqual((await invoke(both)).data, { tags: ['cat'] });
+            await assert.rejects(invoke('image.description'), { code: 'INVALID_RESPONSE' });
+            reply = { text: '# Hello\n\nTest' };
+            assert.deepEqual((await invoke('image.ocr')).data, reply);
+            if (protocol === 'anthropic') assert.deepEqual(body.output_config.format.schema.required, ['text']);
+            else assert.match(JSON.stringify(body), /"detail":"high"/);
+            reply = { text: '' };
+            assert.equal((await invoke('image.ocr')).data.text, '');
+            config.capabilities['image.ocr'].enabled = false;
+            await assert.rejects(invoke('image.ocr'), { code: 'AI_DISABLED' });
+        }
+    });
+
     it('normalizes AI preview MIME while retaining format, signature, and size checks', async () => {
         const calls = [];
-        const route = await loadFunction('functions/api/manage/ai/tags.js', {
+        const route = await loadFunction('functions/utils/ai/preview.js', {
+            isExpired: () => false,
             ...mocks,
             createAIContext: () => ({
                 getConfig: async () => ({ enabled: true, capabilities: { 'image.tags': { enabled: true } }, execution: { maxBatchSize: 5, concurrency: 1, requestDeadlineMs: 10000 } }),
@@ -78,7 +126,7 @@ describe('AI tagging', () => {
             const form = new FormData();
             form.set('items', JSON.stringify([{ fileId: 'photo.png' }]));
             form.set('image0', new File([bytes], 'preview.png', { type: preview }));
-            const response = await route.onRequest(context('https://test/api/manage/ai/tags', form));
+            const response = await route.handleImageRequest(context('https://test/api/manage/ai/tags', form), 'image.tags');
             const { results } = await response.json();
             assert.equal(results[0].error?.code ?? null, error);
         }
@@ -97,18 +145,19 @@ describe('AI tagging', () => {
 
     it('rejects stale automatic tag writes without changing metadata', async () => {
         await db.put('photo.png', '', { metadata: { FileName: 'photo.png', FileType: 'image/png', TimeStamp: 1, Tags: ['existing'] } });
-        const service = await loadFunction('functions/utils/tagService.js', {
+        const updates = await loadFunction('functions/utils/metadata/fileUpdates.js', {
             getDatabase: () => db,
             batchAddFilesToIndex: async () => ({ success: true }),
             cleanPersistedMetadata: value => value,
-            mergeTags: (oldTags, tags) => [...new Set([...oldTags, ...tags])],
-            validateTag: tag => typeof tag === 'string' && !!tag,
             purgePublicFileListCache: async () => {},
             purgeRandomFileListCache: async () => {},
             APIError: responses.APIError,
             errorResult: responses.errorResult,
         });
-        const identity = await service.fileIdentity((await db.getWithMetadata('photo.png')).metadata);
+        const service = await loadFunction('functions/utils/tagService.js', {
+            ...updates, APIError: responses.APIError, validateTag: tag => !!tag,
+        });
+        const identity = await updates.fileIdentity((await db.getWithMetadata('photo.png')).metadata);
         const changed = (await db.getWithMetadata('photo.png')).metadata;
         changed.TimeStamp = 2;
         await db.put('photo.png', '', { metadata: changed });

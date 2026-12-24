@@ -1,7 +1,7 @@
-function chatRequest({ model, prompt, image, execution }) {
+function chatRequest({ model, prompt, image, execution, detail }) {
     const content = image ? [
         { type: 'text', text: prompt },
-        { type: 'image_url', image_url: { url: image, detail: 'low' } }
+        { type: 'image_url', image_url: { url: image, detail } }
     ] : prompt;
     const body = {
         model,
@@ -12,9 +12,9 @@ function chatRequest({ model, prompt, image, execution }) {
     return body;
 }
 
-function responsesRequest({ model, prompt, image, execution }) {
+function responsesRequest({ model, prompt, image, execution, detail }) {
     const content = [{ type: 'input_text', text: prompt }];
-    if (image) content.push({ type: 'input_image', image_url: image, detail: 'low' });
+    if (image) content.push({ type: 'input_image', image_url: image, detail });
     const body = {
         model,
         input: [{ role: 'user', content }],
@@ -25,7 +25,7 @@ function responsesRequest({ model, prompt, image, execution }) {
     return body;
 }
 
-function anthropicRequest({ model, prompt, image, execution }) {
+function anthropicRequest({ model, prompt, image, execution, schema }) {
     const content = [];
     if (image) {
         const separator = image.indexOf(',');
@@ -43,12 +43,7 @@ function anthropicRequest({ model, prompt, image, execution }) {
     if (image && execution.structuredOutput === 'json') {
         body.output_config = { format: {
             type: 'json_schema',
-            schema: {
-                type: 'object',
-                properties: { tags: { type: 'array', items: { type: 'string' } } },
-                required: ['tags'],
-                additionalProperties: false
-            }
+            schema
         } };
     }
     return body;

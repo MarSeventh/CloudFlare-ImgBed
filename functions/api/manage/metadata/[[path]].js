@@ -1,3 +1,5 @@
+import { fileIdentity, exceedsKVLimit } from '../../../utils/metadata/fileUpdates.js';
+import { getAIConfig } from '../../../utils/ai/config.js';
 import { addFileToIndex } from '../../../utils/indexManager.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { buildFileMetadataForManagement } from '../../../utils/metadata/metadataView.js';
@@ -65,14 +67,19 @@ export async function onRequest(context) {
 
         // 验证请求体中包含可更新的字段
         const hasExpiresAt = !!body && Object.hasOwn(body, 'ExpiresAt');
-        if (!body || (typeof body.FileName !== 'string' && typeof body.FileType !== 'string' && !hasExpiresAt)) {
+        const hasDescription = !!body && Object.hasOwn(body, 'Description');
+        if (!body || (!hasDescription && typeof body.FileName !== 'string' && typeof body.FileType !== 'string' && !hasExpiresAt)) {
             return new Response(JSON.stringify({
                 success: false,
-                message: 'At least one of FileName, FileType or ExpiresAt is required.',
+                message: 'At least one of FileName, FileType, Description or ExpiresAt is required.',
             }), {
                 status: 400,
                 headers: { 'Content-Type': 'application/json', ...corsHeaders },
             });
+        }
+
+        if (hasDescription && typeof body.Description !== 'string') {
+            return Response.json({ success: false, message: 'Invalid image description.' }, { status: 400, headers: corsHeaders });
         }
 
         // ExpiresAt：毫秒时间戳设置到期时间，null 改回永久
@@ -122,6 +129,22 @@ export async function onRequest(context) {
         if (typeof body.FileType === 'string') {
             updatedMetadata.FileType = body.FileType;
         }
+        if (hasDescription) {
+            if (body.sourceIdentity && await fileIdentity(fileData.metadata) !== body.sourceIdentity) {
+                return Response.json({ success: false, error: { code: 'FILE_CHANGED' } }, { status: 409, headers: corsHeaders });
+            }
+            const description = body.Description.trim().replace(/\s+/g, ' ');
+            if (description) {
+                const config = await getAIConfig(env);
+                const maxLength = config.capabilities['image.description'].maxLength;
+                if (Array.from(description).length > maxLength) {
+                    return Response.json({ success: false, error: { code: 'DESCRIPTION_TOO_LONG' } }, { status: 400, headers: corsHeaders });
+                }
+                updatedMetadata.Description = description;
+            } else {
+                delete updatedMetadata.Description;
+            }
+        }
         if (hasExpiresAt) {
             if (body.ExpiresAt === null) {
                 delete updatedMetadata.ExpiresAt;
@@ -130,6 +153,9 @@ export async function onRequest(context) {
             }
         }
         const metadataToSave = cleanPersistedMetadata(updatedMetadata);
+        if (hasDescription && exceedsKVLimit(env, metadataToSave)) {
+            return Response.json({ success: false, error: { code: 'METADATA_TOO_LARGE' } }, { status: 413, headers: corsHeaders });
+        }
         const oldExpiresAt = getExpiresAt(fileData.metadata);
         const newExpiresAt = getExpiresAt(metadataToSave);
 
