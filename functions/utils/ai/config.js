@@ -19,7 +19,7 @@ export function defaultAIConfig() {
         schemaVersion: 1, revision: 0, enabled: false,
         providers: [], models: [], defaultModelId: '', promptOverrides: {},
         capabilities: {
-            'image.tags': { enabled: true, autoTagOnUpload: false, modelId: '', promptId: capabilities['image.tags'].promptId, language: 'zh-CN', maxTags: 6, preferredTags: [] },
+            'image.tags': { enabled: false, autoTagOnUpload: false, modelId: '', promptId: capabilities['image.tags'].promptId, language: 'zh-CN', maxTags: 6, preferredTags: [] },
             'image.description': { enabled: false, autoDescribeOnUpload: false, maxLength: DEFAULT_DESCRIPTION_LENGTH, modelId: '', promptId: capabilities['image.description'].promptId, language: 'zh-CN' },
             'image.ocr': { enabled: false, modelId: '', promptId: capabilities['image.ocr'].promptId }
         },
@@ -29,6 +29,13 @@ export function defaultAIConfig() {
 
 export function capabilityModelId(config, capability) {
     return config.capabilities[capability]?.modelId || config.defaultModelId;
+}
+
+export function getVisionProvider(config, capability) {
+    const modelId = capabilityModelId(config, capability);
+    const model = config.models.find(item => item.id === modelId);
+    if (!model?.vision) return;
+    return config.providers.find(item => item.id === model.providerId && item.enabled);
 }
 
 export function validateProviderURL(value, env = {}) {
@@ -82,9 +89,8 @@ export function normalizeAIConfig(input, env = {}) {
         options.enabled = (submitted.enabled ?? options.enabled) === true;
         options.modelId = text(submitted.modelId ?? '', 64);
         if (options.modelId && !config.models.some(model => model.id === options.modelId)) fail('Feature refers to a missing model.');
-        if (config.enabled && options.enabled) {
-            const model = config.models.find(model => model.id === capabilityModelId(config, key));
-            if (!model?.vision || !config.providers.find(item => item.id === model.providerId)?.enabled) fail('Choose an enabled vision model.');
+        if (config.enabled && options.enabled && !getVisionProvider(config, key)) {
+            fail('Choose an enabled vision model.');
         }
         if ('language' in options) {
             options.language = submitted.language ?? options.language;

@@ -1,4 +1,5 @@
 import { createAIContext } from './index.js';
+import { getVisionProvider } from './config.js';
 import { getDatabase } from '../databaseAdapter.js';
 import { APIError, json, readBoundedBody, errorResult, errorResponse } from '../apiResponse.js';
 import { validateFileId, fileIdentity } from '../metadata/fileUpdates.js';
@@ -14,7 +15,13 @@ export async function handleImageRequest(context, capability) {
         const maxImageBytes = capability === 'image.ocr' ? 1024 * 1024 : 256 * 1024;
         const maxBatchSize = capability === 'image.tags' ? config.execution.maxBatchSize : 1;
         if (context.request.method === 'GET') {
-            if (capability === 'image.tags') return json({ enabled: enabled(capability), maxBatchSize, maxImageBytes });
+            if (capability === 'image.tags') {
+                let disabledReason;
+                if (!config.enabled) disabledReason = 'AI_DISABLED';
+                else if (!config.capabilities[capability]?.enabled) disabledReason = 'TAGGING_DISABLED';
+                else if (!getVisionProvider(config, capability)?.credential?.encrypted) disabledReason = 'MODEL_UNAVAILABLE';
+                return json({ enabled: !disabledReason, disabledReason, maxBatchSize, maxImageBytes });
+            }
             return json({
                 description: enabled('image.description'),
                 ocr: enabled('image.ocr'),

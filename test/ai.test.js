@@ -4,7 +4,7 @@ import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import * as responses from '../functions/utils/apiResponse.js';
 import { createContext } from './helpers/context.js';
 import { png } from './helpers/files.js';
-import { defaultAIConfig, normalizeAIConfig, prepareAIConfig } from '../functions/utils/ai/config.js';
+import { defaultAIConfig, getVisionProvider, normalizeAIConfig, prepareAIConfig } from '../functions/utils/ai/config.js';
 import { createAIContext } from '../functions/utils/ai/index.js';
 
 describe('Image analysis', () => {
@@ -20,6 +20,7 @@ describe('Image analysis', () => {
     it('routes image tagging to the default model unless a vision model is explicitly selected', async () => {
         const input = defaultAIConfig();
         input.enabled = true;
+        input.capabilities['image.tags'].enabled = true;
         input.defaultModelId = 'first';
         input.providers = ['a', 'b'].map(id => ({
             id, name: id, protocol: 'openai-compatible', baseUrl: `https://${id}.example.org/v1`, apiKey: 'test-' + id
@@ -64,6 +65,7 @@ describe('Image analysis', () => {
             input.providers = [{ id: 'provider', name: 'Test', protocol, baseUrl: 'https://example.org/v1', apiKey: 'test' }];
             input.models = [{ id: 'vision', providerId: 'provider', model: 'test', vision: true }];
             input.execution.structuredOutput = 'json';
+            input.capabilities['image.tags'].enabled = true;
             input.capabilities['image.description'].enabled = true;
             input.capabilities['image.description'].language = 'en';
             input.capabilities['image.description'].maxLength = 12;
@@ -103,6 +105,45 @@ describe('Image analysis', () => {
         }
     });
 
+    it('reports why tagging is unavailable and respects the selected vision model', async () => {
+        const config = defaultAIConfig();
+        const route = await loadFunction('functions/utils/ai/preview.js', {
+            ...mocks, getVisionProvider,
+            createAIContext: () => createAIContext({}, { config })
+        });
+        async function checkStatus(disabledReason) {
+            const request = createContext('https://test/api/manage/ai/tags');
+            const response = await route.handleImageRequest(request, 'image.tags');
+            const status = await response.json();
+            assert.equal(status.enabled, !disabledReason);
+            assert.equal(status.disabledReason, disabledReason);
+        }
+
+        await checkStatus('AI_DISABLED');
+        config.enabled = true;
+        await checkStatus('TAGGING_DISABLED');
+        config.capabilities['image.tags'].enabled = true;
+        await checkStatus('MODEL_UNAVAILABLE');
+
+        const provider = { id: 'provider', enabled: true, credential: { encrypted: {} } };
+        config.providers = [provider];
+        config.models = [
+            { id: 'vision', providerId: provider.id, vision: true },
+            { id: 'text', providerId: provider.id, vision: false }
+        ];
+        config.defaultModelId = 'vision';
+        await checkStatus();
+        config.defaultModelId = 'text';
+        await checkStatus('MODEL_UNAVAILABLE');
+        config.capabilities['image.tags'].modelId = 'vision';
+        await checkStatus();
+        provider.enabled = false;
+        await checkStatus('MODEL_UNAVAILABLE');
+        provider.enabled = true;
+        delete provider.credential.encrypted;
+        await checkStatus('MODEL_UNAVAILABLE');
+    });
+
     it('normalizes AI preview MIME while retaining format, signature, and size checks', async () => {
         const calls = [];
         const route = await loadFunction('functions/utils/ai/preview.js', {
@@ -134,12 +175,19 @@ describe('Image analysis', () => {
         assert.equal(calls[0].input.image.startsWith('data:image/png;base64,'), true);
     });
 
-    it('keeps automatic upload tagging opt-in while preserving saved values', () => {
-        assert.equal(defaultAIConfig().capabilities['image.tags'].autoTagOnUpload, false);
+    it('keeps tagging and automatic upload tagging opt-in while preserving saved values', () => {
         const input = defaultAIConfig();
-        input.capabilities['image.tags'].autoTagOnUpload = true;
-        assert.equal(normalizeAIConfig(input).capabilities['image.tags'].autoTagOnUpload, true);
-        delete input.capabilities['image.tags'].autoTagOnUpload;
+        const tags = input.capabilities['image.tags'];
+        assert.equal(tags.enabled, false);
+        assert.equal(tags.autoTagOnUpload, false);
+
+        tags.enabled = true;
+        tags.autoTagOnUpload = true;
+        const saved = normalizeAIConfig(input).capabilities['image.tags'];
+        assert.equal(saved.enabled, true);
+        assert.equal(saved.autoTagOnUpload, true);
+
+        delete tags.autoTagOnUpload;
         assert.equal(normalizeAIConfig(input).capabilities['image.tags'].autoTagOnUpload, false);
     });
 
