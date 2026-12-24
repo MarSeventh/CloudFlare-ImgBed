@@ -17,10 +17,14 @@ const integer = (value, min, max, fallback) => {
 export function defaultAIConfig() {
     return {
         schemaVersion: 1, revision: 0, enabled: false,
-        providers: [], models: [], promptOverrides: {},
+        providers: [], models: [], defaultModelId: '', promptOverrides: {},
         capabilities: { 'image.tags': { enabled: true, autoTagOnUpload: false, modelId: '', promptId: TAG_PROMPT_ID, language: 'zh-CN', maxTags: 6, preferredTags: [] } },
         execution: { ...DEFAULT_OUTPUT, requestDeadlineMs: 25000, providerTimeoutMs: 20000, maxBatchSize: 3, concurrency: 2 }
     };
+}
+
+export function capabilityModelId(config, capability) {
+    return config.capabilities[capability]?.modelId || config.defaultModelId;
 }
 
 export function validateProviderURL(value, env = {}) {
@@ -62,6 +66,13 @@ export function normalizeAIConfig(input, env = {}) {
         if (!modelName) fail('Model name is required.');
         return { id: id(model.id), providerId: model.providerId, model: modelName, vision: model.vision === true };
     });
+    config.defaultModelId = text(input.defaultModelId ?? '', 64);
+    if (config.defaultModelId) {
+        const model = config.models.find(item => item.id === config.defaultModelId);
+        if (!model || !config.providers.some(item => item.id === model.providerId && item.enabled)) {
+            fail('Choose a default model from an enabled provider.');
+        }
+    }
     const options = input.capabilities?.['image.tags'] || {};
     const modelId = text(options.modelId ?? '', 64);
     if (modelId && !config.models.some(model => model.id === modelId)) fail('Tagging refers to a missing model.');
@@ -87,7 +98,8 @@ export function normalizeAIConfig(input, env = {}) {
         maxBatchSize: integer(execution.maxBatchSize, 1, 3, 3), concurrency: integer(execution.concurrency, 1, 2, 2)
     };
     if (config.enabled && options.enabled !== false) {
-        const model = config.models.find(item => item.id === modelId);
+        const selectedId = capabilityModelId(config, 'image.tags');
+        const model = config.models.find(item => item.id === selectedId);
         if (!model?.vision || !config.providers.find(item => item.id === model.providerId)?.enabled) fail('Choose an enabled vision model for tagging.');
     }
     return config;
@@ -98,6 +110,7 @@ export async function getAIConfig(env) {
     if (!value) return defaultAIConfig();
     try {
         const config = JSON.parse(value);
+        config.defaultModelId ??= '';
         config.execution = { ...DEFAULT_OUTPUT, ...config.execution };
         return config;
     }
@@ -152,10 +165,14 @@ export async function prepareAIConfig(input, old, env, temporary = false) {
             if (previous.maskedKey) provider.credential.maskedKey = previous.maskedKey;
         }
     }
-    if (config.enabled) {
-        const model = config.models.find(item => item.id === config.capabilities['image.tags'].modelId);
-        const provider = config.providers.find(item => item.id === model?.providerId);
-        if (config.capabilities['image.tags'].enabled && !provider?.credential.encrypted && !provider?.credential.temporaryKey) fail('The tagging provider has no API Key.');
+    const selectedIds = new Set([config.defaultModelId]);
+    if (config.enabled && config.capabilities['image.tags'].enabled) {
+        selectedIds.add(capabilityModelId(config, 'image.tags'));
+    }
+    for (const model of config.models) {
+        if (!selectedIds.has(model.id)) continue;
+        const { credential } = config.providers.find(item => item.id === model.providerId);
+        if (!credential.encrypted && !credential.temporaryKey) fail('The selected provider has no API Key.');
     }
     return config;
 }

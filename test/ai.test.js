@@ -4,7 +4,8 @@ import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import * as responses from '../functions/utils/apiResponse.js';
 import { createContext } from './helpers/context.js';
 import { png } from './helpers/files.js';
-import { defaultAIConfig, normalizeAIConfig } from '../functions/utils/ai/config.js';
+import { defaultAIConfig, normalizeAIConfig, prepareAIConfig } from '../functions/utils/ai/config.js';
+import { createAIContext } from '../functions/utils/ai/index.js';
 
 describe('AI tagging', () => {
     let db, mocks;
@@ -15,6 +16,45 @@ describe('AI tagging', () => {
     });
 
     function context(url, body) { return createContext(url, { method: 'POST', body }); }
+
+    it('routes image tagging to the default model unless a vision model is explicitly selected', async () => {
+        const input = defaultAIConfig();
+        input.enabled = true;
+        input.defaultModelId = 'first';
+        input.providers = ['a', 'b'].map(id => ({
+            id, name: id, protocol: 'openai-compatible', baseUrl: `https://${id}.example.org/v1`, apiKey: 'test-' + id
+        }));
+        input.models = [
+            { id: 'first', providerId: 'a', model: 'vision', vision: true },
+            { id: 'second', providerId: 'b', model: 'vision', vision: true },
+            { id: 'text', providerId: 'a', model: 'text-only', vision: false }
+        ];
+        const calls = [];
+        const fetcher = async (url, options) => {
+            calls.push([new URL(url).host, JSON.parse(options.body).model]);
+            return Response.json({ choices: [{ message: { content: '{"tags":["cat"]}' } }] });
+        };
+        async function tag() {
+            const config = await prepareAIConfig(input, defaultAIConfig(), { AI_CONFIG_SECRET: 'x'.repeat(32) }, true);
+            return createAIContext({}, { config, fetcher }).invoke({ capability: 'image.tags', input: { image: 'data:image/png;base64,AA==' } });
+        }
+        await tag();
+        input.defaultModelId = 'second';
+        await tag();
+        input.defaultModelId = 'text';
+        await assert.rejects(tag(), /vision model/);
+        input.capabilities['image.tags'].modelId = 'second';
+        await tag();
+        delete input.defaultModelId;
+        await tag();
+        input.capabilities['image.tags'].modelId = 'missing';
+        input.defaultModelId = 'first';
+        await assert.rejects(tag(), /missing model/);
+        assert.deepEqual(calls, [
+            ['a.example.org', 'vision'], ['b.example.org', 'vision'],
+            ['b.example.org', 'vision'], ['b.example.org', 'vision']
+        ]);
+    });
 
     it('normalizes AI preview MIME while retaining format, signature, and size checks', async () => {
         const calls = [];

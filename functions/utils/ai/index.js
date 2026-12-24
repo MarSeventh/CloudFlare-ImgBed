@@ -1,4 +1,4 @@
-import { getAIConfig, resolveAPIKey } from './config.js';
+import { capabilityModelId, getAIConfig, resolveAPIKey } from './config.js';
 import { capabilities, assemblePrompt } from './capabilities.js';
 import { APIError } from '../apiResponse.js';
 import { callProvider, listModels, ProviderError } from './providers/client.js';
@@ -41,7 +41,8 @@ export function createAIContext(env, { config, fetcher } = {}) {
             const options = settings.capabilities[capability];
             if (!test && (!settings.enabled || !options?.enabled)) throw new APIError('AI_DISABLED', 'AI tagging is disabled.', 503);
             if (!test && !definition) throw new APIError('UNSUPPORTED_CAPABILITY', 'Unsupported AI capability.');
-            const model = settings.models.find(item => item.id === (modelId ?? options?.modelId));
+            const selectedId = test ? modelId : modelId ?? capabilityModelId(settings, capability);
+            const model = settings.models.find(item => item.id === selectedId);
             const provider = settings.providers.find(item => item.id === model?.providerId);
             if (!model || !provider?.enabled) throw new APIError('INVALID_CONFIG', 'No enabled provider/model is selected.', 503);
             if (!test && definition.vision && (!model.vision || !input.image)) throw new APIError('UNSUPPORTED_INPUT', 'A vision model and an image are required.');
