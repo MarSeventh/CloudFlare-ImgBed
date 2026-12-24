@@ -15,7 +15,7 @@ export function createAIContext(env, { config, fetcher } = {}) {
         const timer = setTimeout(abort, timeout);
         try {
             if (!keyPromises.has(provider.id)) keyPromises.set(provider.id, resolveAPIKey(provider, env));
-            return await operation({ provider, apiKey: await keyPromises.get(provider.id), signal: controller.signal, env, fetcher });
+            return await operation({ provider, apiKey: await keyPromises.get(provider.id), signal: controller.signal, fetcher });
         } catch (error) {
             if (controller.signal.aborted) throw new ProviderError('TIMEOUT', 'AI request timed out or was cancelled.');
             if (error instanceof APIError) throw error;

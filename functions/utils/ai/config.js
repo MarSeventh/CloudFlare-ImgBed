@@ -38,19 +38,15 @@ export function getVisionProvider(config, capability) {
     return config.providers.find(item => item.id === model.providerId && item.enabled);
 }
 
-export function validateProviderURL(value, env = {}) {
+export function validateProviderURL(value) {
     let url;
     try { url = new URL(value); } catch { fail('Invalid provider Base URL.'); }
     if (url.username || url.password || url.search || url.hash) fail('Base URL cannot contain credentials, query parameters or fragments.');
-    const host = url.hostname.toLowerCase();
-    const local = host === 'localhost' || host.endsWith('.localhost') || !host.includes('.') ||
-        host.startsWith('[') || /^(?:0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/.test(host);
-    if (env.AI_ALLOW_PRIVATE_ENDPOINTS !== 'true' && (local || url.protocol !== 'https:')) fail('Use a public HTTPS provider URL.');
     if (!['http:', 'https:'].includes(url.protocol)) fail('Unsupported provider URL protocol.');
     return url.toString().replace(/\/$/, '');
 }
 
-export function normalizeAIConfig(input, env = {}) {
+export function normalizeAIConfig(input) {
     if (!input || typeof input !== 'object' || Array.isArray(input)) fail('Invalid AI settings.');
     const config = defaultAIConfig();
     config.enabled = input.enabled === true;
@@ -69,7 +65,7 @@ export function normalizeAIConfig(input, env = {}) {
         if (provider.credential?.source && provider.credential.source !== 'stored') fail('API Keys must be encrypted using AI_CONFIG_SECRET.');
         const credential = { source: 'stored' };
         return { id: id(provider.id), name: text(provider.name), protocol: provider.protocol,
-            baseUrl: validateProviderURL(text(provider.baseUrl, 500), env), enabled: provider.enabled !== false, credential };
+            baseUrl: validateProviderURL(text(provider.baseUrl, 500)), enabled: provider.enabled !== false, credential };
     });
     config.models = input.models.map(model => {
         if (!model || !config.providers.some(provider => provider.id === model.providerId)) fail('Model refers to a missing provider.');
@@ -169,7 +165,7 @@ async function masterKey(env) {
     return crypto.subtle.importKey('raw', hash, 'AES-GCM', false, ['encrypt', 'decrypt']);
 }
 export async function prepareAIConfig(input, old, env, temporary = false) {
-    const config = normalizeAIConfig(input, env);
+    const config = normalizeAIConfig(input);
     for (const provider of config.providers) {
         const submitted = input.providers.find(item => item.id === provider.id);
         const existing = old.providers.find(item => item.id === provider.id);

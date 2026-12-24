@@ -22,8 +22,8 @@ async function providerErrorDetails(response, apiKey) {
     return { status: response.status, ...(code ? { code } : {}), ...(type ? { type } : {}), ...(requestId ? { requestId } : {}) };
 }
 
-async function requestJSON({ provider, apiKey, env, signal, fetcher = fetch }, path, body) {
-    const baseUrl = validateProviderURL(provider.baseUrl, env);
+async function requestJSON({ provider, apiKey, signal, fetcher = fetch }, path, body) {
+    const baseUrl = validateProviderURL(provider.baseUrl);
     const headers = protocols[provider.protocol].headers(apiKey);
     const options = { headers, redirect: 'manual', signal };
     if (body) {
