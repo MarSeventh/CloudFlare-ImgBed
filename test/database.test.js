@@ -8,7 +8,7 @@ describe('D1 database adapter', () => {
     it('replaces legacy indexes once and preserves files and unrelated settings', async () => {
         const { sqlite, db } = await sqliteDatabase();
         try {
-            const migration = await readFile('database/migrations/v2.7.11_use_native_file_indexes.sql', 'utf8');
+            const migration = await readFile('database/migrations/v2.8.0_use_native_file_indexes.sql', 'utf8');
             const fileIndexes = sqlite.db.prepare(`
                 SELECT indexes.name, columns.name AS field, columns.desc AS descending
                 FROM pragma_index_list('files') AS indexes, pragma_index_xinfo(indexes.name) AS columns
