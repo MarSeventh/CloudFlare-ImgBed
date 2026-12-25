@@ -6,6 +6,12 @@ import {
 
 const PAGE_SIZE = 1000;
 const PROJECTION_PAGE_SIZE = 2000;
+// 公共浏览和随机图会遍历整棵目录树，只把接口要用的字段传给 Worker。
+const PROJECTIONS = new Map([
+    ['random', ['FileType', 'Width', 'Height']],
+    ['public', ['FileType', 'TimeStamp', 'FileSize']],
+    ['tags', ['Tags']]
+]);
 const FILE_PATH = `coalesce(nullif(${FILE_DIRECTORY}, ''), id)`;
 const BLOCKED = `(${FILE_LIST_TYPE} = 'Block' OR (${FILE_LABEL} = 'adult' AND ${FILE_LIST_TYPE} <> 'White'))`;
 const FILE_TYPE = "lower(ltrim(coalesce(file_type, json_extract(metadata, '$.FileType')), char(9,10,11,12,13,32)))";
@@ -142,11 +148,16 @@ function directFiles(query, prefix, legacy) {
     return query;
 }
 
-async function fetchFiles(db, query, timestamp, offset, count) {
+async function fetchFiles(db, query, timestamp, offset, count, projection) {
+    const fields = PROJECTIONS.get(projection);
+    const metadataColumn = fields
+        ? `json_object(${fields.map(key => `'${key}', json_extract(metadata, '$.${key}')`).join(', ')})`
+        : 'metadata';
+    const pageSize = fields ? PROJECTION_PAGE_SIZE : PAGE_SIZE;
     const files = [];
     let cursor;
     while (files.length < count) {
-        const limit = Math.min(PAGE_SIZE, count - files.length);
+        const limit = Math.min(pageSize, count - files.length);
         const clauses = [...query.clauses];
         const params = [...query.params];
         // 不限定数量的 API 按时间和文件 ID 续取，避免多个同毫秒上传的文件跳页。
@@ -155,11 +166,19 @@ async function fetchFiles(db, query, timestamp, offset, count) {
             params.push(cursor.uploaded, cursor.uploaded, cursor.id);
         }
         const { results } = await db.prepare(`
-            SELECT id, metadata, ${timestamp} AS uploaded FROM files
+            SELECT id, ${metadataColumn} AS metadata, ${timestamp} AS uploaded FROM files
             WHERE ${clauses.join(' AND ')}
             ORDER BY uploaded DESC, id LIMIT ? OFFSET ?
         `).bind(...params, limit, offset).all();
-        for (const row of results) files.push({ id: row.id, metadata: JSON.parse(row.metadata) });
+        for (const row of results) {
+            const metadata = JSON.parse(row.metadata);
+            if (fields) {
+                for (const key of fields) {
+                    if (metadata[key] === null) delete metadata[key];
+                }
+            }
+            files.push({ id: row.id, metadata });
+        }
         if (results.length < limit) break;
         cursor = results[results.length - 1];
         offset = 0;
@@ -234,9 +253,41 @@ export async function readNativeFiles(context, options = {}) {
     const available = includeSubdirFiles ? totalCount : directFileCount;
     const offset = count === -1 ? 0 : Math.max(0, start);
     const limit = count === -1 ? available : Math.min(available - offset, Math.max(1, count));
-    const files = await fetchFiles(db, query, legacy ? FILE_TIMESTAMP : 'timestamp', offset, limit);
+    const files = await fetchFiles(db, query, legacy ? FILE_TIMESTAMP : 'timestamp', offset, limit, options.projection);
     return {
         success: true, files, directories, totalCount, directFileCount, directFolderCount: directories.length,
         returnedCount: files.length, indexLastUpdated, isIndexedResponse: true
     };
+}
+
+export async function listNativeUploadIPs(db, start, count) {
+    // 同一 IP 的地址采用最近一次上传的记录，上传数量相同时优先展示近期活跃的 IP。
+    const { results } = await db.prepare(`
+        WITH uploads AS MATERIALIZED (
+            SELECT id, ${FILE_TIMESTAMP} AS uploaded,
+                coalesce(upload_ip, json_extract(metadata, '$.UploadIP')) AS ip,
+                coalesce(upload_address, json_extract(metadata, '$.UploadAddress')) AS address
+            FROM files WHERE ${FILE_WHERE}
+        ), ranked AS (
+            SELECT *, count(*) OVER by_ip AS count, row_number() OVER by_ip AS rank
+            FROM uploads WHERE ip <> ''
+            WINDOW by_ip AS (PARTITION BY ip ORDER BY uploaded DESC, id
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+        )
+        SELECT ip, coalesce(nullif(address, ''), '未知') AS address, count FROM ranked
+        WHERE rank = 1 ORDER BY count DESC, uploaded DESC, id LIMIT ? OFFSET ?
+    `).bind(count, start).all();
+    return results;
+}
+
+export async function listNativeFilesByIP(db, ip, start, count) {
+    // 单独查询旧记录，让正常数据可以使用 upload_ip 索引。
+    const query = {
+        clauses: [FILE_WHERE, "(upload_ip = ? OR (upload_ip IS NULL AND json_extract(metadata, '$.UploadIP') = ?))"],
+        params: [ip, ip]
+    };
+    const { total } = await db.prepare(`SELECT count(*) AS total FROM files WHERE ${query.clauses.join(' AND ')}`)
+        .bind(...query.params).first();
+    const files = await fetchFiles(db, query, FILE_TIMESTAMP, start, Math.min(count, total - start));
+    return { files, total };
 }

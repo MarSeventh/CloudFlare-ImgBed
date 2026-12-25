@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { sqliteDatabase } from './helpers/database.js';
-import { readNativeFiles } from '../functions/utils/nativeFileQuery.js';
+import { readNativeFiles, listNativeFilesByIP, listNativeUploadIPs } from '../functions/utils/nativeFileQuery.js';
 import { queryIndexFiles } from '../functions/utils/queryIndexFiles.js';
 
 describe('native file queries', () => {
@@ -50,6 +50,23 @@ describe('native file queries', () => {
             const expected = queryIndexFiles(files, options, { indexLastUpdated: actual.indexLastUpdated });
             assert.deepEqual(actual, expected, JSON.stringify(options));
         }
+    });
+
+    it('groups uploaders by IP and returns only the requested files and public fields', async () => {
+        const ip = '2001:db8::1';
+        sqlite.db.prepare('INSERT INTO files (id, metadata) VALUES (?, ?)').run('old', JSON.stringify({
+            TimeStamp: 1, UploadIP: ip, UploadAddress: 'old location'
+        }));
+        await db.put('new', '', { metadata: {
+            TimeStamp: 2, UploadIP: ip, UploadAddress: 'new location', FileType: 'image/jpeg', Tags: ['photo']
+        } });
+        await db.put('anonymous', '', { metadata: { TimeStamp: 3 } });
+        assert.deepEqual(await listNativeUploadIPs(sqlite, 0, 10), [{ ip, address: 'new location', count: 2 }]);
+        const page = await listNativeFilesByIP(sqlite, ip, 1, 1);
+        assert.equal(page.total, 2);
+        assert.deepEqual(page.files.map(file => file.id), ['old']);
+        const result = await readNativeFiles(context, { projection: 'public', search: 'new' });
+        assert.deepEqual(result.files[0].metadata, { TimeStamp: 2, FileType: 'image/jpeg' });
     });
 
     it('paginates equal timestamps without skipping or repeating files', async () => {

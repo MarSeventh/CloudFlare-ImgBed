@@ -1,43 +1,27 @@
-import { readIndex } from "../../../utils/indexManager";
+import { readIndex } from '../../../utils/indexManager.js';
+import { checkDatabaseConfig, getDatabase } from '../../../utils/databaseAdapter.js';
+import { listNativeUploadIPs } from '../../../utils/nativeFileQuery.js';
 
 export async function onRequest(context) {
-    // Contents of context object
-    const {
-      request, // same as existing Worker API
-      env, // same as existing Worker API
-      params, // if filename includes [id] or [[path]]
-      waitUntil, // same as ctx.waitUntil in existing Worker API
-      next, // used for middleware or to fetch assets
-      data, // arbitrary space for passing data between middlewares
-    } = context;
+    const { request, env } = context;
     const url = new URL(request.url);
-
-    // 解析 URL 中的参数
-    let start = parseInt(url.searchParams.get('start'), 10) || 0;
-    let count = parseInt(url.searchParams.get('count'), 10) || 10;
-
-    start = Math.max(0, start);  // start 不能小于 0
-    count = Math.max(1, count);  // count 不能小于 1
-
-    const allRecords = await readIndex(context, { count: -1, includeSubdirFiles: true });
-
-    const dealedData = dealByIP(allRecords.files);
-
-    dealedData.sort((a, b) => {
-        return b.count - a.count;
-    });
-
-    const resultRecords = dealedData.slice(start, start + count);
-
-    // 只返回 `count` 条数据
-    return new Response(JSON.stringify(resultRecords), {
-        headers: { "Content-Type": "application/json" }
-    });
-    
+    const start = Math.max(0, parseInt(url.searchParams.get('start'), 10) || 0);
+    const count = Math.max(1, parseInt(url.searchParams.get('count'), 10) || 10);
+    try {
+        if (checkDatabaseConfig(env).usingD1) {
+            return Response.json(await listNativeUploadIPs(getDatabase(env).db, start, count));
+        }
+        const result = await readIndex(context, { count: -1, includeSubdirFiles: true });
+        if (!result.success) throw new Error(result.error);
+        const groups = groupByIP(result.files).sort((a, b) => b.count - a.count);
+        return Response.json(groups.slice(start, start + count));
+    } catch (error) {
+        console.error('Failed to list upload IPs:', error);
+        return Response.json({ error: 'Upload IP list unavailable' }, { status: 503 });
+    }
 }
 
-
-function dealByIP(data) {
+function groupByIP(data) {
     const groups = new Map();
 
     for (const item of data) {

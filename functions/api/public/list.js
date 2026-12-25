@@ -80,11 +80,10 @@ async function getPublicFileList(context, url, dir, recursive) {
         count: -1,
         includeSubdirFiles: recursive,
         accessStatus: 'normal', // 只返回正常可访问的内容
+        projection: 'public',
     });
 
-    if (!result.success) {
-        return { files: [], directories: [], totalCount: 0, fromCache: false };
-    }
+    if (!result.success) return null;
 
     // 转换文件格式（只保留必要信息）
     const files = result.files.map(file => ({
@@ -188,6 +187,11 @@ export async function onRequest(context) {
 
         // 获取文件列表（带缓存）
         const cachedData = await getPublicFileList(context, url, dir, recursive);
+        if (!cachedData) {
+            return Response.json({ error: 'File list unavailable' }, {
+                status: 503, headers: { ...corsHeaders, 'Cache-Control': 'no-store' }
+            });
+        }
 
         // 过滤子目录，只返回允许的目录
         const filteredDirectories = cachedData.directories.filter(subDir => {

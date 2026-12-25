@@ -5,6 +5,9 @@ import { createS3Client, normalizeS3UserAgent } from '../functions/utils/storage
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
+import { sqliteDatabase } from './helpers/database.js';
+import { readIndex } from '../functions/utils/indexManager.js';
+import { filterTagsByPrefix } from '../functions/utils/tagHelpers.js';
 import * as fileTools from '../functions/file/fileTools.js';
 import * as imageTransform from '../functions/file/imageTransform.js';
 import * as adaptive from '../functions/random/adaptive.js';
@@ -186,6 +189,60 @@ describe('read and list files', () => {
             assert.equal(response.status, authorized ? 200 : 401);
             assert.equal(reads, authorized ? 1 : 0);
             assert.equal(response.headers.get('Cache-Control'), authorized ? fileTools.FILE_CACHE_CONTROL.PRIVATE : fileTools.FILE_CACHE_CONTROL.NO_STORE);
+        }
+    });
+
+    async function listConsumers(readFiles, cache) {
+        const dependencies = {
+            ...adaptive, readIndex: readFiles, filterTagsByPrefix,
+            fetchOthersConfig: async () => ({
+                randomImageAPI: { enabled: true, allowedDir: 'album' },
+                publicBrowse: { enabled: true, allowedDir: 'album' },
+            }),
+        };
+        const globals = { caches: { default: cache } };
+        return {
+            random: await loadFunction('functions/random/index.js', dependencies, globals),
+            browse: await loadFunction('functions/api/public/list.js', dependencies, globals),
+            tags: await loadFunction('functions/api/manage/tags/autocomplete.js', dependencies),
+        };
+    }
+
+    it('reports unavailable file lists without caching a false empty result', async () => {
+        const routes = await listConsumers(async () => ({ success: false, files: [], directories: [] }), {
+            match: async () => undefined,
+            put: async () => assert.fail('A failed lookup must not populate the cache'),
+        });
+        for (const route of Object.values(routes)) {
+            const response = await route.onRequest(context('https://test/?dir=album'));
+            assert.equal(response.status, 503);
+            assert.equal(response.headers.get('Cache-Control'), 'no-store');
+        }
+    });
+
+    it('uses native file fields for public listings, random orientation and tag suggestions', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            const metadata = { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1, Directory: 'album/', Width: 200, Height: 100 };
+            await db.put('album/photo.png', '', { metadata: { ...metadata, Tags: ['Photo'], UploadIP: 'private' } });
+            await db.put('album/hidden.png', '', { metadata: { ...metadata, ListType: 'Block' } });
+            await db.put('album/sub/other.png', '', { metadata: { ...metadata, Width: 50, Directory: 'album/sub/' } });
+            const { random, browse, tags } = await listConsumers(readIndex, {
+                match: async () => undefined,
+                put: async (url, response) => assert.doesNotMatch(await response.text(), /private|hidden/),
+            });
+            const request = path => createContext('https://test/' + path, { env: { img_d1: sqlite } });
+            const listing = await (await browse.onRequest(request('api/public/list?dir=album'))).json();
+            assert.deepEqual(listing.directories, ['album/sub']);
+            assert.deepEqual(listing.files, [{
+                name: 'album/photo.png', metadata: { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1 },
+            }]);
+            const image = await random.onRequest(request('random?dir=album&orientation=portrait'));
+            assert.deepEqual(await image.json(), { url: '/file/album/sub/other.png' });
+            const suggestions = await tags.onRequest(request('api/manage/tags/autocomplete?prefix=ph'));
+            assert.deepEqual((await suggestions.json()).tags, ['photo']);
+        } finally {
+            sqlite.db.close();
         }
     });
 
