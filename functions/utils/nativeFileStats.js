@@ -9,14 +9,15 @@ import {
     addUploadBucket, finalizeUploadTrend,
 } from './uploadTrend.js';
 
+// LIMIT -1 保留子查询边界，SQLite 分组时只需排序选出的列，避免拷贝整条 metadata。
 async function directoryCounts(db) {
     // 只有缺少目录字段的旧记录才需要传回文件名来推算路径。
     const { results } = await db.prepare(`
-        SELECT ${FILE_DIRECTORY} AS directory,
-               CASE WHEN ${FILE_DIRECTORY} = '' AND instr(id, '/') > 0 THEN id END AS id,
-               COUNT(*) AS count
-        FROM files WHERE ${FILE_WHERE}
-        GROUP BY 1, 2
+        SELECT directory, id, COUNT(*) AS count FROM (
+            SELECT ${FILE_DIRECTORY} AS directory,
+                   CASE WHEN ${FILE_DIRECTORY} = '' AND instr(id, '/') > 0 THEN id END AS id
+            FROM files WHERE ${FILE_WHERE} LIMIT -1
+        ) GROUP BY directory, id
     `).all();
     const counts = Object.create(null);
     for (const row of results) {
@@ -62,14 +63,14 @@ export async function getNativeFileInfo(context, options = {}) {
         const end = (trend.endDay + 1) * DAY_MS + offset;
         // 用户选择的日期只限制趋势图。区间外的记录归入 NULL 组，仍计入全局统计。
         const { results } = await db.prepare(`
-            SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
-                   CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
-                        THEN 'Block' ELSE ${FILE_LIST_TYPE} END AS type,
-                   CASE WHEN ${FILE_TIMESTAMP} >= ? AND ${FILE_TIMESTAMP} < ?
-                        THEN CAST((${FILE_TIMESTAMP} - ?) / ? AS INTEGER) END AS bucket,
-                   COUNT(*) AS count
-            FROM files WHERE ${FILE_WHERE}
-            GROUP BY 1, 2, 3, 4
+            SELECT kind, name, type, bucket, COUNT(*) AS count FROM (
+                SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
+                       CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
+                            THEN 'Block' ELSE ${FILE_LIST_TYPE} END AS type,
+                       CASE WHEN ${FILE_TIMESTAMP} >= ? AND ${FILE_TIMESTAMP} < ?
+                            THEN CAST((${FILE_TIMESTAMP} - ?) / ? AS INTEGER) END AS bucket
+                FROM files WHERE ${FILE_WHERE} LIMIT -1
+            ) GROUP BY kind, name, type, bucket
         `).bind(start, end, start, trend.bucketSizeDays * DAY_MS).all();
         for (const row of results) {
             const channel = normalizeChannel(row.kind);
@@ -99,10 +100,11 @@ export async function getNativeFileMeta(context, channels) {
         ? `AND (channel IN (${channels.map(() => '?').join(',')}) OR channel IS NULL)`
         : '';
     const query = getDatabase(context.env).db.prepare(`
-        SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name, COUNT(*) AS fileCount,
-               SUM(CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL)) AS usedMB
-        FROM files WHERE ${FILE_WHERE} ${channelFilter}
-        GROUP BY 1, 2
+        SELECT kind, name, COUNT(*) AS fileCount, SUM(size) AS usedMB FROM (
+            SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
+                   CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL) AS size
+            FROM files WHERE ${FILE_WHERE} ${channelFilter} LIMIT -1
+        ) GROUP BY kind, name
     `);
     const { results } = await (channels ? query.bind(...channels) : query).all();
     const channelStats = Object.create(null);

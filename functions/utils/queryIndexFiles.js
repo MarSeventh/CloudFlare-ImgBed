@@ -1,250 +1,126 @@
 import { getFileTypeCategory } from './mimeTypes.js';
 
-export function extractDirectory(filePath) {
-    const lastSlashIndex = filePath.lastIndexOf('/');
-    if (lastSlashIndex === -1) {
-        return ''; // 根目录
+// 全目录查询只保留调用方需要的字段，避免随机图、公开浏览和标签补全持有全部元数据。
+export const FILE_PROJECTIONS = new Map([
+    ['random', ['FileType', 'Width', 'Height']],
+    ['public', ['FileType', 'TimeStamp', 'FileSize']],
+    ['tags', ['Tags']]
+]);
+
+function projectFile(file, fields) {
+    const metadata = {};
+    for (const key of fields) {
+        if (file.metadata[key] != null) metadata[key] = file.metadata[key];
     }
-    return filePath.substring(0, lastSlashIndex + 1); // 包含最后的斜杠
+    return { id: file.id, metadata };
 }
 
-export function queryIndexFiles(files, options = {}, { indexed = true, indexLastUpdated = Date.now() } = {}) {
-    const {
-        search = '',
-        directory = '',
-        start = 0,
-        count = 50,
-        channel = [],
-        listType = [],
-        accessStatus = [],
-        label = [],
-        fileType = [],
-        channelName = [],
-        includeTags = [],
-        excludeTags = [],
-        countOnly = false,
-        includeSubdirFiles = false
-    } = options;
+export function extractDirectory(filePath) {
+    return filePath.slice(0, filePath.lastIndexOf('/') + 1);
+}
 
-    // 将参数统一转换为数组形式
-    const channelArr = Array.isArray(channel) ? channel : (channel ? [channel] : []);
-    const listTypeArr = Array.isArray(listType) ? listType : (listType ? [listType] : []);
-    const accessStatusArr = Array.isArray(accessStatus) ? accessStatus : (accessStatus ? [accessStatus] : []);
-    const labelArr = Array.isArray(label) ? label : (label ? [label] : []);
-    const fileTypeArr = Array.isArray(fileType) ? fileType : (fileType ? [fileType] : []);
-    const channelNameArr = Array.isArray(channelName) ? channelName : (channelName ? [channelName] : []);
+function values(value) {
+    return Array.isArray(value) ? value : value ? [value] : [];
+}
 
-    // 处理目录满足无头有尾的格式，根目录为空
-    const dirPrefix = directory === '' || directory.endsWith('/') ? directory : directory + '/';
-
-    let filteredFiles = files;
-    // 目录过滤
-    if (directory) {
-        const normalizedDir = directory.endsWith('/') ? directory : directory + '/';
-        filteredFiles = filteredFiles.filter(file => {
-            const fileDir = file.metadata.Directory ? file.metadata.Directory : extractDirectory(file.id);
-            return fileDir.startsWith(normalizedDir) || file.metadata.Directory === directory;
-        });
+// 同类条件取并集，不同条件取交集。先处理枚举条件，再检查文件名和标签。
+export function createFileFilter(options) {
+    const channels = new Set(values(options.channel).map(name => name.toLowerCase()));
+    const names = new Set();
+    const qualifiedNames = new Set();
+    for (const name of values(options.channelName)) {
+        if (name.includes(':')) qualifiedNames.add(name.split(':', 2).join(':'));
+        else names.add(name);
     }
+    const listTypes = new Set(values(options.listType));
+    const access = new Set(values(options.accessStatus));
+    const labels = new Set(values(options.label));
+    const types = new Set(values(options.fileType));
+    const keyword = options.search?.toLowerCase();
+    const include = values(options.includeTags).map(tag => tag.toLowerCase());
+    const exclude = values(options.excludeTags).map(tag => tag.toLowerCase());
 
-    // 渠道过滤（支持多选，OR 逻辑）
-    if (channelArr.length > 0) {
-        filteredFiles = filteredFiles.filter(file =>
-            channelArr.some(ch => file.metadata.Channel?.toLowerCase() === ch.toLowerCase())
-        );
-    }
+    if (!channels.size && !names.size && !qualifiedNames.size && !listTypes.size && !access.size &&
+        !labels.size && !types.size && !keyword && !include.length && !exclude.length) return null;
 
-    // 列表类型过滤（黑白名单，支持多选，OR 逻辑）
-    // White=白名单, Block=黑名单, None=未设置
-    if (listTypeArr.length > 0) {
-        filteredFiles = filteredFiles.filter(file => {
-            const fileListType = file.metadata.ListType;
-            return listTypeArr.some(lt => {
-                if (lt === 'None') {
-                    // 未设置：ListType 为空、undefined、null 或字符串 'None'
-                    return !fileListType || fileListType === '' || fileListType === 'None';
-                }
-                return fileListType === lt;
-            });
-        });
-    }
+    return ({ id, metadata }) => {
+        if (channels.size && !channels.has(metadata.Channel?.toLowerCase())) return false;
+        if (names.size || qualifiedNames.size) {
+            if (!names.has(metadata.ChannelName) &&
+                !qualifiedNames.has(metadata.Channel + ':' + metadata.ChannelName)) return false;
+        }
+        if (listTypes.size && !listTypes.has(metadata.ListType || 'None')) return false;
+        if (access.size) {
+            const blocked = metadata.ListType === 'Block' || (metadata.Label === 'adult' && metadata.ListType !== 'White');
+            if (!access.has(blocked ? 'blocked' : 'normal')) return false;
+        }
+        if (labels.size) {
+            const label = metadata.Label;
+            if (!label || label === 'None' || label === 'everyone') {
+                if (!labels.has('normal')) return false;
+            } else if ((label !== 'teen' && label !== 'adult') || !labels.has(label)) return false;
+        }
+        if (types.size && !types.has(getFileTypeCategory(metadata.FileType))) return false;
+        if (keyword && !metadata.FileName?.toLowerCase().includes(keyword) && !id.toLowerCase().includes(keyword)) return false;
+        if (include.length || exclude.length) {
+            const tags = (metadata.Tags || []).map(tag => tag.toLowerCase());
+            if (include.some(tag => !tags.includes(tag)) || exclude.some(tag => tags.includes(tag))) return false;
+        }
+        return true;
+    };
+}
 
-    // 访问状态筛选（综合判断 ListType 和 Label，支持多选，OR 逻辑）
-    // 'normal' = 正常：非已屏蔽状态
-    // 'blocked' = 已屏蔽：ListType === 'Block' || (Label === 'adult' && ListType !== 'White')
-    // 注意：白名单优先，即使 Label 是 adult，只要 ListType 是 White 就是正常
-    if (accessStatusArr.length > 0) {
-        filteredFiles = filteredFiles.filter(file => {
-            const fileListType = file.metadata.ListType;
-            const fileLabel = file.metadata.Label;
-            const isBlocked = fileListType === 'Block' || (fileLabel === 'adult' && fileListType !== 'White');
+// 按索引顺序逐块统计，分页查询只保留需要返回的文件。目录和总数仍覆盖所有匹配项。
+export function createIndexQuery(options, { indexed = true, indexLastUpdated = Date.now() } = {}) {
+    const { directory = '', start = 0, count = 50, countOnly, includeSubdirFiles } = options;
+    const prefix = directory && !directory.endsWith('/') ? directory + '/' : directory;
+    const matches = createFileFilter(options);
+    const fields = FILE_PROJECTIONS.get(options.projection);
+    const files = [];
+    const directories = new Set();
+    const offset = count === -1 ? 0 : Math.max(0, start);
+    const limit = count === -1 ? Infinity : Math.max(1, count);
+    let totalCount = 0;
+    let directFileCount = 0;
 
-            return accessStatusArr.some(status => {
-                if (status === 'normal') {
-                    return !isBlocked;
-                } else if (status === 'blocked') {
-                    return isBlocked;
-                }
-                return false;
-            });
-        });
-    }
-
-    // 审查结果筛选 (label)（支持多选，OR 逻辑）
-    // 'normal' 匹配 Label 为 'everyone', 'None', '', null, undefined
-    // 'teen' 匹配 Label 为 'teen'
-    // 'adult' 匹配 Label 为 'adult'
-    if (labelArr.length > 0) {
-        filteredFiles = filteredFiles.filter(file => {
-            const fileLabel = file.metadata.Label;
-            return labelArr.some(lbl => {
-                if (lbl === 'normal') {
-                    return !fileLabel || fileLabel === '' || fileLabel === 'None' || fileLabel === 'everyone';
-                } else if (lbl === 'teen') {
-                    return fileLabel === 'teen';
-                } else if (lbl === 'adult') {
-                    return fileLabel === 'adult';
-                }
-                return false;
-            });
-        });
-    }
-
-    // 文件类型筛选 (fileType)（支持多选，OR 逻辑）
-    // 'image' 匹配 FileType 以 'image/' 开头
-    // 'video' 匹配 FileType 以 'video/' 开头
-    // 'audio' 匹配 FileType 以 'audio/' 开头
-    // 'other' 匹配不属于以上三类的文件
-    if (fileTypeArr.length > 0) {
-        filteredFiles = filteredFiles.filter(file => {
-            return fileTypeArr.includes(getFileTypeCategory(file.metadata.FileType));
-        });
-    }
-
-    // 渠道名称筛选 (channelName)（支持多选，OR 逻辑）
-    // 支持 "type:name" 格式（如 "TelegramNew:default"）或单独的名称
-    if (channelNameArr.length > 0) {
-        filteredFiles = filteredFiles.filter(file => {
-            const fileChannel = file.metadata.Channel;
-            const fileChannelName = file.metadata.ChannelName;
-
-            return channelNameArr.some(filterValue => {
-                // 检查是否是 "type:name" 格式
-                if (filterValue.includes(':')) {
-                    const [type, name] = filterValue.split(':', 2);
-                    // 同时匹配渠道类型和名称（大小写敏感）
-                    return fileChannel === type && fileChannelName === name;
-                } else {
-                    // 只匹配名称（向后兼容）
-                    return fileChannelName === filterValue;
-                }
-            });
-        });
-    }
-
-    // 标签过滤（独立于搜索关键字）
-    if (includeTags.length > 0 || excludeTags.length > 0) {
-        filteredFiles = filteredFiles.filter(file => {
-            const fileTags = (file.metadata.Tags || []).map(t => t.toLowerCase());
-
-            // 检查必须包含的标签
-            if (includeTags.length > 0) {
-                const hasAllIncludeTags = includeTags.every(tag =>
-                    fileTags.includes(tag.toLowerCase())
-                );
-                if (!hasAllIncludeTags) {
-                    return false;
-                }
+    function append(chunk) {
+        for (const file of chunk) {
+            const dir = file.metadata.Directory || extractDirectory(file.id);
+            if (prefix && !dir.startsWith(prefix) && dir !== directory) continue;
+            if (matches && !matches(file)) continue;
+            totalCount++;
+            if (countOnly) continue;
+            if (dir === prefix) {
+                directFileCount++;
+            } else {
+                const separator = dir.indexOf('/', prefix.length);
+                if (separator !== -1) directories.add(dir.slice(0, separator));
+                if (!includeSubdirFiles) continue;
             }
-
-            // 检查必须排除的标签
-            if (excludeTags.length > 0) {
-                const hasAnyExcludeTag = excludeTags.some(tag =>
-                    fileTags.includes(tag.toLowerCase())
-                );
-                if (hasAnyExcludeTag) {
-                    return false;
-                }
+            const position = includeSubdirFiles ? totalCount : directFileCount;
+            if (position > offset && files.length < limit) {
+                files.push(fields ? projectFile(file, fields) : file);
             }
-
-            return true;
-        });
+        }
     }
 
-    // 搜索过滤（仅关键字）
-    if (search) {
-        const searchLower = search.toLowerCase();
-        filteredFiles = filteredFiles.filter(file => {
-            const matchesKeyword =
-                file.metadata.FileName?.toLowerCase().includes(searchLower) ||
-                file.id.toLowerCase().includes(searchLower);
-            return matchesKeyword;
-        });
-    }
-
-    // 如果只需要总数
-    if (countOnly) {
+    function result() {
+        if (countOnly) return { success: true, totalCount, indexLastUpdated };
         return {
-            success: true,
-            totalCount: filteredFiles.length,
-            indexLastUpdated
+            success: true, files, directories: [...directories], totalCount, directFileCount,
+            directFolderCount: directories.size, indexLastUpdated,
+            isIndexedResponse: indexed, returnedCount: files.length
         };
     }
 
-    if (!indexed) {
-        filteredFiles.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
+    return { prefix, matches, append, result };
+}
+
+export function queryIndexFiles(files, options = {}, info = {}) {
+    const query = createIndexQuery(options, info);
+    if (info.indexed === false && !options.countOnly) {
+        files.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
     }
-
-    // 分页处理
-    const totalCount = filteredFiles.length;
-
-    let resultFiles = filteredFiles;
-
-    // 计算当前目录下的直接文件（不包含子目录文件）
-    const directFiles = filteredFiles.filter(file => {
-        const fileDir = file.metadata.Directory ? file.metadata.Directory : extractDirectory(file.id);
-        return fileDir === dirPrefix;
-    });
-    const directFileCount = directFiles.length;
-
-    // 如果不包含子目录文件，获取当前目录下的直接文件
-    if (!includeSubdirFiles) {
-        resultFiles = directFiles;
-    }
-
-    if (count !== -1) {
-        const startIndex = Math.max(0, start);
-        const endIndex = startIndex + Math.max(1, count);
-        resultFiles = resultFiles.slice(startIndex, endIndex);
-    }
-
-    // 提取目录信息
-    const directories = new Set();
-    filteredFiles.forEach(file => {
-        const fileDir = file.metadata.Directory ? file.metadata.Directory : extractDirectory(file.id);
-        if (fileDir && fileDir.startsWith(dirPrefix)) {
-            const relativePath = fileDir.substring(dirPrefix.length);
-            const firstSlashIndex = relativePath.indexOf('/');
-            if (firstSlashIndex !== -1) {
-                const subDir = dirPrefix + relativePath.substring(0, firstSlashIndex);
-                directories.add(subDir);
-            }
-        }
-    });
-
-    // 直接子文件夹数目
-    const directFolderCount = directories.size;
-
-    return {
-        files: resultFiles,
-        directories: Array.from(directories),
-        totalCount: totalCount,
-        directFileCount: directFileCount,
-        directFolderCount: directFolderCount,
-        indexLastUpdated,
-        isIndexedResponse: indexed,
-        returnedCount: resultFiles.length,
-        success: true
-    };
-
+    query.append(files);
+    return query.result();
 }

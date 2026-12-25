@@ -1,17 +1,11 @@
 import { getDatabase } from './databaseAdapter.js';
-import { queryIndexFiles } from './queryIndexFiles.js';
+import { createFileFilter, queryIndexFiles, FILE_PROJECTIONS } from './queryIndexFiles.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME, FILE_LABEL, FILE_LIST_TYPE
 } from './nativeFileFields.js';
 
 const PAGE_SIZE = 1000;
 const PROJECTION_PAGE_SIZE = 2000;
-// 公共浏览和随机图会遍历整棵目录树，只把接口要用的字段传给 Worker。
-const PROJECTIONS = new Map([
-    ['random', ['FileType', 'Width', 'Height']],
-    ['public', ['FileType', 'TimeStamp', 'FileSize']],
-    ['tags', ['Tags']]
-]);
 const FILE_PATH = `coalesce(nullif(${FILE_DIRECTORY}, ''), id)`;
 const BLOCKED = `(${FILE_LIST_TYPE} = 'Block' OR (${FILE_LABEL} = 'adult' AND ${FILE_LIST_TYPE} <> 'White'))`;
 const FILE_TYPE = "lower(ltrim(coalesce(file_type, json_extract(metadata, '$.FileType')), char(9,10,11,12,13,32)))";
@@ -25,6 +19,10 @@ function filters(options) {
     const clauses = [FILE_WHERE];
     const params = [];
     function oneOf(field, choices) {
+        if (choices.length === 1) {
+            params.push(choices[0]);
+            return `${field} = ?`;
+        }
         params.push(JSON.stringify(choices));
         return `${field} IN (SELECT value FROM json_each(?))`;
     }
@@ -37,6 +35,11 @@ function filters(options) {
         const simple = names.filter(name => !name.includes(':'));
         const qualified = names.filter(name => name.includes(':')).map(name => name.split(':', 2).join(':'));
         const matches = [];
+        if (!simple.length) {
+            // 渠道类型可以直接使用 files.channel 索引，保留未拆分字段的旧记录。
+            const kinds = [...new Set(qualified.map(value => value.split(':', 1)[0]))];
+            clauses.push(`(${oneOf('channel', kinds)} OR channel IS NULL)`);
+        }
         if (simple.length) matches.push(oneOf(FILE_CHANNEL_NAME, simple));
         if (qualified.length) matches.push(oneOf(`${FILE_CHANNEL} || ':' || ${FILE_CHANNEL_NAME}`, qualified));
         clauses.push(`(${matches.join(' OR ')})`);
@@ -73,7 +76,10 @@ function filters(options) {
 
     const include = [...new Set(values(options.includeTags).map(tag => tag.toLowerCase()))];
     const exclude = values(options.excludeTags).map(tag => tag.toLowerCase());
-    if (include.length) {
+    if (include.length === 1) {
+        clauses.push(`EXISTS (SELECT 1 FROM json_each(files.metadata, '$.Tags')
+            WHERE ${oneOf('lower(value)', include)})`);
+    } else if (include.length > 1) {
         clauses.push(`(SELECT count(DISTINCT lower(value)) FROM json_each(files.metadata, '$.Tags')
             WHERE ${oneOf('lower(value)', include)}) = ?`);
         params.push(include.length);
@@ -94,20 +100,21 @@ function subtree(query, directory, prefix) {
     if (!prefix) return query;
     // 目录前缀以 / 结尾，0 是 / 的下一个字符。范围查询不把 % 和 _ 当通配符，也不受 LIKE 长度限制。
     const upper = prefix.slice(0, -1) + '0';
+    // 缺少目录字段的行按主键范围查找，避免每次打开子目录都扫描全部根目录文件。
     return {
         clauses: [...query.clauses, `((directory >= ? AND directory < ?) OR directory = ?
-            OR ((directory IS NULL OR directory = '') AND timestamp IS NOT NULL AND id >= ? AND id < ?)
+            OR (id >= ? AND id < ? AND coalesce(directory, '') = '' AND timestamp IS NOT NULL)
             OR (timestamp IS NULL AND ((${FILE_PATH} >= ? AND ${FILE_PATH} < ?) OR ${FILE_DIRECTORY} = ?)))`],
         params: [...query.params, prefix, upper, directory, prefix, upper, prefix, upper, directory]
     };
 }
 
-// 先提取路径和时间，避免 SQLite 将整段 metadata 写入分组排序的临时表。
+// LIMIT -1 让 SQLite 逐行传递路径和时间，避免物化所有匹配记录或对整段 metadata 排序。
 async function summarize(db, query, prefix) {
     const { results } = await db.prepare(`
-        WITH matches AS MATERIALIZED (
+        WITH matches AS (
             SELECT id, timestamp, directory, ${FILE_TIMESTAMP} AS uploaded, ${FILE_DIRECTORY} AS folder
-            FROM files WHERE ${query.clauses.join(' AND ')}
+            FROM files WHERE ${query.clauses.join(' AND ')} LIMIT -1
         )
         SELECT CASE
                 WHEN instr(relative, '/') > 0 THEN substr(relative, 1, instr(relative, '/') - 1)
@@ -148,11 +155,23 @@ function directFiles(query, prefix, legacy) {
     return query;
 }
 
+function metadataColumn(fields) {
+    if (!fields) return 'metadata';
+    return `json_object(${fields.map(key => `'${key}', json_extract(metadata, '$.${key}')`).join(', ')})`;
+}
+
+function parseFile(row, fields) {
+    const metadata = JSON.parse(row.metadata);
+    if (fields) {
+        for (const key of fields) {
+            if (metadata[key] === null) delete metadata[key];
+        }
+    }
+    return { id: row.id, metadata };
+}
+
 async function fetchFiles(db, query, timestamp, offset, count, projection) {
-    const fields = PROJECTIONS.get(projection);
-    const metadataColumn = fields
-        ? `json_object(${fields.map(key => `'${key}', json_extract(metadata, '$.${key}')`).join(', ')})`
-        : 'metadata';
+    const fields = FILE_PROJECTIONS.get(projection);
     const pageSize = fields ? PROJECTION_PAGE_SIZE : PAGE_SIZE;
     const files = [];
     let cursor;
@@ -166,19 +185,11 @@ async function fetchFiles(db, query, timestamp, offset, count, projection) {
             params.push(cursor.uploaded, cursor.uploaded, cursor.id);
         }
         const { results } = await db.prepare(`
-            SELECT id, ${metadataColumn} AS metadata, ${timestamp} AS uploaded FROM files
+            SELECT id, ${metadataColumn(fields)} AS metadata, ${timestamp} AS uploaded FROM files
             WHERE ${clauses.join(' AND ')}
             ORDER BY uploaded DESC, id LIMIT ? OFFSET ?
         `).bind(...params, limit, offset).all();
-        for (const row of results) {
-            const metadata = JSON.parse(row.metadata);
-            if (fields) {
-                for (const key of fields) {
-                    if (metadata[key] === null) delete metadata[key];
-                }
-            }
-            files.push({ id: row.id, metadata });
-        }
+        for (const row of results) files.push(parseFile(row, fields));
         if (results.length < limit) break;
         cursor = results[results.length - 1];
         offset = 0;
@@ -194,7 +205,9 @@ async function queryUnicode(db, options, prefix) {
     const fields = ['id', `${FILE_TIMESTAMP} AS uploaded`, `${FILE_DIRECTORY} AS folder`];
     if (search) fields.push("coalesce(file_name, json_extract(metadata, '$.FileName')) AS name");
     if (includeTags.length || excludeTags.length) fields.push("json_extract(metadata, '$.Tags') AS tags");
+    const matches = createFileFilter({ search, includeTags, excludeTags });
     const candidates = [];
+    let totalCount = 0;
     let cursor = '';
     while (true) {
         const { results } = await db.prepare(`
@@ -202,31 +215,35 @@ async function queryUnicode(db, options, prefix) {
             WHERE ${tree.clauses.join(' AND ')} AND id > ? ORDER BY id LIMIT ?
         `).bind(...tree.params, cursor, PROJECTION_PAGE_SIZE).all();
         for (const row of results) {
-            candidates.push({
+            const file = {
                 id: row.id,
                 metadata: {
                     TimeStamp: row.uploaded, Directory: row.folder, FileName: row.name,
                     Tags: row.tags ? JSON.parse(row.tags) : []
                 }
-            });
+            };
+            if (!matches(file)) continue;
+            totalCount++;
+            if (!options.countOnly) candidates.push(file);
         }
         if (results.length < PROJECTION_PAGE_SIZE) break;
         cursor = results.at(-1).id;
     }
-    if (!options.countOnly) candidates.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
+    if (options.countOnly) return { success: true, totalCount, indexLastUpdated: Date.now() };
+    candidates.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
     const result = queryIndexFiles(candidates, {
-        search, includeTags, excludeTags, directory: options.directory, includeSubdirFiles: options.includeSubdirFiles,
-        countOnly: options.countOnly, start: options.start, count: options.count
+        directory: options.directory, includeSubdirFiles: options.includeSubdirFiles,
+        start: options.start, count: options.count
     });
-    if (options.countOnly) return result;
+    const projection = FILE_PROJECTIONS.get(options.projection);
     const ids = result.files.map(file => file.id);
     result.files = [];
     for (let start = 0; start < ids.length; start += PAGE_SIZE) {
         const { results } = await db.prepare(`
-            SELECT files.id, files.metadata FROM json_each(?) AS page
+            SELECT files.id, ${metadataColumn(projection)} AS metadata FROM json_each(?) AS page
             JOIN files ON files.id = page.value ORDER BY page.key
         `).bind(JSON.stringify(ids.slice(start, start + PAGE_SIZE))).all();
-        for (const row of results) result.files.push({ id: row.id, metadata: JSON.parse(row.metadata) });
+        for (const row of results) result.files.push(parseFile(row, projection));
     }
     result.returnedCount = result.files.length;
     return result;
