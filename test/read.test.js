@@ -99,32 +99,30 @@ describe('read and list files', () => {
         assert.equal((await empty.json()).totalFiles, 0);
     });
 
-    it('counts matching files across nested folders while the next index batch is pending', async () => {
+    it('counts all matching files while KV merges one foreground and at most two background batches', async function () {
+        this.timeout(6000);
         const fixture = await managementFixture();
         await fixture.seed([]);
-        const followUps = [];
-        const index = await loadFunction('functions/utils/indexManager.js', fixture.mocks, {
-            fetch: async url => {
-                followUps.push(new URL(url).searchParams.get('action'));
-                return new Response('scheduled');
-            },
-        });
-        const route = await loadFunction('functions/api/manage/list.js', { ...fixture.mocks, ...index });
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
         const ctx = context('https://test/api/manage/list?dir=album&fileType=image&count=-1&sum=true');
-        for (let i = 0; i < 101; i++) {
+        for (let i = 0; i < 301; i++) {
             const directory = i === 0 ? 'albumish/' : 'album/nested/';
             const fileId = directory + i + (i === 1 ? '.txt' : '.png');
             const metadata = { TimeStamp: i + 1, Directory: directory, FileType: i === 1 ? 'text/plain' : 'image/png' };
             await fixture.db.put(fileId, 'record', { metadata });
-            await index.addFileToIndex(ctx, fileId, metadata);
+            await fixture.mocks.addFileToIndex(ctx, fileId, metadata);
         }
 
+        const indexedCount = async () => JSON.parse(await fixture.db.get('manage@index@meta')).totalCount;
         const first = await route.onRequest(ctx);
         assert.equal(first.status, 200);
-        assert.deepEqual(followUps, []);
-        assert.equal((await first.json()).sum, 99);
+        assert.equal((await first.json()).sum, 299);
+        assert.equal(await indexedCount(), 100);
+        assert.equal(ctx.backgroundTasks.length, 1);
+        await Promise.all(ctx.backgroundTasks);
+        assert.equal(await indexedCount(), 300);
         const next = await route.onRequest(ctx);
-        assert.equal((await next.json()).sum, 99);
+        assert.equal((await next.json()).sum, 299);
     });
 
     it('falls back to file records when pending operations cannot be listed and reports a failed fallback', async () => {

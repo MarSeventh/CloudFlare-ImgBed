@@ -7,8 +7,25 @@ export const OPERATION_PREFIX = 'manage@index@operation_';
 const CHUNK_SIZE = 5000;
 const CHUNK_PREFIX = 'manage@index_';
 const MERGE_LIMIT = 100;
+export const MERGE_INTERVAL_MS = 1000;
+const BACKGROUND_BATCHES = 2;
+// 前后台共用一次请求的 1000 次内部服务调用，给文件列表回退、鉴权和到期清理留出余量。
+const MERGE_BUDGET = 800;
 // 给其他节点留出读取旧版本的时间。只回收已经发布且不再被引用的分块。
 const RETENTION_MS = 120000;
+
+// 迟到的日志需要额外核对文件，旧分块也可能需要回收，不能只按日志条数估算开销。
+export function trackMergeUsage(db) {
+    const tracked = { remaining: MERGE_BUDGET, background: false };
+    for (const method of ['get', 'getWithMetadata', 'list', 'put', 'delete']) {
+        tracked[method] = async (...args) => {
+            if (tracked.background && tracked.remaining <= 0) throw new Error('Background merge budget exhausted');
+            tracked.remaining--;
+            return db[method](...args);
+        };
+    }
+    return tracked;
+}
 
 export function versionOf(meta) {
     return meta?.version || meta?.lastUpdated || null;
@@ -233,7 +250,11 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
     const parts = partition(files, chunks || [], oldKeys);
     const keys = parts.map((part, i) => part.key || CHUNK_PREFIX + version + '_' + i);
     const now = Date.now();
-    if (meta) await collectRetired(db, meta);
+    const writes = parts.flatMap((part, i) => part.key ? [] : [{ key: keys[i], files: part.files }]);
+    // 先给分块写入、版本检查和冲突时的回收留出额度，剩余额度再用于清理旧数据。
+    const cleanupBudget = db.background ? db.remaining - writes.length * 2 - 2 : Infinity;
+    if (cleanupBudget < 0) return { success: false, deferred: true };
+    if (meta) await collectRetired(db, meta, cleanupBudget);
     const applied = { ...meta?.applied };
     for (const op of operations) applied[op.id] = now;
     const retired = { ...meta?.retired };
@@ -254,7 +275,6 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
     // 先写不可变分块，最后切换清单。发布失败时仍能读取上一次完整快照。
     const staged = [];
     try {
-        const writes = parts.flatMap((part, i) => part.key ? [] : [{ key: keys[i], files: part.files }]);
         await mapLimited(writes, async ({ key, files }) => {
             // 重建期间新增的文件还没有序列化，和临时页中的记录一起发布。
             const data = files.some(file => file.encoded)
@@ -272,17 +292,41 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
         throw error;
     }
     await db.put(META_KEY, JSON.stringify(manifest));
-    return { success: true, metadata: manifest, indexedCount: files.length, lastUpdated: now };
+    const result = { success: true, metadata: manifest, indexedCount: files.length, lastUpdated: now };
+    if (chunks) result.chunks = parts.map(part => part.files);
+    return result;
+}
+
+// 只有上一批已发布、仍有积压时才继续。复用刚写入的分块，避免重新读取整套索引。
+export async function continueMerge(db, files, published) {
+    db.background = true;
+    for (let batch = 0; batch < BACKGROUND_BATCHES; batch++) {
+        // 除了读取日志，至少还要列举一次、核对两次版本并写入清单。
+        if (db.remaining < MERGE_LIMIT + 4) return;
+        await new Promise(resolve => setTimeout(resolve, MERGE_INTERVAL_MS));
+        const { metadata: meta, chunks } = published;
+        if (await getIndexVersion(db) !== meta.version) return;
+        const { operations, more } = await pendingOperations(db, meta);
+        if (!operations.length) return;
+        const updated = await applyOperations(db, files, operations, meta);
+        if (!updated) return;
+        files = updated.files;
+        published = await publish(db, files, {
+            meta, baseVersion: meta.version, chunks, operations,
+            lastOperationAt: updated.lastOperationAt, rebuiltAt: meta.rebuiltAt
+        });
+        if (!published.success || !more) return;
+    }
 }
 
 // 只清理从已发布清单读到的记录，未成功发布的操作始终可重试。
-async function collectRetired(db, meta) {
+async function collectRetired(db, meta, budget) {
     const cutoff = Date.now() - RETENTION_MS;
     const expired = Object.keys(meta.retired || {}).filter(key =>
         key.startsWith(CHUNK_PREFIX) && meta.retired[key] < cutoff && !meta.keys.includes(key)
     ).slice(0, 40);
     const ids = Object.keys(meta.applied || {}).filter(id => meta.applied[id] < cutoff).slice(0, MERGE_LIMIT * 2);
-    if (!expired.length && !ids.length) return;
+    if ((!expired.length && !ids.length) || expired.length + ids.length + 1 > budget) return;
     if (await getIndexVersion(db) !== versionOf(meta)) return;
     await mapLimited(expired, async key => {
         await db.delete(key);
@@ -365,6 +409,8 @@ export async function applyOperations(db, files, operations, meta) {
     for (const [id, metadata] of changes) {
         if (metadata === undefined) lateIds.push(id);
     }
+    // 额度不足时整批留给下次请求，避免核对到一半才中断。
+    if (db.background && lateIds.length > db.remaining - 2) return null;
     // 大批量移动可能涉及数千个键，改为分页列举，避免逐个读取耗尽请求额度。
     if (lateIds.length > 300) {
         let cursor;

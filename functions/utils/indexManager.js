@@ -8,7 +8,8 @@ import {
 } from './uploadTrend.js';
 import {
     META_KEY, OPERATION_PREFIX, getIndexVersion, versionOf, chunkKeys, listRecords, readPage, readDirectorySummary,
-    loadChunks, pendingOperations, applyOperations, publish, newestFirst, mapLimited
+    loadChunks, pendingOperations, applyOperations, publish, newestFirst, mapLimited,
+    MERGE_INTERVAL_MS, trackMergeUsage, continueMerge
 } from './kvIndex.js';
 
 // D1 和 Docker 的文件表随写入即时更新。只有 KV 需要额外记录待合并的操作。
@@ -106,10 +107,10 @@ export async function rebuildIndex(context, progressCallback) {
     }
 }
 
-// 每次只合并有限数量的日志。积压期间查询直接读取文件记录，不把部分结果当成完整列表。
+// 前台只合并一批。仍有积压时直接查询文件记录，后续合并不阻塞响应。
 export async function mergeOperationsToIndex(context, { query, directoriesOnly } = {}) {
     if (checkDatabaseConfig(context.env).usingD1) return { success: true, processedOperations: 0 };
-    const db = getDatabase(context.env);
+    const db = trackMergeUsage(getDatabase(context.env));
     let meta;
     try {
         meta = JSON.parse(await db.get(META_KEY));
@@ -143,13 +144,18 @@ export async function mergeOperationsToIndex(context, { query, directoriesOnly }
         const now = Date.now();
         const index = { files, totalCount: files.length, lastUpdated: now };
         // 同一 KV 键每秒只能写一次，期间直接使用内存中的合并结果。
-        if (!meta.version || now - meta.lastUpdated >= 1000) {
+        if (!meta.version || now - meta.lastUpdated >= MERGE_INTERVAL_MS) {
             try {
                 const result = await publish(db, files, {
                     meta, baseVersion: versionOf(meta), chunks: snapshot.chunks,
                     operations, lastOperationAt, rebuiltAt: meta.rebuiltAt
                 });
                 if (!result.success) return result;
+                if (more && context.waitUntil) {
+                    context.waitUntil(continueMerge(db, files, result).catch(error => {
+                        console.warn('Background index merge deferred:', error);
+                    }));
+                }
             } catch (error) {
                 // 本次查询仍可使用合并结果，未发布的日志会在下次读取时重试。
                 console.warn('Index publication deferred:', error);
