@@ -2,7 +2,7 @@ import {
     readIndex, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
     getIndexInfo, getIndexStorageStats
 } from '../../utils/indexManager.js';
-import { getDatabase } from '../../utils/databaseAdapter.js';
+import { checkDatabaseConfig, getDatabase } from '../../utils/databaseAdapter.js';
 import { getListOperation } from '../../utils/auth/managePermissions.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
 import { maybeCleanupExpiredFiles } from '../../utils/fileExpiryService.js';
@@ -95,9 +95,10 @@ export async function onRequest(context) {
 
         // 特殊操作：清除所有原子操作
         if (action === 'delete-operations') {
-            waitUntil(deleteAllOperations(context));
-
-            return new Response('All operations deleted asynchronously', {
+            const result = await deleteAllOperations(context);
+            const message = result.more ? 'More operations remain. Repeat the request to continue.' : 'All operations deleted';
+            return new Response(message, {
+                status: result.more ? 202 : 200,
                 headers: { "Content-Type": "text/plain", ...corsHeaders }
             });
         }
@@ -119,7 +120,8 @@ export async function onRequest(context) {
                 startDate: url.searchParams.get('trendStartDate'),
                 endDate: url.searchParams.get('trendEndDate')
             });
-            return new Response(JSON.stringify(info), {
+            const databaseType = checkDatabaseConfig(context.env).usingD1 ? 'd1' : 'kv';
+            return new Response(JSON.stringify({ ...info, databaseType }), {
                 status: info.success ? 200 : 503,
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });

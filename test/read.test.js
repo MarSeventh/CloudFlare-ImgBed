@@ -74,7 +74,7 @@ describe('read and list files', () => {
         const pending = info();
         const partial = await route.onRequest(pending);
         assert.equal(partial.status, 200);
-        assert.deepEqual(await partial.json(), { success: true, partial: true, totalFiles: 2, lastUpdated: 123 });
+        assert.deepEqual(await partial.json(), { success: true, databaseType: 'kv', partial: true, totalFiles: 2, lastUpdated: 123 });
         assert.equal(pending.backgroundTasks.length, 0);
 
         await fixture.db.put('manage@index_1', JSON.stringify([{ id: 'b.jpg', metadata: {} }]));
@@ -105,7 +105,7 @@ describe('read and list files', () => {
         });
         const route = await loadFunction('functions/api/manage/list.js', { ...fixture.mocks, ...index });
         const ctx = context('https://test/api/manage/list?dir=album&fileType=image&count=-1&sum=true');
-        for (let i = 0; i < 31; i++) {
+        for (let i = 0; i < 101; i++) {
             const directory = i === 0 ? 'albumish/' : 'album/nested/';
             const fileId = directory + i + (i === 1 ? '.txt' : '.png');
             const metadata = { TimeStamp: i + 1, Directory: directory, FileType: i === 1 ? 'text/plain' : 'image/png' };
@@ -115,10 +115,10 @@ describe('read and list files', () => {
 
         const first = await route.onRequest(ctx);
         assert.equal(first.status, 200);
-        assert.deepEqual(followUps, ['merge-operations']);
-        assert.equal((await first.json()).sum, 29);
+        assert.deepEqual(followUps, []);
+        assert.equal((await first.json()).sum, 99);
         const next = await route.onRequest(ctx);
-        assert.equal((await next.json()).sum, 29);
+        assert.equal((await next.json()).sum, 99);
     });
 
     it('falls back to file records when pending operations cannot be listed and reports a failed fallback', async () => {

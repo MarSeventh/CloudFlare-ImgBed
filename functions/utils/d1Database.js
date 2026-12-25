@@ -313,90 +313,6 @@ D1Database.prototype.listSettings = function(options) {
     });
 };
 
-// ==================== 索引操作 ====================
-
-/**
- * 保存索引操作记录
- */
-D1Database.prototype.putIndexOperation = function(operationId, operation) {
-    var stmt = this.db.prepare(
-        'INSERT OR REPLACE INTO index_operations (id, type, timestamp, data) VALUES (?, ?, ?, ?)'
-    );
-    
-    return stmt.bind(
-        operationId,
-        operation.type,
-        operation.timestamp,
-        JSON.stringify(operation.data)
-    ).run();
-};
-
-/**
- * 获取索引操作记录
- */
-D1Database.prototype.getIndexOperation = function(operationId) {
-    var stmt = this.db.prepare('SELECT * FROM index_operations WHERE id = ?');
-    return stmt.bind(operationId).first().then(function(result) {
-        if (!result) return null;
-        
-        return {
-            type: result.type,
-            timestamp: result.timestamp,
-            data: JSON.parse(result.data)
-        };
-    });
-};
-
-/**
- * 删除索引操作记录
- */
-D1Database.prototype.deleteIndexOperation = function(operationId) {
-    var stmt = this.db.prepare('DELETE FROM index_operations WHERE id = ?');
-    return stmt.bind(operationId).run();
-};
-
-D1Database.prototype.deleteIndexOperations = async function(ids) {
-    const placeholders = ids.map(() => '?').join(',');
-    await this.db.prepare('DELETE FROM index_operations WHERE id IN (' + placeholders + ')').bind(...ids).run();
-};
-
-/**
- * 列出索引操作记录
- */
-D1Database.prototype.listIndexOperations = function(options) {
-    options = options || {};
-    var limit = options.limit || 1000;
-    var processed = options.processed;
-    
-    var query = 'SELECT * FROM index_operations';
-    var params = [];
-    
-    if (processed !== null && processed !== undefined) {
-        query += ' WHERE processed = ?';
-        params.push(processed);
-    }
-    
-    query += ' ORDER BY timestamp, id LIMIT ?';
-    params.push(limit);
-    
-    var stmt = this.db.prepare(query);
-    if (params.length > 0) {
-        stmt = stmt.bind.apply(stmt, params);
-    }
-    return stmt.all().then(function(response) {
-        var results = response.results || [];
-        return results.map(function(row) {
-            return {
-                id: row.id,
-                type: row.type,
-                timestamp: row.timestamp,
-                data: JSON.parse(row.data),
-                processed: row.processed
-            };
-        });
-    });
-};
-
 // ==================== 工具方法 ====================
 
 /**
@@ -430,11 +346,7 @@ D1Database.prototype.extractMetadataFields = function(metadata) {
 D1Database.prototype.put = function(key, value, options) {
     options = options || {};
 
-    if (key.startsWith('manage@index@operation_')) {
-        var operationId = key.replace('manage@index@operation_', '');
-        var operation = JSON.parse(value);
-        return this.putIndexOperation(operationId, operation);
-    } else if (key.startsWith('manage@')) {
+    if (key.startsWith('manage@')) {
         // 所有 manage@ 前缀的键统一存入 settings 表
         var category = key.split('@')[1] || '';
         return this.putSetting(key, value, category);
@@ -447,14 +359,7 @@ D1Database.prototype.put = function(key, value, options) {
  * 通用的get方法，根据key类型自动选择获取位置
  */
 D1Database.prototype.get = function(key) {
-    var self = this;
-
-    if (key.startsWith('manage@index@operation_')) {
-        var operationId = key.replace('manage@index@operation_', '');
-        return this.getIndexOperation(operationId).then(function(operation) {
-            return operation ? JSON.stringify(operation) : null;
-        });
-    } else if (key.startsWith('manage@')) {
+    if (key.startsWith('manage@')) {
         return this.getSetting(key);
     } else {
         return this.getFile(key).then(function(file) {
@@ -467,8 +372,6 @@ D1Database.prototype.get = function(key) {
  * 通用的getWithMetadata方法
  */
 D1Database.prototype.getWithMetadata = function(key) {
-    var self = this;
-
     if (key.startsWith('manage@')) {
         return this.getSetting(key).then(function(value) {
             return value ? { value: value, metadata: {} } : null;
@@ -482,10 +385,7 @@ D1Database.prototype.getWithMetadata = function(key) {
  * 通用的delete方法
  */
 D1Database.prototype.delete = function(key) {
-    if (key.startsWith('manage@index@operation_')) {
-        var operationId = key.replace('manage@index@operation_', '');
-        return this.deleteIndexOperation(operationId);
-    } else if (key.startsWith('manage@')) {
+    if (key.startsWith('manage@')) {
         return this.deleteSetting(key);
     } else {
         return this.deleteFile(key);
@@ -498,18 +398,8 @@ D1Database.prototype.delete = function(key) {
 D1Database.prototype.list = function(options) {
     options = options || {};
     var prefix = options.prefix || '';
-    var self = this;
 
-    if (prefix.startsWith('manage@index@operation_')) {
-        return this.listIndexOperations(options).then(function(operations) {
-            var keys = operations.map(function(op) {
-                return {
-                    name: 'manage@index@operation_' + op.id
-                };
-            });
-            return { keys: keys };
-        });
-    } else if (prefix.startsWith('manage@')) {
+    if (prefix.startsWith('manage@')) {
         return this.listSettings(options);
     } else {
         return this.listFiles(options);

@@ -12,11 +12,11 @@ import { getExpiresAt, buildExpiryMarkerKey } from './fileExpiryHelpers.js';
  * @returns {Object} 数据库适配器实例
  */
 export function createDatabaseAdapter(env) {
-    // 检查是否配置了数据库
-    if (env.img_url && typeof env.img_url.get === 'function') {
+    const { usingKV, usingD1 } = checkDatabaseConfig(env);
+    if (usingKV) {
         // 使用KV存储
         return new KVAdapter(env.img_url);
-    } else if (env.img_d1 && typeof env.img_d1.prepare === 'function') {
+    } else if (usingD1) {
         // 使用D1数据库
         return new D1Database(env.img_d1);
     } else {
@@ -103,47 +103,6 @@ class KVAdapter {
     async listSettings(options) {
         return await this.list(options);
     }
-
-    async putIndexOperation(operationId, operation, options) {
-        const key = 'manage@index@operation_' + operationId;
-        return await this.put(key, JSON.stringify(operation), options);
-    }
-
-    async getIndexOperation(operationId, options) {
-        const key = 'manage@index@operation_' + operationId;
-        const result = await this.get(key, options);
-        return result ? JSON.parse(result) : null;
-    }
-
-    async deleteIndexOperation(operationId, options) {
-        const key = 'manage@index@operation_' + operationId;
-        return await this.delete(key, options);
-    }
-
-    async listIndexOperations(options) {
-        const listOptions = Object.assign({}, options, {
-            prefix: 'manage@index@operation_'
-        });
-        const result = await this.list(listOptions);
-        
-        // 转换格式以匹配D1Database的返回格式
-        const operations = [];
-        for (const item of result.keys) {
-            const operationData = await this.get(item.name);
-            if (operationData) {
-                const operation = JSON.parse(operationData);
-                operations.push({
-                    id: item.name.replace('manage@index@operation_', ''),
-                    type: operation.type,
-                    timestamp: operation.timestamp,
-                    data: operation.data,
-                    processed: false // KV中没有这个字段，默认为false
-                });
-            }
-        }
-        
-        return operations;
-    }
 }
 
 /**
@@ -166,14 +125,14 @@ export function getDatabase(env) {
  * @returns {Object} 配置信息
  */
 export function checkDatabaseConfig(env) {
-    var hasD1 = env.img_d1 && typeof env.img_d1.prepare === 'function';
-    var hasKV = env.img_url && typeof env.img_url.get === 'function';
+    const hasD1 = typeof env.img_d1?.prepare === 'function';
+    const hasKV = typeof env.img_url?.get === 'function';
 
     return {
-        hasD1: hasD1,
-        hasKV: hasKV,
-        usingD1: hasD1,
-        usingKV: !hasD1 && hasKV,
+        hasD1,
+        hasKV,
+        usingD1: !hasKV && hasD1,
+        usingKV: hasKV,
         configured: hasD1 || hasKV
     };
 }

@@ -73,6 +73,7 @@ describe('file expiry', () => {
     describe('user configuration', () => {
         async function userConfig(fileExpiry) {
             const route = await loadFunction('functions/api/userConfig.js', {
+                checkDatabaseConfig: () => ({ usingKV: true }),
                 fetchPageConfig: async () => ({ config: [] }),
                 fetchUploadConfig: async () => ({ fileExpiry }),
             });

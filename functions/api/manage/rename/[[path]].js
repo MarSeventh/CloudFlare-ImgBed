@@ -181,7 +181,7 @@ export async function onRequest(context) {
         await purgePublicFileListCache(url.origin, normalizedFolder, normalizedDist);
 
         // 更新索引
-        waitUntil(moveFileInIndex(context, fileId, newFileId));
+        waitUntil(moveFileInIndex(context, fileId, newFileId, metadata));
 
         return new Response(JSON.stringify({
             success: true,

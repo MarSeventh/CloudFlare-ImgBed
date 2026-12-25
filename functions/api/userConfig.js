@@ -3,6 +3,7 @@
  * 负责读取页面配置并转换为前端可直接使用的用户配置对象
  */
 import { fetchPageConfig, fetchUploadConfig } from "../utils/sysConfig.js";
+import { checkDatabaseConfig } from "../utils/databaseAdapter.js";
 
 export async function onRequest(context) {
     const { env } = context;
@@ -29,6 +30,7 @@ export async function onRequest(context) {
     }
 
     userConfig.serverRuntime = env.SERVER_RUNTIME;
+    userConfig.supportsIndexRebuild = checkDatabaseConfig(env).usingKV;
 
     // 文件有效期：上传页和 API 用户据此展示可选项，最终仍由上传接口按设置校验
     // 字段始终存在，前端据此区分“后端支持但功能关闭”（enabled=false）和“后端尚不支持”（没有该字段）；
