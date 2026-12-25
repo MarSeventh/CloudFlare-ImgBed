@@ -1,10 +1,4 @@
-/**
- * 容量配额管理 API
- * GET: 获取各渠道容量统计（从索引元数据读取）
- * POST: 重新统计容量（触发索引重建）
- */
-
-import { getIndexMeta, rebuildIndex } from '../../utils/indexManager.js';
+import { getIndexMeta } from '../../utils/indexManager.js';
 
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
@@ -14,86 +8,38 @@ const corsHeaders = {
 };
 
 export async function onRequest(context) {
-    const { request, env } = context;
+    const { request } = context;
 
     if (request.method === 'OPTIONS') {
         return new Response(null, { headers: corsHeaders });
     }
 
-    // GET: 获取容量统计（从索引元数据读取，只需 1 次读取）
-    if (request.method === 'GET') {
-        return await getQuotaStats(context);
+    if (request.method !== 'GET' && request.method !== 'POST') {
+        return new Response('Method not allowed', { status: 405, headers: corsHeaders });
     }
 
-    // POST: 重新统计容量（触发索引重建）
-    if (request.method === 'POST') {
-        return await recalculateQuota(context);
-    }
-
-    return new Response('Method not allowed', { status: 405, headers: corsHeaders });
-}
-
-// 获取各渠道容量统计（从索引元数据读取）
-async function getQuotaStats(context) {
+    const refresh = request.method === 'POST';
+    const headers = { 'Content-Type': 'application/json', ...corsHeaders };
     try {
-        const indexMeta = await getIndexMeta(context);
-
-        return new Response(JSON.stringify({
-            success: true,
-            quotaStats: indexMeta.channelStats || {},
-            totalSizeMB: indexMeta.totalSizeMB || 0,
-            totalCount: indexMeta.totalCount || 0,
-            lastUpdated: indexMeta.lastUpdated
-        }), {
-            headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-    } catch (error) {
-        return new Response(JSON.stringify({
-            success: false,
-            error: error.message
-        }), {
-            status: 500,
-            headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
-    }
-}
-
-// 重新统计容量（触发索引重建，会重新计算所有容量统计）
-async function recalculateQuota(context) {
-    try {
-        // 重建索引会自动重新计算所有容量统计
-        const result = await rebuildIndex(context);
-
-        if (!result.success) {
+        const meta = refresh ? await getIndexMeta(context, { refresh: true }) : await getIndexMeta(context);
+        if (!meta.success || !meta.channelStats) {
             return new Response(JSON.stringify({
-                success: false,
-                error: result.error || 'Failed to rebuild index'
-            }), {
-                status: 500,
-                headers: { 'Content-Type': 'application/json', ...corsHeaders }
-            });
+                success: false, error: meta.error || 'Quota statistics unavailable',
+            }), { status: 503, headers });
         }
 
-        // 重建完成后，获取最新的统计数据
-        const indexMeta = await getIndexMeta(context);
-
+        const { channelStats, totalCount, totalSizeMB, lastUpdated } = meta;
+        // 保留查询与手动刷新各自的响应字段。
+        const stats = refresh
+            ? { channelStats, totalUniqueFiles: totalCount, message: 'Quota recalculated successfully' }
+            : { quotaStats: channelStats, lastUpdated };
         return new Response(JSON.stringify({
-            success: true,
-            message: 'Quota recalculated successfully',
-            channelStats: indexMeta.channelStats || {},
-            totalSizeMB: indexMeta.totalSizeMB || 0,
-            totalCount: indexMeta.totalCount || 0,
-            totalUniqueFiles: result.indexedCount
-        }), {
-            headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
+            success: true, totalSizeMB, totalCount, ...stats,
+        }), { headers });
     } catch (error) {
+        console.error('Failed to read quota statistics:', error);
         return new Response(JSON.stringify({
-            success: false,
-            error: error.message
-        }), {
-            status: 500,
-            headers: { 'Content-Type': 'application/json', ...corsHeaders }
-        });
+            success: false, error: 'Quota statistics unavailable',
+        }), { status: 500, headers });
     }
 }
