@@ -7,7 +7,7 @@ import {
     normalizeChannel, incrementStat, createUploadTrendAccumulator, addUploadTrendPoint, finalizeUploadTrend
 } from './uploadTrend.js';
 import {
-    META_KEY, OPERATION_PREFIX, getIndexVersion, versionOf, chunkKeys, listRecords, readPage,
+    META_KEY, OPERATION_PREFIX, getIndexVersion, versionOf, chunkKeys, listRecords, readPage, readDirectorySummary,
     loadChunks, pendingOperations, applyOperations, publish, newestFirst, mapLimited
 } from './kvIndex.js';
 
@@ -67,14 +67,26 @@ export function batchMoveFilesInIndex(context, operations) {
     }, operations.length);
 }
 
-export async function publishRebuiltIndex(context, files, { startedAt, baseVersion }) {
+export async function publishRebuiltIndex(context, files, { startedAt, baseVersion, includeFiles = false }) {
     const db = getDatabase(context.env);
     const meta = baseVersion === 'corrupt' ? null : JSON.parse(await db.get(META_KEY));
     if (meta && versionOf(meta) !== baseVersion) {
         return { success: false, conflict: true, error: 'Index changed during rebuild' };
     }
-    files.sort(newestFirst);
-    return publish(db, files, { meta, baseVersion, rebuiltAt: startedAt });
+    // 文件可能在扫描它所在的页后又被移动或删除。发布前补齐变更，容量和总数也使用同一份结果。
+    const { operations, more } = await pendingOperations(db, meta, startedAt);
+    if (more) return { success: false, conflict: true, error: 'Too many changes during rebuild' };
+
+    let lastOperationAt = meta?.lastOperationAt;
+    if (operations.length) {
+        const updated = await applyOperations(db, files, operations, meta || {});
+        files = updated.files;
+        lastOperationAt = updated.lastOperationAt;
+    } else {
+        files.sort(newestFirst);
+    }
+    const result = await publish(db, files, { meta, baseVersion, rebuiltAt: startedAt, operations, lastOperationAt });
+    return includeFiles ? { ...result, files } : result;
 }
 
 export async function rebuildIndex(context, progressCallback) {
@@ -95,7 +107,7 @@ export async function rebuildIndex(context, progressCallback) {
 }
 
 // 每次只合并有限数量的日志。积压期间查询直接读取文件记录，不把部分结果当成完整列表。
-export async function mergeOperationsToIndex(context, { query } = {}) {
+export async function mergeOperationsToIndex(context, { query, directoriesOnly } = {}) {
     if (checkDatabaseConfig(context.env).usingD1) return { success: true, processedOperations: 0 };
     const db = getDatabase(context.env);
     let meta;
@@ -104,14 +116,24 @@ export async function mergeOperationsToIndex(context, { query } = {}) {
         if (!meta) {
             const startedAt = Date.now();
             const files = await listRecords(db);
-            const result = await publishRebuiltIndex(context, files, { startedAt, baseVersion: null });
+            const result = await publishRebuiltIndex(context, files, { startedAt, baseVersion: null, includeFiles: true });
             if (!result.success) return result;
-            return { success: true, index: { ...result.metadata, files }, processedOperations: 0 };
+            return { success: true, index: { ...result.metadata, files: result.files }, processedOperations: 0 };
         }
         const { operations, more } = await pendingOperations(db, meta);
+        if (!operations.length && directoriesOnly) {
+            const summary = readDirectorySummary(meta);
+            if (summary) {
+                const directories = new Set();
+                for (const entries of summary) {
+                    for (const [dir] of entries) directories.add(dir);
+                }
+                return { success: true, directories: [...directories], processedOperations: 0 };
+            }
+        }
         if (!operations.length && query) {
             const page = await readPage(db, meta, query);
-            if (page) return { success: true, page, processedOperations: 0 };
+            return { success: true, page, processedOperations: 0 };
         }
         const snapshot = await loadChunks(db, meta);
         if (!operations.length) {
@@ -296,7 +318,8 @@ export async function getIndexStorageStats(context) {
 
 export async function getDirectoryTree(context) {
     if (checkDatabaseConfig(context.env).usingD1) return buildTree(await getNativeDirectories(context));
-    const result = await mergeOperationsToIndex(context);
+    const result = await mergeOperationsToIndex(context, { directoriesOnly: true });
+    if (result.directories) return buildTree(result.directories);
     if (!result.success && !result.more) throw new Error(result.error);
     const files = result.more ? await listRecords(getDatabase(context.env)) : result.index.files;
     const directories = new Set(files.map(file => file.metadata.Directory || extractDirectory(file.id)));

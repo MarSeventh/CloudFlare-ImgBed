@@ -1,5 +1,5 @@
 import { publishRebuiltIndex } from '../../../../utils/indexManager.js';
-import { rebuildError, rebuildPageKey, rebuildRoute } from '../../../../utils/indexRebuild.js';
+import { decodeRebuildPage, rebuildError, rebuildPageKey, rebuildRoute } from '../../../../utils/indexRebuild.js';
 
 export const onRequest = rebuildRoute('POST', async (context, db, { sessionId, totalChunks, totalFiles }) => {
   // 空库也应有一页 list 结果，不能凭客户端提交的 0 清空现有索引。
@@ -9,6 +9,7 @@ export const onRequest = rebuildRoute('POST', async (context, db, { sessionId, t
   }
 
   const files = [];
+  const seen = new Set();
   let cursor = null;
   let snapshot;
   // 限制同时读取的页数，避免一次加载所有分页的原始 JSON。
@@ -17,17 +18,16 @@ export const onRequest = rebuildRoute('POST', async (context, db, { sessionId, t
     const count = Math.min(batchSize, totalChunks - start);
     const pages = await Promise.all(Array.from({ length: count }, async (_, offset) => {
       const raw = await db.get(rebuildPageKey(sessionId, start + offset));
-      return JSON.parse(raw);
+      return decodeRebuildPage(raw);
     }));
 
     for (const page of pages) {
       if (!page || page.cursor !== cursor || (snapshot && cursor === null)) {
         return rebuildError('Incomplete index scan.', 409, 'INCOMPLETE');
       }
-      // KV 按键名顺序返回，下一页不应再次出现上一页的末条记录。
-      const last = files.at(-1);
-      if (last && page.files.some(file => file.id === last.id)) {
-        return rebuildError('Overlapping index pages.', 409, 'INCOMPLETE');
+      for (const file of page.files) {
+        if (seen.has(file.id)) return rebuildError('Overlapping index pages.', 409, 'INCOMPLETE');
+        seen.add(file.id);
       }
       if (!snapshot) snapshot = { startedAt: page.startedAt, baseVersion: page.baseVersion };
       files.push(...page.files);

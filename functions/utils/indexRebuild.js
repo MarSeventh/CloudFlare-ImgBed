@@ -1,4 +1,5 @@
 import { checkDatabaseConfig, getDatabase } from './databaseAdapter.js';
+import { newestFirst } from './kvIndex.js';
 
 const headers = {
   'Access-Control-Allow-Origin': '*',
@@ -9,6 +10,29 @@ const headers = {
 
 export function rebuildPageKey(sessionId, chunkId) {
   return `manage@index@rebuild@${sessionId}@${chunkId}`;
+}
+
+// 临时页首行保留排序、目录和容量统计需要的字段。其余每行是一条完整的 JSON，
+// 字符串内的换行由 JSON.stringify 转义，发布分块时可直接复用这些行。
+export function encodeRebuildPage(page, files) {
+  files.sort(newestFirst);
+  const rows = files.map(({ id, metadata }) => [
+    id, metadata.TimeStamp, metadata.Directory, metadata.Channel, metadata.ChannelName, metadata.FileSize
+  ]);
+  const lines = [JSON.stringify({ ...page, rows })];
+  for (const file of files) lines.push(JSON.stringify(file));
+  return lines.join('\n');
+}
+
+export function decodeRebuildPage(value) {
+  if (!value) return null;
+  const lines = value.split('\n');
+  const { rows, ...page } = JSON.parse(lines[0]);
+  if (!rows || rows.length !== lines.length - 1) return null;
+  const files = rows.map(([id, TimeStamp, Directory, Channel, ChannelName, FileSize], i) => ({
+    id, metadata: { TimeStamp, Directory, Channel, ChannelName, FileSize }, encoded: lines[i + 1],
+  }));
+  return { ...page, files };
 }
 
 export function rebuildError(error, status = 400, code) {

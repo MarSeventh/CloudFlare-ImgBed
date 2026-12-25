@@ -3,7 +3,7 @@ import { onRequest as config } from '../functions/api/manage/batch/index/config.
 import { onRequest as chunk } from '../functions/api/manage/batch/index/chunk.js';
 import { onRequest as finalize } from '../functions/api/manage/batch/index/finalize.js';
 import {
-    readIndex, getIndexInfo, mergeOperationsToIndex, addFileToIndex, batchMoveFilesInIndex, removeFileFromIndex
+    readIndex, getIndexInfo, getDirectoryTree, mergeOperationsToIndex, addFileToIndex, batchMoveFilesInIndex, removeFileFromIndex
 } from '../functions/utils/indexManager.js';
 import { createContext } from './helpers/context.js';
 import { memoryDatabase } from './helpers/loadFunction.js';
@@ -62,8 +62,24 @@ describe('KV index updates', () => {
         await removeFileFromIndex(ctx, 'a');
         await batchMoveFilesInIndex(ctx, [{ originalFileId: 'b', newFileId: 'c', metadata: { TimeStamp: 3 } }]);
         await addFileToIndex(ctx, 'd', { TimeStamp: 2 });
-        assert.equal((await call(finalize, env, { sessionId, totalChunks: 1, totalFiles: 3 })).success, true);
+        const published = await call(finalize, env, { sessionId, totalChunks: 1, totalFiles: 3 });
+        assert.equal(published.indexedCount, 2);
+        assert.equal(JSON.parse(await db.get('manage@index@meta')).totalCount, 2);
+        assert.equal((await mergeOperationsToIndex(ctx)).processedOperations, 0);
         assert.deepEqual((await readIndex(ctx)).files.map(file => file.id), ['c', 'd']);
+    });
+
+    it('keeps equal-time uploads on the same page after editing tags', async () => {
+        const db = memoryDatabase();
+        const ctx = createContext('https://test', { env: { img_url: db } });
+        const files = ['a', 'b', 'c'].map(id => ({ id, metadata: { TimeStamp: 1 } }));
+        await db.put('manage@index@meta', JSON.stringify({ totalCount: 3, chunkCount: 1 }));
+        await db.put('manage@index_0', JSON.stringify(files));
+        await addFileToIndex(ctx, 'a', { TimeStamp: 1, Tags: ['edited'] });
+        const page = await readIndex(ctx, { count: 2 });
+        assert.deepEqual(page.files.map(file => file.id), ['a', 'b']);
+        assert.deepEqual(page.files[0].metadata.Tags, ['edited']);
+        assert.equal((await readIndex(ctx, { start: 2 })).files[0].id, 'c');
     });
 
     it('reuses unchanged legacy chunks and paginates directories across chunk boundaries', async () => {
@@ -84,6 +100,24 @@ describe('KV index updates', () => {
         assert.deepEqual(page.files.map(file => file.id), ['a/1', 'a/3']);
         const next = await readIndex(ctx, { directory: 'a', start: 1, count: 1 });
         assert.deepEqual(next.files.map(file => file.id), ['a/3']);
+
+        const get = db.get;
+        const reads = [];
+        db.get = name => {
+            if (name.startsWith('manage@index_')) reads.push(name);
+            return get(name);
+        };
+        const tree = await getDirectoryTree(ctx);
+        assert.equal(tree.children[0].children[0].path, 'a/sub/');
+        assert.deepEqual(reads, []);
+        const filtered = await readIndex(ctx, { directory: 'b', search: '4' });
+        assert.equal(filtered.totalCount, 1);
+        assert.deepEqual(reads, ['manage@index_1']);
+
+        const meta = JSON.parse(await db.get(key));
+        meta.directories[1] = [];
+        await db.put(key, JSON.stringify(meta));
+        assert.deepEqual((await readIndex(ctx, { directory: 'b' })).files, filtered.files);
     });
 });
 
@@ -92,7 +126,7 @@ describe('manual KV index rebuild', () => {
         const db = memoryDatabase();
         const env = { img_url: db };
         const pages = [
-            [{ name: 'chunk_photo.jpg', metadata: { TimeStamp: 1, TgBotToken: 'secret' } }],
+            [{ name: 'chunk_photo.jpg', metadata: { TimeStamp: 1, TgBotToken: 'secret', Description: 'one\n"two"' } }],
             [{ name: 'manage@settings', metadata: { TimeStamp: 3 } }, { name: 'chunk_temp' }],
             [{ name: 'last.png', metadata: { TimeStamp: 2 } }],
         ];
@@ -125,6 +159,7 @@ describe('manual KV index rebuild', () => {
         const index = await readIndex(createContext('https://test', { env }), { count: -1 });
         assert.deepEqual(index.files.map(file => file.id), ['last.png', 'chunk_photo.jpg']);
         assert.equal(index.files[1].metadata.TgBotToken, undefined);
+        assert.equal(index.files[1].metadata.Description, 'one\n"two"');
     });
 
     it('requires an actual empty scan and refuses to overwrite a newer index', async () => {

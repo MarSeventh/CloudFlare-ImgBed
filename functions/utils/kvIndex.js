@@ -1,5 +1,5 @@
 import { isFileRecord } from './fileId.js';
-import { extractDirectory, queryIndexFiles } from './queryIndexFiles.js';
+import { extractDirectory, createIndexQuery } from './queryIndexFiles.js';
 import { stripSensitiveMetadataInPlace } from './metadata/metadataSecurity.js';
 
 export const META_KEY = 'manage@index@meta';
@@ -24,6 +24,10 @@ export async function getIndexVersion(db) {
 }
 
 export function chunkKeys(meta) {
+    if (!Number.isSafeInteger(meta.chunkCount) || meta.chunkCount < 0 || !Number.isSafeInteger(meta.totalCount) ||
+        meta.totalCount < 0 || (meta.keys && meta.keys.length !== meta.chunkCount)) {
+        throw new Error('Invalid index manifest');
+    }
     return meta.keys ?? Array.from({ length: meta.chunkCount }, (_, i) => CHUNK_PREFIX + i);
 }
 
@@ -39,20 +43,16 @@ export async function mapLimited(items, process) {
     return results;
 }
 
+async function readChunk(db, key) {
+    const chunk = JSON.parse(await db.get(key));
+    if (!Array.isArray(chunk)) throw new Error('Missing index chunk');
+    return chunk;
+}
+
 export async function loadChunks(db, meta) {
-    if (!Number.isSafeInteger(meta.chunkCount) || meta.chunkCount < 0 || !Number.isSafeInteger(meta.totalCount)) {
-        throw new Error('Invalid index manifest');
-    }
     const keys = chunkKeys(meta);
-    if (keys.length !== meta.chunkCount) {
-        throw new Error('Invalid index manifest');
-    }
     const files = [];
-    const chunks = await mapLimited(keys, async key => {
-        const chunk = JSON.parse(await db.get(key));
-        if (!Array.isArray(chunk)) throw new Error('Missing index chunk');
-        return chunk;
-    });
+    const chunks = await mapLimited(keys, key => readChunk(db, key));
     for (const chunk of chunks) files.push(...chunk);
     if (files.length !== meta.totalCount) throw new Error('Incomplete index chunks');
     return { files, chunks };
@@ -155,52 +155,82 @@ function directorySummary(parts) {
     return summary;
 }
 
-// 未筛选的列表可通过目录摘要定位页码，只解析当前页涉及的分块。
-export async function readPage(db, meta, options) {
-    const { directory = '', count = 50, start = 0, countOnly, includeSubdirFiles } = options;
-    if (options.search || ['channel', 'listType', 'accessStatus', 'label', 'fileType', 'channelName', 'includeTags', 'excludeTags']
-        .some(key => options[key]?.length)) return;
-    const indexLastUpdated = meta.lastUpdated;
-    if (countOnly && !directory && Number.isSafeInteger(meta.totalCount)) {
-        return { success: true, totalCount: meta.totalCount, indexLastUpdated };
+// 目录摘要只用于加速。旧索引没有摘要，或摘要不完整时，仍可直接读取文件分块。
+export function readDirectorySummary(meta) {
+    if (meta.directories?.length !== meta.chunkCount) return;
+    let total = 0;
+    for (const entries of meta.directories) {
+        if (!Array.isArray(entries)) return;
+        for (const [, count] of entries) total += count;
     }
-    if (!meta.directories || count === -1 && !countOnly) return;
-    const prefix = directory && !directory.endsWith('/') ? directory + '/' : directory;
-    const directories = new Set();
-    const keys = [];
-    let offset = Math.max(start, 0);
-    let remaining = Math.max(count, 1);
-    let totalCount = 0;
-    let directFileCount = 0;
-    let selectedCount = 0;
-    for (const [i, entries] of meta.directories.entries()) {
-        let matches = 0;
-        for (const [dir, size] of entries) {
-            if (!dir.startsWith(prefix)) continue;
-            totalCount += size;
-            if (dir === prefix) directFileCount += size;
-            else directories.add(dir.slice(0, dir.indexOf('/', prefix.length)));
-            if (includeSubdirFiles || dir === prefix) matches += size;
-        }
-        if (countOnly || !matches || remaining <= 0) continue;
-        if (matches <= offset && !keys.length) {
-            offset -= matches;
-            continue;
-        }
-        keys.push(meta.keys[i]);
-        selectedCount += entries.reduce((sum, [, size]) => sum + size, 0);
-        remaining -= matches - (keys.length === 1 ? offset : 0);
-    }
-    if (countOnly) return { success: true, totalCount, indexLastUpdated };
-    const { files } = await loadChunks(db, { keys, chunkCount: keys.length, totalCount: selectedCount });
-    const page = queryIndexFiles(files, { ...options, start: offset }, { indexLastUpdated });
-    return { ...page, totalCount, directFileCount, directories: [...directories], directFolderCount: directories.size };
+    if (total === meta.totalCount) return meta.directories;
 }
 
-export async function publish(db, files, { meta, baseVersion, chunks = [], operations = [], rebuiltAt, lastOperationAt }) {
+// 只有目录筛选时，可从摘要直接确定页码。组合筛选仍要计数，但可跳过整块无关目录。
+export async function readPage(db, meta, options) {
+    const { count = 50, start = 0, countOnly, includeSubdirFiles } = options;
+    const indexLastUpdated = meta.lastUpdated;
+    const query = createIndexQuery(options, { indexLastUpdated });
+    const { prefix } = query;
+    const keys = chunkKeys(meta);
+    if (!query.matches && countOnly && !prefix) {
+        return { success: true, totalCount: meta.totalCount, indexLastUpdated };
+    }
+
+    const directories = new Set();
+    const selected = [];
+    let offset = count === -1 ? 0 : Math.max(start, 0);
+    let remaining = count === -1 ? Infinity : Math.max(count, 1);
+    let totalCount = 0;
+    let directFileCount = 0;
+    let expected = 0;
+    const summary = readDirectorySummary(meta);
+    const useSummary = summary && !query.matches;
+    for (const [i, key] of keys.entries()) {
+        const entries = summary?.[i];
+        if (entries && prefix && !entries.some(([dir]) => dir.startsWith(prefix))) continue;
+        if (useSummary) {
+            let matches = 0;
+            for (const [dir, size] of entries) {
+                if (!dir.startsWith(prefix)) continue;
+                totalCount += size;
+                if (dir === prefix) directFileCount += size;
+                else directories.add(dir.slice(0, dir.indexOf('/', prefix.length)));
+                if (includeSubdirFiles || dir === prefix) matches += size;
+            }
+            if (countOnly || !matches || remaining <= 0) continue;
+            if (matches <= offset && !selected.length) {
+                offset -= matches;
+                continue;
+            }
+            remaining -= matches - (selected.length === 0 ? offset : 0);
+        }
+        selected.push(key);
+        if (entries) expected += entries.reduce((sum, [, size]) => sum + size, 0);
+    }
+
+    // 依次消费小批量分块，避免筛选一页文件时在内存中保留整套索引。
+    const page = useSummary && offset !== start
+        ? createIndexQuery({ ...options, start: offset }, { indexLastUpdated }) : query;
+    let scanned = 0;
+    for (let i = 0; i < selected.length; i += 2) {
+        const chunks = await Promise.all(selected.slice(i, i + 2).map(key => readChunk(db, key)));
+        for (const chunk of chunks) {
+            scanned += chunk.length;
+            page.append(chunk);
+        }
+    }
+    if (scanned !== (summary ? expected : meta.totalCount)) throw new Error('Incomplete index chunks');
+    const result = page.result();
+    if (!useSummary) return result;
+    if (countOnly) return { ...result, totalCount };
+    return { ...result, totalCount, directFileCount, directories: [...directories], directFolderCount: directories.size };
+}
+
+export async function publish(db, files, { meta, baseVersion, chunks, operations = [], rebuiltAt, lastOperationAt }) {
     const version = Date.now() + '_' + crypto.randomUUID();
-    const oldKeys = meta ? chunkKeys(meta) : [];
-    const parts = partition(files, chunks, oldKeys);
+    const oldKeys = chunks ? chunkKeys(meta) : meta?.keys || [];
+    const parts = partition(files, chunks || [], oldKeys);
     const keys = parts.map((part, i) => part.key || CHUNK_PREFIX + version + '_' + i);
     const now = Date.now();
     if (meta) await collectRetired(db, meta);
@@ -208,10 +238,10 @@ export async function publish(db, files, { meta, baseVersion, chunks = [], opera
     for (const op of operations) applied[op.id] = now;
     const retired = { ...meta?.retired };
     // 失败的写入可能留下未发布的分块。完整重建时将它们一并纳入延迟回收。
-    if (rebuiltAt && !operations.length) {
+    if (!chunks) {
         const page = await db.list({ prefix: CHUNK_PREFIX, limit: 1000 });
         for (const { name } of page.keys) {
-            if (/^manage@index_\d+_[a-f0-9-]+_\d+$/.test(name)) retired[name] ??= now;
+            if (/^manage@index_(?:\d+_[a-f0-9-]+_)?\d+$/.test(name)) retired[name] ??= now;
         }
     }
     for (const key of oldKeys) {
@@ -226,7 +256,11 @@ export async function publish(db, files, { meta, baseVersion, chunks = [], opera
     try {
         const writes = parts.flatMap((part, i) => part.key ? [] : [{ key: keys[i], files: part.files }]);
         await mapLimited(writes, async ({ key, files }) => {
-            await db.put(key, JSON.stringify(files));
+            // 重建期间新增的文件还没有序列化，和临时页中的记录一起发布。
+            const data = files.some(file => file.encoded)
+                ? '[' + files.map(file => file.encoded ?? JSON.stringify(file)).join(',') + ']'
+                : JSON.stringify(files);
+            await db.put(key, data);
             staged.push(key);
         });
         if (await getIndexVersion(db) !== baseVersion) {
@@ -260,14 +294,17 @@ async function collectRetired(db, meta) {
     });
 }
 
-export async function pendingOperations(db, meta) {
+export async function pendingOperations(db, meta, since) {
     const ids = [];
     let cursor;
     do {
         const page = await db.list({ prefix: OPERATION_PREFIX, limit: 1000, cursor });
         for (const { name } of page.keys) {
             const id = name.slice(OPERATION_PREFIX.length);
-            if (!meta.applied?.[id]) ids.push(id);
+            if (meta?.applied?.[id]) continue;
+            // 重建前的日志仍留给常规合并核对，不能仅凭时间戳将迟到的操作标记为已处理。
+            if (since && Number(id.split('_', 1)[0]) < since) continue;
+            ids.push(id);
             if (ids.length > MERGE_LIMIT) break;
         }
         if (page.list_complete === false && (!page.cursor || cursor === page.cursor)) {
@@ -341,12 +378,24 @@ export async function applyOperations(db, files, operations, meta) {
     } else {
         await mapLimited(lateIds, async id => {
             const record = await db.getWithMetadata(id);
-            changes.set(id, stripSensitiveMetadataInPlace(record?.metadata || null));
+            changes.set(id, record?.metadata || null);
         });
     }
-    const updated = files.filter(file => !changes.has(file.id));
+    // 更新标签或描述时保留原位置，避免同一毫秒上传的文件在翻页时重复或遗漏。
+    const updated = [];
+    for (const file of files) {
+        if (!changes.has(file.id)) {
+            updated.push(file);
+            continue;
+        }
+        const metadata = changes.get(file.id);
+        if (metadata && metadata.TimeStamp === file.metadata.TimeStamp) {
+            updated.push({ id: file.id, metadata: stripSensitiveMetadataInPlace(metadata) });
+            changes.delete(file.id);
+        }
+    }
     for (const [id, metadata] of changes) {
-        if (metadata) updated.push({ id, metadata });
+        if (metadata) updated.push({ id, metadata: stripSensitiveMetadataInPlace(metadata) });
     }
     updated.sort(newestFirst);
     return { files: updated, lastOperationAt: Math.max(previous, operations.at(-1).timestamp) };
