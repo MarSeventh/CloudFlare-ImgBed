@@ -65,6 +65,34 @@ describe('read and list files', () => {
         assert.deepEqual((await list('dir=album&search=B.PNG')).files.map(file => file.name), ['album/b.png']);
     });
 
+    it('distinguishes a partial index snapshot from unavailable and empty statistics', async () => {
+        const fixture = await managementFixture();
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        const info = () => context('https://test/api/manage/list?action=info');
+        await fixture.db.put('manage@index@meta', JSON.stringify({ chunkCount: 2, totalCount: 2, lastUpdated: 123 }));
+        await fixture.db.put('manage@index_0', JSON.stringify([{ id: 'a.jpg', metadata: {} }]));
+        const pending = info();
+        const partial = await route.onRequest(pending);
+        assert.equal(partial.status, 200);
+        assert.deepEqual(await partial.json(), { success: true, partial: true, totalFiles: 2, lastUpdated: 123 });
+        assert.equal(pending.backgroundTasks.length, 0);
+
+        await fixture.db.put('manage@index_1', JSON.stringify([{ id: 'b.jpg', metadata: {} }]));
+        const full = await (await route.onRequest(info())).json();
+        assert.equal(full.totalFiles, 2);
+        assert.equal(full.typeStats.None, 2);
+
+        await fixture.db.put('manage@index@meta', 'invalid');
+        const unavailable = await route.onRequest(info());
+        assert.equal(unavailable.status, 503);
+        assert.equal((await unavailable.json()).success, false);
+
+        await fixture.seed([]);
+        const empty = await route.onRequest(info());
+        assert.equal(empty.status, 200);
+        assert.equal((await empty.json()).totalFiles, 0);
+    });
+
     it('counts matching files across nested folders while the next index batch is pending', async () => {
         const fixture = await managementFixture();
         await fixture.seed([]);

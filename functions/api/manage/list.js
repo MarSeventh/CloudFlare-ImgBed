@@ -120,6 +120,7 @@ export async function onRequest(context) {
                 endDate: url.searchParams.get('trendEndDate')
             });
             return new Response(JSON.stringify(info), {
+                status: info.success ? 200 : 503,
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });
         }

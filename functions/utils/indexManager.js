@@ -880,15 +880,15 @@ export async function rebuildIndex(context, progressCallback = null) {
  */
 export async function getIndexInfo(context, options = {}) {
     try {
-        const index = await getIndex(context);
-
-        // 检查索引是否成功获取
-        if (index.success === false) {
-            return {
-                success: false,
-                error: 'Failed to retrieve index',
-                message: 'Index is not available or corrupted'
+        const index = await loadChunkedIndex(context);
+        if (!index.success) {
+            // KV 的元数据和分块可能先后生效。统计页仍可展示已记录的总数，无需重新扫描所有文件。
+            const { totalCount, lastUpdated } = index.metadata || {};
+            if (Number.isSafeInteger(totalCount) && totalCount > 0) {
+                return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
             }
+            if (index.missing) context.waitUntil(rebuildIndex(context));
+            return { success: false, error: 'Index unavailable' };
         }
 
         // 统计各渠道文件数量
@@ -932,7 +932,7 @@ export async function getIndexInfo(context, options = {}) {
         };
     } catch (error) {
         console.error('Error getting index info:', error);
-        return null;
+        return { success: false, error: 'Index unavailable' };
     }
 }
 
@@ -1940,15 +1940,16 @@ async function saveChunkedIndex(context, index) {
 async function loadChunkedIndex(context) {
     const { env } = context;
     const db = getDatabase(env);
+    let metadata;
 
     try {
         // 首先获取元数据
         const metadataStr = await db.get(INDEX_META_KEY);
         if (!metadataStr) {
-            throw new Error('Index metadata not found');
+            return { success: false, missing: true };
         }
         
-        const metadata = JSON.parse(metadataStr);
+        metadata = JSON.parse(metadataStr);
         const files = [];
         
         // 并行加载所有分块
@@ -1990,14 +1991,7 @@ async function loadChunkedIndex(context) {
         
     } catch (error) {
         console.error('Error loading chunked index:', error);
-        // 返回空的索引结构
-        return {
-            files: [],
-            lastUpdated: Date.now(),
-            totalCount: 0,
-            lastOperationId: null,
-            success: false,
-        };
+        return { success: false, metadata };
     }
 }
 
