@@ -51,8 +51,8 @@ CREATE TABLE IF NOT EXISTS other_data (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_files_timestamp ON files(timestamp DESC, id);
-CREATE INDEX IF NOT EXISTS idx_files_directory ON files(directory, timestamp DESC, id);
+CREATE INDEX IF NOT EXISTS idx_files_timestamp_id ON files(timestamp DESC, id);
+CREATE INDEX IF NOT EXISTS idx_files_directory_timestamp_id ON files(directory, timestamp DESC, id);
 CREATE INDEX IF NOT EXISTS idx_files_channel ON files(channel);
 CREATE INDEX IF NOT EXISTS idx_files_file_type ON files(file_type);
 CREATE INDEX IF NOT EXISTS idx_files_upload_ip ON files(upload_ip);
