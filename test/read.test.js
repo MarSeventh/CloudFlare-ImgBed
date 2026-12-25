@@ -48,6 +48,7 @@ describe('read and list files', () => {
         const fixture = await managementFixture();
         await fixture.seed([
             ['album/a.png', 'album/'], ['album/b.png', 'album/'], ['album/sub/c.png', 'album/sub/'], ['albumish/d.png', 'albumish/'],
+            ['A&B+#%/100%.png', 'A&B+#%/'],
         ].map(([id, Directory]) => ({ id, metadata: { Channel: 'CloudflareR2', Directory, FileName: id, FileType: 'image/png' } })));
         const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
         const list = async query => {
@@ -66,6 +67,8 @@ describe('read and list files', () => {
         assert.deepEqual(recursive.files.map(file => file.name), ['album/a.png', 'album/b.png', 'album/sub/c.png']);
         assert.equal((await list('dir=album&count=-1&sum=true')).sum, 3);
         assert.deepEqual((await list('dir=album&search=B.PNG')).files.map(file => file.name), ['album/b.png']);
+        const special = await list(new URLSearchParams({ dir: 'A&B+#%/', search: '100%' }));
+        assert.deepEqual(special.files.map(file => file.name), ['A&B+#%/100%.png']);
     });
 
     it('distinguishes a partial index snapshot from unavailable and empty statistics', async () => {
@@ -237,6 +240,9 @@ describe('read and list files', () => {
             assert.deepEqual(listing.files, [{
                 name: 'album/photo.png', metadata: { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1 },
             }]);
+            const percent = await browse.onRequest(request('api/public/list?dir=album&search=%25'));
+            assert.equal(percent.status, 200);
+            assert.deepEqual((await percent.json()).files, []);
             const image = await random.onRequest(request('random?dir=album&orientation=portrait'));
             assert.deepEqual(await image.json(), { url: '/file/album/sub/other.png' });
             const suggestions = await tags.onRequest(request('api/manage/tags/autocomplete?prefix=ph'));

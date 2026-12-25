@@ -33,7 +33,7 @@ export async function onRequest(context) {
     let sum = url.searchParams.get('sum') === 'true';
     let recursive = url.searchParams.get('recursive') === 'true';
     let dir = url.searchParams.get('dir') || '';
-    let search = url.searchParams.get('search') || '';
+    const search = (url.searchParams.get('search') || '').trim();
     let channel = url.searchParams.get('channel') || '';
     let listType = url.searchParams.get('listType') || '';
     let accessStatus = url.searchParams.get('accessStatus') || '';
@@ -42,11 +42,6 @@ export async function onRequest(context) {
     let label = url.searchParams.get('label') || '';
     let fileType = url.searchParams.get('fileType') || '';
     let channelName = url.searchParams.get('channelName') || '';
-
-    // 处理搜索关键字
-    if (search) {
-        search = decodeURIComponent(search).trim();
-    }
 
     // 处理标签参数
     const includeTagsArray = includeTags ? includeTags.split(',').map(t => t.trim()).filter(t => t) : [];

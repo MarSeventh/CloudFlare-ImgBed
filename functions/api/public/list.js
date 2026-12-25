@@ -62,7 +62,7 @@ function isAllowedDirectory(dir, allowedDirs) {
 async function getPublicFileList(context, url, dir, recursive) {
     // 构建缓存键（目录格式去掉末尾的/，与清除缓存时的格式一致）
     const cacheDir = dir.replace(/\/$/, '');
-    const cacheKey = `${url.origin}/api/publicFileList?dir=${cacheDir}&recursive=${recursive}`;
+    const cacheKey = `${url.origin}/api/publicFileList?dir=${encodeURIComponent(cacheDir)}&recursive=${recursive}`;
 
     // 检查缓存中是否有记录
     const cache = caches.default;
@@ -152,10 +152,7 @@ export async function onRequest(context) {
 
         // 获取请求的目录和搜索参数
         let dir = url.searchParams.get('dir') || '';
-        let search = url.searchParams.get('search') || '';
-        if (search) {
-            search = decodeURIComponent(search).trim().toLowerCase();
-        }
+        const search = (url.searchParams.get('search') || '').trim().toLowerCase();
 
         // 获取高级搜索参数
         const recursive = url.searchParams.get('recursive') === 'true';

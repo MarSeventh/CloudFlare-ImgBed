@@ -169,7 +169,8 @@ export async function onRequest(context) {
 async function getRandomFileList(context, url, dir) {
     // 检查缓存中是否有记录，有则直接返回
     const cache = caches.default;
-    const cacheRes = await cache.match(`${url.origin}/api/randomFileList?dir=${dir}`);
+    const cacheKey = `${url.origin}/api/randomFileList?dir=${encodeURIComponent(dir)}`;
+    const cacheRes = await cache.match(cacheKey);
     if (cacheRes) {
         return JSON.parse(await cacheRes.text());
     }
@@ -190,7 +191,7 @@ async function getRandomFileList(context, url, dir) {
     });
 
     // 缓存结果，缓存时间为24小时
-    await cache.put(`${url.origin}/api/randomFileList?dir=${dir}`, new Response(JSON.stringify(allRecords), {
+    await cache.put(cacheKey, new Response(JSON.stringify(allRecords), {
         headers: {
             "Content-Type": "application/json",
         }
