@@ -1,3 +1,4 @@
+import { listPublicFiles, pickRandomFile } from './publicFiles.js';
 import { KVExpiry, buildExpiryMarkerKey } from './expiry.js';
 import { getExpiresAt } from '../../fileExpiryHelpers.js';
 import { stripSensitiveMetadata } from '../../metadata/metadataSecurity.js';
@@ -114,6 +115,14 @@ export class KVAdapter {
         const files = result.more ? await listRecords(this) : result.index.files;
         const directories = new Set(files.map(file => file.metadata.Directory || extractDirectory(file.id)));
         return [...directories];
+    }
+
+    listPublicFiles(options) {
+        return listPublicFiles(this, options);
+    }
+
+    pickRandomFile(options) {
+        return pickRandomFile(this, options);
     }
 
     async listUploadIPs(start, count) {

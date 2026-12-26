@@ -222,7 +222,7 @@ describe('read and list files', () => {
 
     async function listConsumers(readFiles, cache) {
         const dependencies = {
-            ...adaptive, readIndex: readFiles, filterTagsByPrefix,
+            ...adaptive, getDatabase, readIndex: readFiles, filterTagsByPrefix,
             fetchOthersConfig: async () => ({
                 randomImageAPI: { enabled: true, allowedDir: 'album' },
                 publicBrowse: { enabled: true, allowedDir: 'album' },
@@ -242,7 +242,9 @@ describe('read and list files', () => {
             put: async () => assert.fail('A failed lookup must not populate the cache'),
         });
         for (const route of Object.values(routes)) {
-            const response = await route.onRequest(context('https://test/?dir=album'));
+            const response = await route.onRequest(createContext('https://test/?dir=album', {
+                env: { img_d1: { prepare() { throw new Error('Database unavailable'); } } }
+            }));
             assert.equal(response.status, 503);
             assert.equal(response.headers.get('Cache-Control'), 'no-store');
         }
@@ -262,14 +264,23 @@ describe('read and list files', () => {
             const request = path => createContext('https://test/' + path, { env: { img_d1: sqlite } });
             const listing = await (await browse.onRequest(request('api/public/list?dir=album'))).json();
             assert.deepEqual(listing.directories, ['album/sub']);
+            assert.equal(listing.totalCount, 2);
+            assert.equal(listing.fileCount, 1);
             assert.deepEqual(listing.files, [{
                 name: 'album/photo.png', metadata: { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1 },
             }]);
+            const next = await browse.onRequest(request('api/public/list?dir=album&recursive=true&start=1&count=1'));
+            assert.deepEqual((await next.json()).files.map(file => file.name), ['album/sub/other.png']);
             const percent = await browse.onRequest(request('api/public/list?dir=album&search=%25'));
             assert.equal(percent.status, 200);
             assert.deepEqual((await percent.json()).files, []);
             const image = await random.onRequest(request('random?dir=album&orientation=portrait'));
             assert.deepEqual(await image.json(), { url: '/file/album/sub/other.png' });
+            await db.deleteFile('album/sub/other.png');
+            const empty = await random.onRequest(request('random?dir=album&orientation=portrait'));
+            assert.deepEqual(await empty.json(), {});
+            const afterDelete = await browse.onRequest(request('api/public/list?dir=album'));
+            assert.equal((await afterDelete.json()).totalCount, 1);
             const suggestions = await tags.onRequest(request('api/manage/tags/autocomplete?prefix=ph'));
             assert.deepEqual((await suggestions.json()).tags, ['photo']);
         } finally {
@@ -280,7 +291,7 @@ describe('read and list files', () => {
     it('keeps content= working through the random API for records without a known type', async () => {
         const previousCaches = globalThis.caches;
         const route = await loadFunction('functions/random/index.js', {
-            ...adaptive,
+            ...adaptive, ...mocks,
             fetchOthersConfig: async () => ({ randomImageAPI: { enabled: true, allowedDir: '' } }),
         });
         try {

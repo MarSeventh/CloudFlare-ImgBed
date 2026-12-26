@@ -14,7 +14,7 @@ function values(value) {
 }
 
 // 用户传入的筛选值始终通过 bind 绑定。多选项用一个 JSON 参数，避免触及 D1 的参数数量上限。
-function filters(options) {
+export function filters(options) {
     const clauses = [FILE_WHERE];
     const params = [];
     function oneOf(field, choices) {
@@ -95,21 +95,26 @@ function filters(options) {
     return { clauses, params };
 }
 
-function subtree(query, directory, prefix) {
+export function subtree(query, directory, prefix) {
     if (!prefix) return query;
     // 目录前缀以 / 结尾，0 是 / 的下一个字符。范围查询不把 % 和 _ 当通配符，也不受 LIKE 长度限制。
     const upper = prefix.slice(0, -1) + '0';
-    // 缺少目录字段的行按主键范围查找，避免每次打开子目录都扫描全部根目录文件。
-    return {
-        clauses: [...query.clauses, `((directory >= ? AND directory < ?) OR directory = ?
-            OR (id >= ? AND id < ? AND coalesce(directory, '') = '' AND timestamp IS NOT NULL)
-            OR (timestamp IS NULL AND ((${FILE_PATH} >= ? AND ${FILE_PATH} < ?) OR ${FILE_DIRECTORY} = ?)))`],
-        params: [...query.params, prefix, upper, directory, prefix, upper, prefix, upper, directory]
-    };
+    // 已带尾斜杠的目录包含在范围内，再查一次等值会让 SQLite 重读整个目录。
+    const paths = ['(directory >= ? AND directory < ?)'];
+    const params = [...query.params, prefix, upper];
+    if (directory !== prefix) {
+        paths.push('directory = ?');
+        params.push(directory);
+    }
+    // 未拆分目录字段的记录按主键范围查找，避免打开小目录时扫描全部根目录文件。
+    paths.push("(id >= ? AND id < ? AND coalesce(directory, '') = '' AND timestamp IS NOT NULL)");
+    paths.push(`(timestamp IS NULL AND ((${FILE_PATH} >= ? AND ${FILE_PATH} < ?) OR ${FILE_DIRECTORY} = ?))`);
+    params.push(prefix, upper, prefix, upper, directory);
+    return { clauses: [...query.clauses, '(' + paths.join(' OR ') + ')'], params };
 }
 
 // LIMIT -1 让 SQLite 逐行传递路径和时间，避免物化所有匹配记录或对整段 metadata 排序。
-async function summarize(db, query, prefix) {
+export async function summarize(db, query, prefix) {
     const { results } = await db.prepare(`
         WITH matches AS (
             SELECT id, timestamp, directory, ${FILE_TIMESTAMP} AS uploaded, ${FILE_DIRECTORY} AS folder
@@ -139,7 +144,7 @@ async function summarize(db, query, prefix) {
     return { totalCount, directFileCount, directories, legacy };
 }
 
-function directFiles(query, prefix, legacy) {
+export function directFiles(query, prefix, legacy) {
     const { clauses, params } = query;
     if (legacy) {
         clauses.push(`(CASE WHEN ${FILE_DIRECTORY} = '' THEN instr(substr(id, length(?) + 1), '/') = 0
@@ -169,7 +174,7 @@ function parseFile(row, fields) {
     return { id: row.id, metadata };
 }
 
-async function fetchFiles(db, query, timestamp, offset, count, projection) {
+export async function fetchFiles(db, query, timestamp, offset, count, projection) {
     const fields = FILE_PROJECTIONS.get(projection);
     const pageSize = fields ? PROJECTION_PAGE_SIZE : PAGE_SIZE;
     const files = [];
@@ -198,11 +203,11 @@ async function fetchFiles(db, query, timestamp, offset, count, projection) {
 
 // SQLite 的 lower() 只处理 ASCII 字母。需要 Unicode 大小写匹配时，先按其他条件
 // 筛选，只取比较和排序所需的列，再为本页结果读取完整元数据。
-async function queryUnicode(db, options, prefix) {
+export async function queryUnicode(db, options, prefix, publicQuery) {
     const { search, includeTags = [], excludeTags = [], ...other } = options;
-    const tree = subtree(filters(other), options.directory, prefix);
+    const tree = publicQuery || subtree(filters(other), options.directory, prefix);
     const fields = ['id', `${FILE_TIMESTAMP} AS uploaded`, `${FILE_DIRECTORY} AS folder`];
-    if (search) fields.push("coalesce(file_name, json_extract(metadata, '$.FileName')) AS name");
+    if (search && !publicQuery) fields.push("coalesce(file_name, json_extract(metadata, '$.FileName')) AS name");
     if (includeTags.length || excludeTags.length) fields.push("json_extract(metadata, '$.Tags') AS tags");
     const matches = createFileFilter({ search, includeTags, excludeTags });
     const candidates = [];
@@ -230,7 +235,9 @@ async function queryUnicode(db, options, prefix) {
     }
     if (options.countOnly) return { success: true, totalCount, indexLastUpdated: Date.now() };
     candidates.sort((a, b) => b.metadata.TimeStamp - a.metadata.TimeStamp);
-    const result = queryIndexFiles(candidates, {
+    const result = publicQuery ? {
+        totalCount, files: candidates.slice(options.start, options.start + options.count)
+    } : queryIndexFiles(candidates, {
         directory: options.directory, includeSubdirFiles: options.includeSubdirFiles,
         start: options.start, count: options.count
     });
@@ -248,12 +255,16 @@ async function queryUnicode(db, options, prefix) {
     return result;
 }
 
+export function needsUnicodeMatching(text) {
+    const nonAscii = text.replace(/[\x00-\x7f]/g, '');
+    return nonAscii.toLowerCase() !== nonAscii.toUpperCase();
+}
+
 export async function readNativeFiles(db, options = {}) {
     const { directory = '', start = 0, count = 50, includeSubdirFiles = false } = options;
     const prefix = !directory || directory.endsWith('/') ? directory : directory + '/';
     const text = [options.search, ...values(options.includeTags), ...values(options.excludeTags)].join('');
-    const nonAscii = text.replace(/[\x00-\x7f]/g, '');
-    if (nonAscii.toLowerCase() !== nonAscii.toUpperCase()) return queryUnicode(db, options, prefix);
+    if (needsUnicodeMatching(text)) return queryUnicode(db, options, prefix);
     const base = filters(options);
     const tree = subtree(base, directory, prefix);
     const indexLastUpdated = Date.now();

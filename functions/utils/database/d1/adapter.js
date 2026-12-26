@@ -1,3 +1,4 @@
+import { listPublicFiles, pickRandomFile } from './publicFiles.js';
 import { D1Expiry } from './expiry.js';
 import { readNativeFiles, listNativeFilesByIP, listNativeUploadIPs } from './nativeFileQuery.js';
 import { getNativeFileInfo, getNativeDirectories, getNativeFileMeta } from './nativeFileStats.js';
@@ -45,6 +46,14 @@ export class D1Database {
 
     listDirectories() {
         return getNativeDirectories(this.#db);
+    }
+
+    listPublicFiles(options) {
+        return listPublicFiles(this.#db, options);
+    }
+
+    pickRandomFile(options) {
+        return pickRandomFile(this.#db, options);
     }
 
     listUploadIPs(start, count) {
