@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import * as tagHelpers from '../functions/utils/tagHelpers.js';
 import * as responses from '../functions/utils/apiResponse.js';
+import { capabilityModelId } from '../functions/utils/ai/config.js';
 import { isExpired } from '../functions/utils/fileExpiryHelpers.js';
 import { HuggingFaceAPI } from '../functions/utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../functions/utils/storage/webdavAPI.js';
@@ -140,26 +141,43 @@ describe('server-side upload image input', () => {
 });
 
 describe('automatic tagging with server image bytes', () => {
-    async function fixture({ enabled = true, readError = false, providerError = false, empty = false, indexSuccess = true, readImage, globals = {} } = {}) {
+    async function fixture({ enabled = true, readError = false, providerError = false, empty = false, indexSuccess = true, descriptionModel, tagsEnabled = true, readImage, globals = {} } = {}) {
         const db = memoryDatabase();
         const meta = metadata();
         await db.put('photo.png', '', { metadata: meta });
-        const service = await loadFunction('functions/utils/tagService.js', {
-            ...tagHelpers, ...responses, getDatabase: () => db, cleanPersistedMetadata: x => x,
+        const service = await loadFunction('functions/utils/metadata/fileUpdates.js', {
+            ...responses, getDatabase: () => db, cleanPersistedMetadata: x => x,
             batchAddFilesToIndex: async () => ({ success: indexSuccess }), purgePublicFileListCache: async () => {}, purgeRandomFileListCache: async () => {},
         });
         const reader = await readerModule();
         const calls = [];
         let reads = 0;
-        const tags = await loadFunction('functions/utils/ai/uploadTags.js', {
-            ...reader, ...service, getDatabase: () => db, isExpired,
+        const tags = await loadFunction('functions/utils/ai/uploadAnalysis.js', {
+            ...reader, ...service, ...tagHelpers, capabilityModelId, getDatabase: () => db, isExpired,
             readUploadImage: async (...args) => { reads++; if (readError) throw new Error('read failed'); return readImage ? readImage(...args) : reader.readUploadImage(...args); },
             createAIContext: () => ({
-                getConfig: async () => ({ enabled, capabilities: { 'image.tags': { enabled: true, autoTagOnUpload: true } }, execution: { requestDeadlineMs: 25000 } }),
-                invoke: async options => { calls.push(options); if (providerError) throw new Error('provider failed'); return { data: { tags: empty ? [] : ['cat'] } }; },
+                getConfig: async () => ({
+                    enabled, defaultModelId: 'vision',
+                    capabilities: {
+                        'image.tags': { enabled: tagsEnabled, autoTagOnUpload: true },
+                        'image.description': { enabled: !!descriptionModel, autoDescribeOnUpload: true, modelId: descriptionModel }
+                    },
+                    execution: { requestDeadlineMs: 25000, concurrency: 2 }
+                }),
+                invoke: async options => {
+                    calls.push(options);
+                    const keys = [options.capability].flat();
+                    const data = {};
+                    if (keys.includes('image.tags')) {
+                        if (providerError) throw new Error('provider failed');
+                        data.tags = empty ? [] : ['cat'];
+                    }
+                    if (keys.includes('image.description')) data.description = 'A cat.';
+                    return { data };
+                },
             }),
         }, globals);
-        return { db, meta, calls, reads: () => reads, run: () => tags.autoTagUploadedFile({ env: { img_r2: { get: async () => ({ body: new Blob([png]).stream(), size: png.length }) } }, request: new Request('https://test/upload'), autoTagPreview: 'forged' }, 'photo.png', meta) };
+        return { db, meta, calls, reads: () => reads, run: () => tags.analyzeUploadedImage({ env: { img_r2: { get: async () => ({ body: new Blob([png]).stream(), size: png.length }) } }, request: new Request('https://test/upload'), autoTagPreview: 'forged' }, 'photo.png', meta) };
     }
 
     it('recognizes the server-provided bytes without a client preview, then saves tags', async () => {
@@ -179,6 +197,31 @@ describe('automatic tagging with server image bytes', () => {
             if (scenario.readError) assert.equal(f.calls.length, 0);
         });
     }
+
+    it('reads and writes once for automatic tags and descriptions without overwriting manual descriptions', async () => {
+        const f = await fixture({ descriptionModel: 'vision' });
+        let writes = 0;
+        const put = f.db.put;
+        f.db.put = (...args) => { writes++; return put(...args); };
+        assert.equal(await f.run(), true);
+        assert.equal(f.reads(), 1);
+        assert.equal(f.calls.length, 1);
+        assert.equal(writes, 1);
+        assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata, { ...f.meta, Tags: ['cat'], Description: 'A cat.' });
+        await put('photo.png', '', { metadata: { ...f.meta, Description: 'Manual' } });
+        await f.run();
+        assert.equal((await f.db.getWithMetadata('photo.png')).metadata.Description, 'Manual');
+    });
+
+    it('can describe independently or keep a description when another model fails', async () => {
+        for (const tagsEnabled of [false, true]) {
+            const f = await fixture({ tagsEnabled, descriptionModel: 'other', providerError: true });
+            assert.equal(await f.run(), true);
+            assert.equal(f.reads(), 1);
+            assert.equal(f.calls.length, tagsEnabled ? 2 : 1);
+            assert.deepEqual((await f.db.getWithMetadata('photo.png')).metadata, { ...f.meta, Description: 'A cat.' });
+        }
+    });
 
     it('skips replaced or deleted files before downloading anything', async () => {
         const f = await fixture();

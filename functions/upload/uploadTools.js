@@ -4,7 +4,7 @@ import { addFileToIndex } from "../utils/indexManager.js";
 import { getDatabase } from '../utils/databaseAdapter.js';
 import { resolveFileExt } from '../utils/mimeTypes.js';
 import { isUploadFormatAllowed } from '../utils/uploadFormat.js';
-import { autoTagUploadedFile } from '../utils/ai/uploadTags.js';
+import { analyzeUploadedImage } from '../utils/ai/uploadAnalysis.js';
 export { isExtValid, resolveFileExt } from '../utils/mimeTypes.js';
 
 // 统一的响应创建函数
@@ -379,16 +379,15 @@ export async function purgeCDNCache(env, cdnUrl, url, normalizedFolder) {
 export async function endUpload(context, fileId, metadata) {
     const { env, url } = context;
 
+    await addFileToIndex(context, fileId, metadata);
+
     // 清除CDN缓存
     const cdnUrl = `https://${url.hostname}/file/${fileId}`;
     const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
     await purgeCDNCache(env, cdnUrl, url, normalizedFolder);
 
-    // 更新文件索引（索引更新时会自动计算容量统计）
-    await addFileToIndex(context, fileId, metadata);
-
-    // 自动标签属于上传后的后台增强任务，任何失败都不得改变上传结果。
-    await autoTagUploadedFile(context, fileId, metadata);
+    // 上传成功后在后台生成标签和图片描述。
+    await analyzeUploadedImage(context, fileId, metadata);
 }
 
 // 从 request 中解析 ip 地址

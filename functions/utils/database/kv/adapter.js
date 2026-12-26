@@ -1,0 +1,201 @@
+import { KVExpiry, buildExpiryMarkerKey } from './expiry.js';
+import { getExpiresAt } from '../../fileExpiryHelpers.js';
+import { stripSensitiveMetadata } from '../../metadata/metadataSecurity.js';
+import { extractDirectory, queryIndexFiles } from '../queryIndexFiles.js';
+import {
+    normalizeChannel, incrementStat, createUploadTrendAccumulator, addUploadTrendPoint, finalizeUploadTrend
+} from '../uploadTrend.js';
+import { META_KEY, listRecords, newestFirst } from './snapshot.js';
+import { KVFileIndex } from './fileIndex.js';
+
+export class KVAdapter {
+    #kv;
+
+    constructor(kv, waitUntil) {
+        this.#kv = kv;
+        this.expiry = new KVExpiry(this);
+        this.index = new KVFileIndex(kv, waitUntil);
+    }
+
+    type = 'kv';
+    metadataLimit = 1024;
+    deleteBatchSize = 20;
+
+    // 未完成的分块保留一小时，供合并阶段重试。
+    putUploadChunk(key, data, metadata) {
+        return this.put(key, data, { metadata, expirationTtl: 3600 });
+    }
+
+    async queryFiles(options = {}) {
+        const result = await this.index.merge({ query: options });
+        if (result.page) return result.page;
+        if (result.success) {
+            const { files, lastUpdated } = result.index;
+            return queryIndexFiles(files, options, { indexLastUpdated: lastUpdated });
+        }
+        if (!options.fallbackToDatabase && !result.more) throw new Error(result.error);
+        const directory = options.directory || '';
+        const prefix = directory && !directory.endsWith('/') ? directory + '/' : directory;
+        const files = await listRecords(this, prefix);
+        return queryIndexFiles(files, options, { indexed: false });
+    }
+
+    async getFileStats(options = {}) {
+        const result = await this.index.merge();
+        let index = result.index;
+        if (result.more) {
+            const files = await listRecords(this);
+            files.sort(newestFirst);
+            index = { files, totalCount: files.length, lastUpdated: Date.now() };
+        } else if (!result.success) {
+            const { totalCount, lastUpdated } = result.metadata || {};
+            if (Number.isSafeInteger(totalCount) && totalCount > 0) {
+                return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+            }
+            return { success: false, error: 'Index unavailable' };
+        }
+        const publicRecord = file => file && { id: file.id, metadata: stripSensitiveMetadata(file.metadata) };
+        // 统计各渠道文件数量
+        const channelStats = Object.create(null);
+        const directoryStats = Object.create(null);
+        const typeStats = Object.create(null);
+        const uploadTrend = createUploadTrendAccumulator(index.files, options);
+
+        index.files.forEach(file => {
+            const metadata = file.metadata || {};
+
+            // 渠道统计
+            const channel = normalizeChannel(metadata.Channel);
+            incrementStat(channelStats, channel);
+
+            // 目录统计
+            const dir = metadata.Directory || extractDirectory(file.id) || '/';
+            incrementStat(directoryStats, dir);
+
+            // 类型统计
+            let listType = metadata.ListType || 'None';
+            const label = metadata.Label || 'None';
+            if (listType !== 'White' && label === 'adult') {
+                listType = 'Block';
+            }
+            incrementStat(typeStats, listType);
+
+            addUploadTrendPoint(uploadTrend, metadata, channel);
+        });
+
+        return {
+            success: true,
+            totalFiles: index.totalCount,
+            lastUpdated: index.lastUpdated,
+            channelStats,
+            directoryStats,
+            typeStats,
+            uploadTrend: finalizeUploadTrend(uploadTrend),
+            oldestFile: publicRecord(index.files.at(-1)),
+            newestFile: publicRecord(index.files[0])
+        };
+    }
+
+    async getFileMeta({ refresh = false } = {}) {
+        if (refresh) {
+            const result = await this.index.rebuild();
+            return result.success ? { success: true, ...result.metadata } : result;
+        }
+        const meta = JSON.parse(await this.get(META_KEY));
+        if (!meta) return { success: false, error: 'Index unavailable' };
+        const { totalCount, totalSizeMB, channelStats, lastUpdated } = meta;
+        return { success: true, totalCount, totalSizeMB, channelStats, lastUpdated };
+    }
+
+    async listDirectories() {
+        const result = await this.index.merge({ directoriesOnly: true });
+        if (result.directories) return result.directories;
+        if (!result.success && !result.more) throw new Error(result.error);
+        const files = result.more ? await listRecords(this) : result.index.files;
+        const directories = new Set(files.map(file => file.metadata.Directory || extractDirectory(file.id)));
+        return [...directories];
+    }
+
+    async listUploadIPs(start, count) {
+        const { files } = await this.queryFiles({ count: -1, includeSubdirFiles: true });
+        const groups = groupByIP(files).sort((a, b) => b.count - a.count);
+        return groups.slice(start, start + count);
+    }
+
+    async listFilesByIP(ip, start, count) {
+        const { files } = await this.queryFiles({ count: -1, includeSubdirFiles: true });
+        const matches = files.filter(file => file.metadata?.UploadIP === ip);
+        return { files: matches.slice(start, start + count), total: matches.length };
+    }
+
+    // 先写新标记，再保存文件。记录写入失败时，清理任务可以识别多余的标记。
+    async put(key, value, options = {}) {
+        const expiresAt = key.startsWith('manage@') ? null : getExpiresAt(options.metadata);
+        if (expiresAt !== null) {
+            await this.#kv.put(buildExpiryMarkerKey(expiresAt, key), '');
+        }
+        const { previousExpiresAt, ...storageOptions } = options;
+        const result = await this.#kv.put(key, value, storageOptions);
+        if (previousExpiresAt != null && previousExpiresAt !== expiresAt) {
+            await this.expiry.removeMarker(buildExpiryMarkerKey(previousExpiresAt, key));
+        }
+        return result;
+    }
+
+    get(key, options = {}) {
+        return this.#kv.get(key, options);
+    }
+
+    getWithMetadata(key, options = {}) {
+        return this.#kv.getWithMetadata(key, options);
+    }
+
+    delete(key, options = {}) {
+        return this.#kv.delete(key, options);
+    }
+
+    list(options = {}) {
+        return this.#kv.list(options);
+    }
+
+    async deleteFile(fileId, metadata) {
+        await this.delete(fileId);
+        const expiresAt = getExpiresAt(metadata);
+        if (expiresAt !== null) await this.expiry.removeMarker(buildExpiryMarkerKey(expiresAt, fileId));
+    }
+
+    async moveFile(fileId, newFileId, value, metadata) {
+        await this.put(newFileId, value, { metadata });
+        try {
+            await this.deleteFile(fileId, metadata);
+            return true;
+        } catch (error) {
+            // 删除源记录的请求可能已成功，不能再撤销目标文件。
+            console.error('Could not confirm source deletion:', error);
+            return false;
+        }
+    }
+}
+
+function groupByIP(data) {
+    const groups = new Map();
+
+    for (const item of data) {
+        const ip = item.metadata?.UploadIP;
+        if (!ip) continue;
+
+        const group = groups.get(ip);
+        if (group) {
+            group.count++;
+            continue;
+        }
+
+        groups.set(ip, {
+            ip,
+            address: item.metadata?.UploadAddress || '未知',
+            count: 1,
+        });
+    }
+
+    return Array.from(groups.values());
+}

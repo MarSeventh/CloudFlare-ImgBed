@@ -1,15 +1,25 @@
 import assert from 'node:assert/strict';
-import { loadFunction } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
-import { managementFixture } from './helpers/management.js';
+import { sqliteDatabase } from './helpers/database.js';
+import * as scan from '../functions/api/manage/dedup/scan.js';
 
 describe('duplicate scan (read-only, Node-only)', () => {
-    let fixture, scan;
+    let fixture;
 
     beforeEach(async () => {
-        fixture = await managementFixture();
-        scan = await loadFunction('functions/api/manage/dedup/scan.js', fixture.mocks);
+        const { db, sqlite } = await sqliteDatabase();
+        const objects = new Map();
+        const env = {
+            img_d1: sqlite,
+            img_r2: {
+                async get(id) {
+                    return objects.has(id) ? { body: new Response(objects.get(id)).body } : null;
+                },
+            },
+        };
+        fixture = { db, sqlite, objects, env };
     });
+    afterEach(() => fixture.sqlite.db.close());
 
     function ctx(extra = {}) {
         return createContext('https://test/api/manage/dedup/scan', {
@@ -19,24 +29,14 @@ describe('duplicate scan (read-only, Node-only)', () => {
         });
     }
 
-    function seedWithChunks(files, { corruptChunk = false, chunkCount = 1 } = {}) {
-        return (async () => {
-            await fixture.db.put('manage@index@meta', JSON.stringify({ chunkCount, totalCount: files.length }));
-            const chunk = JSON.stringify(files.map(({ id, metadata }) => ({ id, metadata })));
-            if (corruptChunk) {
-                // 存一个无法 JSON.parse 的损坏分片
-                await fixture.db.put('manage@index_0', '{corrupted');
-            } else {
-                await fixture.db.put('manage@index_0', chunk);
-            }
-            // 每个文件同时写记录(fixture.seed 语义)并放 R2 对象内容;真实上传管线都会写 FileSizeBytes
-            for (const file of files) {
-                const meta = { ...file.metadata };
-                if (meta.FileSizeBytes === undefined && !file.noSize) meta.FileSizeBytes = (file.content ?? 'file-content').length;
-                await fixture.db.put(file.id, '', { metadata: meta });
-                fixture.objects.set(file.id, file.content ?? 'file-content');
-            }
-        })();
+    async function seed(files) {
+        for (const file of files) {
+            const meta = { ...file.metadata };
+            const content = file.content ?? 'file-content';
+            if (meta.FileSizeBytes === undefined && !file.noSize) meta.FileSizeBytes = content.length;
+            await fixture.db.put(file.id, '', { metadata: meta });
+            fixture.objects.set(file.id, content);
+        }
     }
 
     it('returns 501 when SERVER_RUNTIME is absent (Workers/Pages even with D1 bound)', async () => {
@@ -47,8 +47,8 @@ describe('duplicate scan (read-only, Node-only)', () => {
         assert.equal((await response.json()).supported, false);
     });
 
-    it('groups identical content and keeps the earliest record regardless of index order', async () => {
-        await seedWithChunks([
+    it('groups identical content and keeps the earliest record regardless of file order', async () => {
+        await seed([
             { id: 'new.png', metadata: { FileName: 'new.png', Channel: 'CloudflareR2', TimeStamp: 300 }, content: 'same' },
             { id: 'old.png', metadata: { FileName: 'old.png', Channel: 'CloudflareR2', TimeStamp: 100 }, content: 'same' },
             { id: 'mid.png', metadata: { FileName: 'mid.png', Channel: 'CloudflareR2', TimeStamp: 200 }, content: 'same' },
@@ -64,8 +64,12 @@ describe('duplicate scan (read-only, Node-only)', () => {
         assert.equal(body.redundantCopies, 2);
     });
 
-    it('reports incompleteness with chunk error details when a chunk fails to parse', async () => {
-        await seedWithChunks([], { corruptChunk: true });
+    it('reports a failed page as an incomplete scan', async () => {
+        const prepare = fixture.sqlite.prepare.bind(fixture.sqlite);
+        fixture.sqlite.prepare = sql => {
+            if (sql.includes('FROM files')) throw new Error('page read failed');
+            return prepare(sql);
+        };
         const body = await (await scan.onRequest(ctx())).json();
         assert.equal(body.complete, false);
         assert.equal(body.chunkErrors.length, 1);
@@ -74,7 +78,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
 
     it('counts unreadable channels as readErrors instead of hashing fallbacks', async () => {
         // 非 R2 渠道无本地绑定 → readErrors,不产生假分组
-        await seedWithChunks([
+        await seed([
             { id: 'tg1.png', metadata: { FileName: 'tg1.png', Channel: 'TelegramNew', TimeStamp: 1 }, content: 'same' },
             { id: 'tg2.png', metadata: { FileName: 'tg2.png', Channel: 'TelegramNew', TimeStamp: 2 }, content: 'same' },
         ]);
@@ -86,7 +90,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
     });
 
     it('skips oversized files and reports them separately', async () => {
-        await seedWithChunks([
+        await seed([
             { id: 'big.png', metadata: { FileName: 'big.png', Channel: 'CloudflareR2', TimeStamp: 1, FileSizeBytes: 500 * 1024 * 1024 }, content: 'big' },
         ]);
         const c = createContext('https://test/api/manage/dedup/scan?maxFileMB=100', { method: 'POST', env: { ...fixture.env, SERVER_RUNTIME: 'node' } });
@@ -98,7 +102,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
     });
 
     it('GET probes deployment capability without scanning', async () => {
-        await seedWithChunks([
+        await seed([
             { id: 'a.png', metadata: { FileName: 'a.png', Channel: 'CloudflareR2', TimeStamp: 1 }, content: 'x' },
         ]);
         const c = createContext('https://test/api/manage/dedup/scan', { method: 'GET', env: { ...fixture.env, SERVER_RUNTIME: 'node' } });
@@ -108,7 +112,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
     });
 
     it('stops within the time budget and marks the report timedOut and incomplete', async () => {
-        await seedWithChunks([
+        await seed([
             { id: 'a.png', metadata: { FileName: 'a.png', Channel: 'CloudflareR2', TimeStamp: 1 }, content: 'x' },
             { id: 'b.png', metadata: { FileName: 'b.png', Channel: 'CloudflareR2', TimeStamp: 2 }, content: 'y' },
         ]);
@@ -119,7 +123,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
     });
 
     it('fail-closed: records without a trustworthy FileSizeBytes are skipped, not read unbounded', async () => {
-        await seedWithChunks([
+        await seed([
             { id: 'unknown.png', metadata: { FileName: 'unknown.png', Channel: 'CloudflareR2', TimeStamp: 1 }, content: 'same-bytes', noSize: true },
             { id: 'known.png', metadata: { FileName: 'known.png', Channel: 'CloudflareR2', TimeStamp: 2 }, content: 'same-bytes' },
         ]);
@@ -130,55 +134,51 @@ describe('duplicate scan (read-only, Node-only)', () => {
         assert.equal(body.scanned, 2);
     });
 
-    it('rejects malformed index shapes and repeated IDs without inventing duplicate copies', async () => {
-        for (const chunkCount of [null, -1, 1.5, '1']) {
-            await fixture.db.put('manage@index@meta', JSON.stringify({ chunkCount }));
-            const report = await (await scan.onRequest(ctx())).json();
-            assert.equal(report.complete, false);
-            assert.equal(report.chunkErrors.length, 1);
-        }
-        await seedWithChunks([{ id: 'a.png', metadata: { Channel: 'CloudflareR2' }, content: 'x' }]);
-        await fixture.db.put('manage@index_0', JSON.stringify([null, { id: 'a.png' }, { id: 'a.png' }]));
+    it('paginates files, excluding expired files and temporary uploads', async () => {
+        await seed([
+            ...Array.from({ length: 260 }, (_, i) => ({
+                id: 'f' + i, metadata: { Channel: 'CloudflareR2', TimeStamp: i + 1 },
+            })),
+            { id: 'expired', metadata: { Channel: 'CloudflareR2', TimeStamp: 1, ExpiresAt: 10 } },
+            { id: 'chunk_pending', metadata: { uploadId: 'upload', chunkIndex: 0 } },
+        ]);
         const report = await (await scan.onRequest(ctx())).json();
-        assert.equal(report.complete, false);
-        assert.equal(report.recordErrors.length, 2);
-        assert.equal(report.scanned, 1);
-        assert.equal(report.redundantCopies, 0);
+        assert.equal(report.complete, true);
+        assert.equal(report.scanned, 260);
+        assert.equal(report.duplicateGroups[0].count, 260);
     });
 
-    it('does not read storage for a missing KV record with stale index metadata', async () => {
-        await seedWithChunks([{ id: 'gone.png', metadata: { Channel: 'CloudflareR2' } }]);
-        fixture.db.getWithMetadata = async () => ({ value: null, metadata: null });
-        fixture.env.img_r2.get = () => { throw new Error('must not read orphan storage'); };
+    it('does not hash a truncated stream as a complete file', async () => {
+        await seed([{ id: 'a.png', metadata: { Channel: 'CloudflareR2' } }]);
+        fixture.env.img_r2.get = async () => ({ body: new Response('x').body, size: 10 });
         const report = await (await scan.onRequest(ctx())).json();
-        assert.equal(report.recordErrors.length, 1);
-        assert.equal(report.readErrors.length, 0);
+        assert.equal(report.readErrors.length, 1);
+        assert.equal(report.totalGroups, 0);
         assert.equal(report.complete, false);
     });
 
-    it('marks pending or concurrent index changes incomplete without merging them', async () => {
-        await seedWithChunks([{ id: 'a.png', metadata: { Channel: 'CloudflareR2' } }]);
-        const operationKey = 'manage@index@operation_pending';
-        await fixture.db.put(operationKey, JSON.stringify({ type: 'add' }));
-        const before = structuredClone(fixture.db.records);
-        let report = await (await scan.onRequest(ctx())).json();
-        assert.equal(report.complete, false);
-        assert.equal(report.indexChanged, true);
-        assert.deepEqual(fixture.db.records, before);
-
-        await fixture.db.delete(operationKey);
+    it('detects concurrent file edits but ignores changes to settings', async () => {
+        await seed([{ id: 'a.png', metadata: { Channel: 'CloudflareR2' } }]);
         const originalGet = fixture.env.img_r2.get;
         fixture.env.img_r2.get = async id => {
-            await fixture.db.put('manage@index@meta', JSON.stringify({ chunkCount: 1, totalCount: 2 }));
+            await fixture.db.put('manage@sysConfig@upload', '{}');
             return originalGet(id);
         };
-        report = await (await scan.onRequest(ctx())).json();
+        const unchanged = await (await scan.onRequest(ctx())).json();
+        assert.equal(unchanged.complete, true);
+        assert.equal(unchanged.indexChanged, false);
+
+        fixture.env.img_r2.get = async id => {
+            await fixture.db.put(id, '', { metadata: { Channel: 'CloudflareR2', TimeStamp: 2 } });
+            return originalGet(id);
+        };
+        const report = await (await scan.onRequest(ctx())).json();
         assert.equal(report.complete, false);
         assert.equal(report.indexChanged, true);
     });
 
     it('cancels an object that arrives after the scan timed out', async () => {
-        await seedWithChunks([{ id: 'late.png', metadata: { Channel: 'CloudflareR2' } }]);
+        await seed([{ id: 'late.png', metadata: { Channel: 'CloudflareR2' } }]);
         let release;
         let cancelled = false;
         fixture.env.img_r2.get = () => new Promise(resolve => { release = resolve; });
@@ -195,7 +195,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
         // 作者复现:元数据 FileSizeBytes=1,存储对象实际 1.5MB > maxFileMB=1
         // → 不得整读,以存储返回的 obj.size 为准计入 skippedOversized
         const big = 'x'.repeat(1500 * 1024);
-        await seedWithChunks([
+        await seed([
             { id: 'liar.png', metadata: { FileName: 'liar.png', Channel: 'CloudflareR2', TimeStamp: 1, FileSizeBytes: 1 }, content: big },
         ]);
         const origGet = fixture.env.img_r2.get;
@@ -224,7 +224,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
                 controller.enqueue(payload.slice());
             },
         });
-        await seedWithChunks([
+        await seed([
             { id: 'nostreamsize.png', metadata: { FileName: 'nostreamsize.png', Channel: 'CloudflareR2', TimeStamp: 1, FileSizeBytes: 1 }, content: '' },
         ]);
         const origGet = fixture.env.img_r2.get;
@@ -240,7 +240,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
     });
 
     it('keeps the earliest valid timestamp and never treats unknown time as earliest', async () => {
-        await seedWithChunks([
+        await seed([
             { id: 'unknown.png', metadata: { FileName: 'unknown.png', Channel: 'CloudflareR2' }, content: 'same' },
             { id: 'later.png', metadata: { FileName: 'later.png', Channel: 'CloudflareR2', TimeStamp: 300 }, content: 'same' },
             { id: 'earliest.png', metadata: { FileName: 'earliest.png', Channel: 'CloudflareR2', TimeStamp: 100 }, content: 'same' },
@@ -256,7 +256,7 @@ describe('duplicate scan (read-only, Node-only)', () => {
     });
 
     it('flags the group when no member has a usable timestamp', async () => {
-        await seedWithChunks([
+        await seed([
             { id: 'a.png', metadata: { FileName: 'a.png', Channel: 'CloudflareR2' }, content: 'same' },
             { id: 'b.png', metadata: { FileName: 'b.png', Channel: 'CloudflareR2', TimeStamp: 0 }, content: 'same' },
         ]);

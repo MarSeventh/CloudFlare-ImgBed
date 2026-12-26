@@ -29,48 +29,44 @@
 
 # 1. 💡 项目介绍
 
-CloudFlare ImgBed 是支持 Docker 与 Serverless 部署的自建图床和文件托管方案，可将 **Telegram**、**Discord**、**Cloudflare R2**、**S3 兼容存储**、**Hugging Face**、**WebDAV** 等渠道统一接入一个管理界面。项目提供文件管理、身份认证、目录组织、内容审核、RESTful API 与 WebDAV，同时也在不断增加 AI 驱动的图片标签识别等个性化能力，适用于个人图床、网站资源管理和轻量文件分发。 **[查看完整功能 →](https://cfbed.sanyue.de/guide/features.html)**
+CloudFlare ImgBed 是支持 Docker 与 Serverless 部署的自建图床和文件托管方案，可将 **Telegram**、**Discord**、**Cloudflare R2**、**S3 兼容存储**、**Hugging Face**、**WebDAV** 等渠道统一接入一个管理界面。项目提供文件管理、身份认证、目录组织、内容审核、RESTful API 与 WebDAV 功能，同时支持 AI 驱动的图片标签识别、图片描述生成等更加智能化的体验，适用于个人图床、网站资源管理和轻量文件分发。 **[查看完整功能 →](https://cfbed.sanyue.de/guide/features.html)**
 
 https://github.com/user-attachments/assets/5de3b74c-7d55-44f0-834e-0728e4c3e873
 
-**架构一览**
-
 ![CloudFlare ImgBed 技术架构：多端接入、多平台运行时、数据库兼容、统一存储渠道与可扩展 AI 能力](readme/architecture.apng)
 
-基于“同构内核 + 插件化底座”架构，单一核心引擎可无缝运行于 Pages、Workers 或 Docker 容器，并灵活挂载 KV、D1 与 SQLite 等多模态存储。系统通过独立适配器实现元数据与文件载荷的彻底解耦；依托智能通道路由提供动态负载均衡与故障无缝兜底；更内置 AI 原生工作流框架，将可配置的模型、Prompt 与结构化输出深度融入文件处理管线。
+项目采用分层架构，将业务逻辑、运行环境与存储实现解耦。通过统一的适配器接口接入不同的数据库和存储渠道，实现文件内容与元数据的分离，并支持多渠道负载均衡与故障自动切换。AI 功能由独立的服务模块提供，便于扩展模型供应商和应用场景。
 
 ## 🤝 合作伙伴
 
 <table width="100%">
   <tr>
-    <td align="center" width="16%"><strong><a href="https://www.cloudflare.com/">Cloudflare</a></strong></td>
-    <td align="center" width="22%"><a href="https://www.cloudflare.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/cloudflare-logo-dark.png"><img src="readme/partners/cloudflare-logo.png" alt="Cloudflare Logo" width="124"></picture></a></td>
-    <td><sub>入选 Project Alexandria 计划，提供高级 CDN 加速及安全防护。</sub></td>
+    <td align="center" width="22%"><a href="https://www.cloudflare.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/cloudflare-logo-dark.png"><img src="readme/partners/cloudflare-logo.png" alt="Cloudflare Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>入选 Project Alexandria 计划，提供高级 CDN 加速及安全防护。</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://openai.com/">OpenAI</a></strong></td>
-    <td align="center" width="22%"><a href="https://openai.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/openai-logo-dark.png"><img src="readme/partners/openai-logo.png" alt="OpenAI Logo" width="124"></picture></a></td>
-    <td><sub>入选 Codex for Open Source 计划。</sub></td>
+    <td align="center" width="22%"><a href="https://openai.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/openai-logo-dark.png"><img src="readme/partners/openai-logo.png" alt="OpenAI Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>入选 Codex for Open Source 计划，提供高级 AI 模型访问权限及代码安全审计支持。</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://edgeone.ai/?from=github">EdgeOne</a></strong></td>
-    <td align="center" width="22%"><a href="https://edgeone.ai/?from=github"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/edgeone-logo-dark.png"><img src="readme/partners/edgeone-logo.png" alt="EdgeOne Logo" width="124"></picture></a></td>
-    <td><sub>入选开发者合作计划，高级 CDN 加速及安全防护</sub></td>
+    <td align="center" width="22%"><a href="https://qoder.com/"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/qoder-logo-dark.svg"><img src="readme/partners/qoder-logo.svg" alt="Qoder Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>入选 Qoder Developer Pass 计划，提供高级模型访问权限和编程额度。</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://www.hncloud.com/activity/activity_2026summer.html?k=MarSeventh">华纳云</a></strong></td>
-    <td align="center" width="22%"><a href="https://www.hncloud.com/activity/activity_2026summer.html?k=MarSeventh"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/hncloud-logo-dark.png"><img src="readme/partners/hncloud-logo.png" alt="华纳云 Logo" width="124"></picture></a></td>
-    <td><sub>提供稳定、优质的云计算资源，通过本项目链接注册立享超值优惠！</sub></td>
+    <td align="center" width="22%"><a href="https://edgeone.ai/?from=github"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/edgeone-logo-dark.png"><img src="readme/partners/edgeone-logo.png" alt="EdgeOne Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>入选开发者合作计划，提供高级 CDN 加速及安全防护。</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://www.svyun.com/recommend/AELZ0UeMz8K11Zg7pEXC">速维云</a></strong></td>
-    <td align="center" width="22%"><a href="https://www.svyun.com/recommend/AELZ0UeMz8K11Zg7pEXC"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/svyun-logo-dark.png"><img src="readme/partners/svyun-logo.png" alt="速维云 Logo" width="124"></picture></a></td>
-    <td><sub>提供稳定、优质的云计算资源，通过本项目链接注册立享超值优惠！</sub></td>
+    <td align="center" width="22%"><a href="https://www.hncloud.com/activity/activity_2026summer.html?k=MarSeventh"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/hncloud-logo-dark.png"><img src="readme/partners/hncloud-logo.png" alt="华纳云 Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>提供稳定、优质的云计算资源，通过本项目链接注册立享超值优惠！</td>
   </tr>
   <tr>
-    <td align="center" width="16%"><strong><a href="https://linux.do/t/topic/2578561">Linux DO</a></strong></td>
-    <td align="center" width="22%"><a href="https://linux.do/t/topic/2578561"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/linuxdo-logo.png"><img src="readme/partners/linuxdo-logo-light.png" alt="Linux DO Logo" width="124"></picture></a></td>
-    <td><sub>提供社区支持</sub></td>
+    <td align="center" width="22%"><a href="https://www.svyun.com/recommend/AELZ0UeMz8K11Zg7pEXC"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/svyun-logo-dark.png"><img src="readme/partners/svyun-logo.png" alt="速维云 Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>提供稳定、优质的云计算资源，通过本项目链接注册立享超值优惠！</td>
+  </tr>
+  <tr>
+    <td align="center" width="22%"><a href="https://linux.do/t/topic/2578561"><picture><source media="(prefers-color-scheme: dark)" srcset="readme/partners/linuxdo-logo.png"><img src="readme/partners/linuxdo-logo-light.png" alt="Linux DO Logo" width="124" align="absmiddle"></picture></a></td>
+    <td>提供社区支持。</td>
   </tr>
 </table>
 

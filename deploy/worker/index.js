@@ -21,6 +21,7 @@ import * as apiManageBatchIndexChunk from '../../functions/api/manage/batch/inde
 import * as apiManageBatchIndexConfig from '../../functions/api/manage/batch/index/config.js';
 import * as apiManageBatchIndexFinalize from '../../functions/api/manage/batch/index/finalize.js';
 import * as apiManageBatchRestoreChunk from '../../functions/api/manage/batch/restore/chunk.js';
+import * as apiManageAiImages from '../../functions/api/manage/ai/images.js';
 import * as apiManageAiModels from '../../functions/api/manage/ai/models.js';
 import * as apiManageAiTags from '../../functions/api/manage/ai/tags.js';
 import * as apiManageAiTest from '../../functions/api/manage/ai/test.js';
@@ -76,7 +77,7 @@ import * as fileCatchAll from '../../functions/file/[[path]].js';
 import { maybeServeFromCache } from './workerCache.js';
 import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
-import { runExpiryCleanupJob } from '../../functions/utils/fileExpiryService.js';
+import { runMaintenanceJob } from '../../functions/utils/maintenanceService.js';
 
 // ==================== 自动生成的路由表 ====================
 
@@ -85,6 +86,7 @@ const routes = [
     { path: '/api/manage/batch/index/config', module: apiManageBatchIndexConfig, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/batch/index/finalize', module: apiManageBatchIndexFinalize, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/batch/restore/chunk', module: apiManageBatchRestoreChunk, middlewares: [mw_root, mw_api, mw_api_manage] },
+    { path: '/api/manage/ai/images', module: apiManageAiImages, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/ai/models', module: apiManageAiModels, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/ai/tags', module: apiManageAiTags, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/ai/test', module: apiManageAiTest, middlewares: [mw_root, mw_api, mw_api_manage] },
@@ -272,11 +274,10 @@ export default {
         return withProjectHeaders(response);
     },
 
-    // 文件有效期清理：仅在部署时配置了 EXPIRY_CLEANUP_CRON 后由 Cron Trigger 触发
-    // 后台入口不经过 functions/_middleware.js，由 runExpiryCleanupJob 显式标记平台
+    // 使用同一个 Cron Trigger 清理到期文件并维护 KV 索引。
     async scheduled(controller, env, ctx) {
-        ctx.waitUntil(runExpiryCleanupJob(env, 'worker', ctx.waitUntil.bind(ctx)).then(result => {
-            console.log(`Expired files cleanup: ${JSON.stringify(result)}`);
+        ctx.waitUntil(runMaintenanceJob(env, 'worker').then(result => {
+            console.log(`Scheduled maintenance: ${JSON.stringify(result)}`);
         }));
     },
 };

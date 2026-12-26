@@ -1,4 +1,3 @@
-// 列表查询会自动合并索引，超过一批时会沿用查询凭据调用 merge-operations。
 const listPermissions = new Map([
     ['', 'list'],
     ['info', 'list'],

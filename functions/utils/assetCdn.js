@@ -1,5 +1,5 @@
 import { validateBuildManifest } from './assetBuild.js';
-import { getDatabase } from './databaseAdapter.js';
+import { checkDatabaseConfig, getDatabase } from './databaseAdapter.js';
 
 export const ASSET_CDN_START_MARKER = '<!--__SANYUE_ASSET_CDN_START__-->';
 export const ASSET_CDN_END_MARKER = '<!--__SANYUE_ASSET_CDN_END__-->';
@@ -227,7 +227,7 @@ export function assetCdnSettings({ enabled, fixed }, providerId = defaultProvide
 
 export async function resolveAssetCdnConfig(context) {
     try {
-        if (!context?.env?.img_url && !context?.env?.img_d1) {
+        if (!checkDatabaseConfig(context?.env ?? {}).configured) {
             return null;
         }
         const record = await getDatabase(context.env).get(pageSettingsKey);

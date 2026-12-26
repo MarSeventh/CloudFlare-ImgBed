@@ -4,7 +4,7 @@ import { createResponse, checkUploadFormat, selectConsistentChannel, buildUnique
 import { TelegramAPI } from '../utils/storage/telegramAPI';
 import { DiscordAPI } from '../utils/storage/discordAPI';
 import { CreateMultipartUploadCommand, UploadPartCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
-import { getDatabase, checkDatabaseConfig } from '../utils/databaseAdapter.js';
+import { getDatabase } from '../utils/databaseAdapter.js';
 import { fetchPageConfig } from '../utils/sysConfig.js';
 import { resolveFileType } from '../utils/mimeTypes.js';
 
@@ -154,15 +154,9 @@ export async function handleChunkUpload(context) {
             timeoutThreshold: uploadStartTime + 60000 // 1分钟超时阈值
         };
 
-        // 立即保存分块记录和数据，设置过期时间
-        const { usingD1 } = checkDatabaseConfig(env);
-        await db.put(chunkKey, usingD1 ? '' : chunkData, {
-            metadata: initialChunkMetadata,
-            expirationTtl: 3600 // 1小时过期
-        });
-
-        // 同步上传分块到存储端，添加超时保护
-        await uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, usingD1 ? chunkData : undefined);
+        // 首次上传直接使用请求中的数据，避免刚写入分块就从数据库读回。
+        await db.putUploadChunk(chunkKey, chunkData, initialChunkMetadata);
+        await uploadChunkToStorageWithTimeout(context, db, chunkKey, chunkData, initialChunkMetadata);
 
         return createResponse(JSON.stringify({
             success: true,
@@ -212,20 +206,19 @@ export async function handleCleanupRequest(context, uploadId, totalChunks) {
 /* ======= 单个分块上传到不同渠道的存储端 ======= */
 
 // 带超时保护的异步上传分块到存储端
-async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData) {
-    const { env } = context;
-    const db = getDatabase(env);
-    const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
+async function uploadChunkToStorageWithTimeout(context, db, chunkKey, chunkData, metadata) {
+    const { chunkIndex } = metadata;
     const UPLOAD_TIMEOUT = 180000; // 3分钟超时
+    let timer;
 
     try {
         // 设置超时 Promise
         const timeoutPromise = new Promise((_, reject) => {
-            setTimeout(() => reject(new Error('Upload timeout')), UPLOAD_TIMEOUT);
+            timer = setTimeout(() => reject(new Error('Upload timeout')), UPLOAD_TIMEOUT);
         });
 
         // 执行实际上传
-        const uploadPromise = uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData);
+        const uploadPromise = uploadChunkToStorage(context, db, chunkKey, chunkData, metadata);
 
         // 竞速执行
         await Promise.race([uploadPromise, timeoutPromise]);
@@ -235,7 +228,6 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
 
         // 超时或失败时，更新状态为超时/失败
         try {
-            const { usingD1 } = checkDatabaseConfig(env);
             const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
             if (chunkRecord && chunkRecord.metadata) {
                 const isTimeout = error.message === 'Upload timeout';
@@ -247,45 +239,21 @@ async function uploadChunkToStorageWithTimeout(context, chunkIndex, totalChunks,
                     isTimeout: isTimeout
                 };
 
-                // 保留原始数据以便重试（D1模式下不保存二进制数据，避免SQLITE_TOOBIG）
-                await db.put(chunkKey, usingD1 ? '' : chunkRecord.value, {
-                    metadata: errorMetadata,
-                    expirationTtl: 3600
-                });
+                await db.putUploadChunk(chunkKey, chunkRecord.value, errorMetadata);
             }
         } catch (metaError) {
             console.error('Failed to save timeout/error metadata:', metaError);
         }
+    } finally {
+        clearTimeout(timer);
     }
 }
 
 // 异步上传分块到存储端，失败自动重试
-async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel, chunkData) {
-    const { env } = context;
-    const db = getDatabase(env);
-
-    const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
-
+async function uploadChunkToStorage(context, db, chunkKey, chunkData, chunkMetadata) {
+    const { chunkIndex, totalChunks, uploadId, originalFileName, originalFileType, uploadChannel } = chunkMetadata;
     const MAX_RETRIES = 3;
-
     try {
-        let chunkMetadata;
-
-        if (chunkData !== undefined) {
-            const chunkRecord = await db.getWithMetadata(chunkKey);
-            chunkMetadata = (chunkRecord && chunkRecord.metadata) ? chunkRecord.metadata : {};
-        } else {
-            // 从数据库读取分块数据和metadata
-            const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
-            if (!chunkRecord || !chunkRecord.value) {
-                console.error(`Chunk ${chunkIndex} data not found in database`);
-                return;
-            }
-
-            chunkData = chunkRecord.value;
-            chunkMetadata = chunkRecord.metadata;
-        }
-
         for (let retry = 0; retry < MAX_RETRIES; retry++) {
             // 根据渠道上传分块
             let uploadResult = null;
@@ -309,11 +277,7 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
                     completedTime: Date.now()
                 };
 
-                // 只保存metadata，不保存原始数据，设置过期时间
-                await db.put(chunkKey, '', {
-                    metadata: updatedMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
+                await db.putUploadChunk(chunkKey, '', updatedMetadata);
 
                 console.log(`Chunk ${chunkIndex} uploaded successfully to ${uploadChannel}`);
 
@@ -327,12 +291,7 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
                     failedTime: Date.now()
                 };
 
-                // 保留原始数据以便重试（D1模式下不保存二进制数据，避免SQLITE_TOOBIG）
-                const { usingD1: isD1 } = checkDatabaseConfig(env);
-                await db.put(chunkKey, isD1 ? '' : chunkData, {
-                    metadata: failedMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
+                await db.putUploadChunk(chunkKey, chunkData, failedMetadata);
 
                 console.warn(`Chunk ${chunkIndex} upload failed: ${failedMetadata.error}`);
             }
@@ -343,7 +302,6 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
 
         // 发生异常时，确保保留原始数据并标记为失败
         try {
-            const { usingD1: isD1 } = checkDatabaseConfig(env);
             const chunkRecord = await db.getWithMetadata(chunkKey, { type: 'arrayBuffer' });
             if (chunkRecord && chunkRecord.metadata) {
                 const errorMetadata = {
@@ -353,11 +311,7 @@ async function uploadChunkToStorage(context, chunkIndex, totalChunks, uploadId, 
                     failedTime: Date.now()
                 };
 
-                // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                await db.put(chunkKey, isD1 ? '' : chunkRecord.value, {
-                    metadata: errorMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
+                await db.putUploadChunk(chunkKey, chunkRecord.value, errorMetadata);
             }
         } catch (metaError) {
             console.error('Failed to save error metadata:', metaError);
@@ -863,16 +817,12 @@ async function retrySingleChunk(context, chunk, uploadChannel, maxRetries = 5, r
         const totalChunks = chunkRecord.metadata?.totalChunks || 1;
 
         // 更新重试状态
-        const { usingD1: isD1 } = checkDatabaseConfig(env);
         const retryMetadata = {
             ...chunkRecord.metadata,
             status: 'retrying',
         };
 
-        await db.put(chunk.key, isD1 ? '' : chunkData, {
-            metadata: retryMetadata,
-            expirationTtl: 3600
-        });
+        await db.putUploadChunk(chunk.key, chunkData, retryMetadata);
 
         while (retryCount < maxRetries) {
             // 根据渠道重新上传，添加超时保护
@@ -908,11 +858,7 @@ async function retrySingleChunk(context, chunk, uploadChannel, maxRetries = 5, r
                     completedTime: Date.now()
                 };
 
-                // 删除原始数据，只保留上传结果，设置过期时间
-                await db.put(chunk.key, '', {
-                    metadata: updatedMetadata,
-                    expirationTtl: 3600 // 1小时过期
-                });
+                await db.putUploadChunk(chunk.key, '', updatedMetadata);
 
                 console.log(`Chunk ${chunk.index} retry successful after ${retryCount + 1} attempts`);
                 return { success: true, chunk, retryCount: retryCount + 1 };
@@ -931,7 +877,6 @@ async function retrySingleChunk(context, chunk, uploadChannel, maxRetries = 5, r
 
         // 更新重试失败状态
         try {
-            const { usingD1: isD1Retry } = checkDatabaseConfig(env);
             const chunkRecord = await db.getWithMetadata(chunk.key, { type: 'arrayBuffer' });
             if (chunkRecord) {
                 const failedRetryMetadata = {
@@ -939,11 +884,7 @@ async function retrySingleChunk(context, chunk, uploadChannel, maxRetries = 5, r
                     status: isTimeout ? 'retry_timeout' : 'retry_failed'
                 };
 
-                // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                await db.put(chunk.key, isD1Retry ? '' : chunkRecord.value, {
-                    metadata: failedRetryMetadata,
-                    expirationTtl: 3600
-                });
+                await db.putUploadChunk(chunk.key, chunkRecord.value, failedRetryMetadata);
             }
         } catch (metaError) {
             console.error(`Failed to update retry error metadata for chunk ${chunk.index}:`, metaError);
@@ -1039,7 +980,6 @@ export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
                     status = 'timeout';
 
                     // 更新状态为超时
-                    const { usingD1: isD1Status } = checkDatabaseConfig(env);
                     const timeoutMetadata = {
                         ...chunkRecord.metadata,
                         status: 'timeout',
@@ -1047,11 +987,7 @@ export async function checkChunkUploadStatuses(env, uploadId, totalChunks) {
                         timeoutDetectedTime: currentTime
                     };
 
-                    // D1模式下不保存二进制数据，避免SQLITE_TOOBIG
-                    await db.put(chunkKey, isD1Status ? '' : chunkRecord.value, {
-                        metadata: timeoutMetadata,
-                        expirationTtl: 3600
-                    }).catch(err => console.warn(`Failed to update timeout status for chunk ${i}:`, err));
+                    await db.putUploadChunk(chunkKey, chunkRecord.value, timeoutMetadata).catch(err => console.warn(`Failed to update timeout status for chunk ${i}:`, err));
                 }
 
                 let hasData = false;

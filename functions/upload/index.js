@@ -25,13 +25,6 @@ export async function onRequest(context) {  // Contents of context object
     const url = new URL(request.url);
     context.url = url;
 
-    // 读取各项配置，存入 context
-    const securityConfig = data?.securityConfig ?? await fetchSecurityConfig(env);
-    const uploadConfig = await fetchUploadConfig(env, context);
-
-    context.securityConfig = securityConfig;
-    context.uploadConfig = uploadConfig;
-
     // 鉴权
     const requiredPermission = 'upload';
     if (!await userAuthCheck(env, url, request, requiredPermission)) {
@@ -44,8 +37,12 @@ export async function onRequest(context) {  // Contents of context object
         return createResponse('Error: Your IP is blocked', { status: 403 });
     }
 
-    // 检查是否为清理请求
+    // 初始化和清理只需要上传配置，无需为它们查询各渠道的已用容量。
     const cleanupRequest = url.searchParams.get('cleanup') === 'true';
+    const initChunked = url.searchParams.get('initChunked') === 'true';
+    context.securityConfig = data?.securityConfig ?? await fetchSecurityConfig(env);
+    context.uploadConfig = await fetchUploadConfig(env, cleanupRequest || initChunked ? null : context);
+
     if (cleanupRequest) {
         const uploadId = url.searchParams.get('uploadId');
         const totalChunks = parseInt(url.searchParams.get('totalChunks')) || 0;
@@ -53,7 +50,6 @@ export async function onRequest(context) {  // Contents of context object
     }
 
     // 检查是否为初始化分块上传请求
-    const initChunked = url.searchParams.get('initChunked') === 'true';
     if (initChunked) {
         // 分块上传在开始前校验有效期参数，避免传完所有分块才在合并时被拒绝
         const expiry = await resolveUploadExpiry(context);

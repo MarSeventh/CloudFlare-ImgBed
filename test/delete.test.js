@@ -3,7 +3,7 @@ import { loadFunction } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
 import { createDatabaseAdapter } from '../functions/utils/databaseAdapter.js';
-import { buildExpiryMarkerKey, EXPIRY_MARKER_PREFIX } from '../functions/utils/fileExpiryHelpers.js';
+import { buildExpiryMarkerKey, EXPIRY_MARKER_PREFIX } from '../functions/utils/database/kv/expiry.js';
 
 describe('delete files', () => {
     let fixture, single, batch;

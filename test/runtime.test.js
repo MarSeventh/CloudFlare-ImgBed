@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { onRequest } from '../functions/_middleware.js';
 import { withProjectHeaders } from '../functions/utils/projectHeaders.js';
+import { checkDatabaseConfig } from '../functions/utils/databaseAdapter.js';
 import { readFile } from 'node:fs/promises';
 import { loadFunction } from './helpers/loadFunction.js';
 
 describe('deployment runtime', () => {
-    for (const runtime of ['pages', 'worker', 'node']) {
-        it(`sets ${runtime} from the entry context and exposes it to the frontend`, async () => {
+    for (const [runtime, database] of [
+        ['pages', 'kv'], ['pages', 'd1'], ['worker', 'kv'], ['worker', 'd1'], ['node', 'sqlite'],
+    ]) {
+        it(`exposes the ${runtime} runtime and ${database} rebuild capability independently`, async () => {
             const userConfig = await loadFunction('functions/api/userConfig.js', {
+                checkDatabaseConfig,
                 fetchPageConfig: async () => ({ config: [{ id: 'serverRuntime', value: 'incorrect' }] }),
                 fetchUploadConfig: async () => ({}),
             });
             const context = {
-                env: { SERVER_RUNTIME: 'node', img_d1: {} },
+                env: database === 'kv' ? { img_url: { get() {} } } : { img_d1: { prepare() {} } },
                 data: runtime === 'pages' ? {} : { serverRuntime: runtime },
                 next: () => userConfig.onRequest(context),
             };
@@ -22,6 +26,7 @@ describe('deployment runtime', () => {
             assert.equal(context.env.SERVER_RUNTIME, runtime);
             const body = await response.json();
             assert.equal(body.serverRuntime, runtime);
+            assert.equal(body.supportsIndexRebuild, database === 'kv');
             assert.equal(body.autoTagOnUpload, undefined);
         });
     }

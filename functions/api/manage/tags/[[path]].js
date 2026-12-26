@@ -1,5 +1,6 @@
 import { getDatabase } from "../../../utils/databaseAdapter.js";
-import { applyTagItems, validateFileId } from "../../../utils/tagService.js";
+import { applyTagItems } from "../../../utils/tagService.js";
+import { validateFileId } from "../../../utils/metadata/fileUpdates.js";
 import { APIError, json, readJSON, errorResponse } from "../../../utils/apiResponse.js";
 
 export async function onRequest(context) {
