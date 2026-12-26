@@ -11,19 +11,8 @@ const corsHeaders = {
     'Access-Control-Max-Age': '86400',
 };
 
-let othersConfig = {};
-let allowRandom = false;
-
 export async function onRequest(context) {
-    // Contents of context object
-    const {
-      request, // same as existing Worker API
-      env, // same as existing Worker API
-      params, // if filename includes [id] or [[path]]
-      waitUntil, // same as ctx.waitUntil in existing Worker API
-      next, // used for middleware or to fetch assets
-      data, // arbitrary space for passing data between middlewares
-    } = context;
+    const { request, env } = context;
     const requestUrl = new URL(request.url);
 
     // 处理 OPTIONS 预检请求
@@ -32,12 +21,11 @@ export async function onRequest(context) {
     }
 
     // 读取其他设置
-    othersConfig = await fetchOthersConfig(env);
-    allowRandom = othersConfig.randomImageAPI.enabled;
-    const allowedDir = othersConfig.randomImageAPI.allowedDir;
+    const { randomImageAPI } = await fetchOthersConfig(env);
+    const { enabled, allowedDir } = randomImageAPI;
 
     // 检查是否启用了随机图功能
-    if (allowRandom != true) {
+    if (enabled != true) {
         return new Response(JSON.stringify({ error: "Random is disabled" }), { status: 403, headers: corsHeaders });
     }
 
@@ -90,8 +78,12 @@ export async function onRequest(context) {
         return new Response(JSON.stringify({ error: "Directory not allowed" }), { status: 403, headers: corsHeaders });
     }
 
-    // 调用randomFileList接口，读取KV数据库中的所有记录
     let allRecords = await getRandomFileList(context, requestUrl, dir);
+    if (!allRecords) {
+        return Response.json({ error: 'File list unavailable' }, {
+            status: 503, headers: { ...corsHeaders, 'Cache-Control': 'no-store' }
+        });
+    }
 
     // 筛选出符合fileType要求的记录。FileType 缺失或为通用类型时按扩展名兜底，
     // 兼容历史上被记成 application/octet-stream 的图片。
@@ -177,15 +169,19 @@ export async function onRequest(context) {
 async function getRandomFileList(context, url, dir) {
     // 检查缓存中是否有记录，有则直接返回
     const cache = caches.default;
-    const cacheRes = await cache.match(`${url.origin}/api/randomFileList?dir=${dir}`);
+    const cacheKey = `${url.origin}/api/randomFileList?dir=${encodeURIComponent(dir)}`;
+    const cacheRes = await cache.match(cacheKey);
     if (cacheRes) {
         return JSON.parse(await cacheRes.text());
     }
 
-    let allRecords = await readIndex(context, { directory: dir, count: -1, includeSubdirFiles: true, accessStatus: 'normal' });
+    const result = await readIndex(context, {
+        directory: dir, count: -1, includeSubdirFiles: true, accessStatus: 'normal', projection: 'random'
+    });
+    if (!result.success) return null;
 
     // 仅保留记录的name和metadata中的必要字段
-    allRecords = allRecords.files?.map(item => {
+    const allRecords = result.files.map(item => {
         return {
             name: item.id,
             FileType: item.metadata?.FileType,
@@ -195,7 +191,7 @@ async function getRandomFileList(context, url, dir) {
     });
 
     // 缓存结果，缓存时间为24小时
-    await cache.put(`${url.origin}/api/randomFileList?dir=${dir}`, new Response(JSON.stringify(allRecords), {
+    await cache.put(cacheKey, new Response(JSON.stringify(allRecords), {
         headers: {
             "Content-Type": "application/json",
         }

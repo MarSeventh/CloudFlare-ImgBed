@@ -5,6 +5,9 @@ import { createS3Client, normalizeS3UserAgent } from '../functions/utils/storage
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
+import { sqliteDatabase } from './helpers/database.js';
+import { readIndex } from '../functions/utils/indexManager.js';
+import { filterTagsByPrefix } from '../functions/utils/tagHelpers.js';
 import * as fileTools from '../functions/file/fileTools.js';
 import * as imageTransform from '../functions/file/imageTransform.js';
 import * as adaptive from '../functions/random/adaptive.js';
@@ -45,6 +48,7 @@ describe('read and list files', () => {
         const fixture = await managementFixture();
         await fixture.seed([
             ['album/a.png', 'album/'], ['album/b.png', 'album/'], ['album/sub/c.png', 'album/sub/'], ['albumish/d.png', 'albumish/'],
+            ['A&B+#%/100%.png', 'A&B+#%/'],
         ].map(([id, Directory]) => ({ id, metadata: { Channel: 'CloudflareR2', Directory, FileName: id, FileType: 'image/png' } })));
         const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
         const list = async query => {
@@ -63,34 +67,62 @@ describe('read and list files', () => {
         assert.deepEqual(recursive.files.map(file => file.name), ['album/a.png', 'album/b.png', 'album/sub/c.png']);
         assert.equal((await list('dir=album&count=-1&sum=true')).sum, 3);
         assert.deepEqual((await list('dir=album&search=B.PNG')).files.map(file => file.name), ['album/b.png']);
+        const special = await list(new URLSearchParams({ dir: 'A&B+#%/', search: '100%' }));
+        assert.deepEqual(special.files.map(file => file.name), ['A&B+#%/100%.png']);
     });
 
-    it('counts matching files across nested folders while the next index batch is pending', async () => {
+    it('distinguishes a partial index snapshot from unavailable and empty statistics', async () => {
+        const fixture = await managementFixture();
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        const info = () => context('https://test/api/manage/list?action=info');
+        await fixture.db.put('manage@index@meta', JSON.stringify({ chunkCount: 2, totalCount: 2, lastUpdated: 123 }));
+        await fixture.db.put('manage@index_0', JSON.stringify([{ id: 'a.jpg', metadata: {} }]));
+        const pending = info();
+        const partial = await route.onRequest(pending);
+        assert.equal(partial.status, 200);
+        assert.deepEqual(await partial.json(), { success: true, databaseType: 'kv', partial: true, totalFiles: 2, lastUpdated: 123 });
+        assert.equal(pending.backgroundTasks.length, 0);
+
+        await fixture.db.put('manage@index_1', JSON.stringify([{ id: 'b.jpg', metadata: {} }]));
+        const full = await (await route.onRequest(info())).json();
+        assert.equal(full.totalFiles, 2);
+        assert.equal(full.typeStats.None, 2);
+
+        await fixture.db.put('manage@index@meta', 'invalid');
+        const unavailable = await route.onRequest(info());
+        assert.equal(unavailable.status, 503);
+        assert.equal((await unavailable.json()).success, false);
+
+        await fixture.seed([]);
+        const empty = await route.onRequest(info());
+        assert.equal(empty.status, 200);
+        assert.equal((await empty.json()).totalFiles, 0);
+    });
+
+    it('counts all matching files while KV merges one foreground and at most two background batches', async function () {
+        this.timeout(6000);
         const fixture = await managementFixture();
         await fixture.seed([]);
-        const followUps = [];
-        const index = await loadFunction('functions/utils/indexManager.js', fixture.mocks, {
-            fetch: async url => {
-                followUps.push(new URL(url).searchParams.get('action'));
-                return new Response('scheduled');
-            },
-        });
-        const route = await loadFunction('functions/api/manage/list.js', { ...fixture.mocks, ...index });
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
         const ctx = context('https://test/api/manage/list?dir=album&fileType=image&count=-1&sum=true');
-        for (let i = 0; i < 31; i++) {
+        for (let i = 0; i < 301; i++) {
             const directory = i === 0 ? 'albumish/' : 'album/nested/';
             const fileId = directory + i + (i === 1 ? '.txt' : '.png');
             const metadata = { TimeStamp: i + 1, Directory: directory, FileType: i === 1 ? 'text/plain' : 'image/png' };
             await fixture.db.put(fileId, 'record', { metadata });
-            await index.addFileToIndex(ctx, fileId, metadata);
+            await fixture.mocks.addFileToIndex(ctx, fileId, metadata);
         }
 
+        const indexedCount = async () => JSON.parse(await fixture.db.get('manage@index@meta')).totalCount;
         const first = await route.onRequest(ctx);
         assert.equal(first.status, 200);
-        assert.deepEqual(followUps, ['merge-operations']);
-        assert.equal((await first.json()).sum, 29);
+        assert.equal((await first.json()).sum, 299);
+        assert.equal(await indexedCount(), 100);
+        assert.equal(ctx.backgroundTasks.length, 1);
+        await Promise.all(ctx.backgroundTasks);
+        assert.equal(await indexedCount(), 300);
         const next = await route.onRequest(ctx);
-        assert.equal((await next.json()).sum, 29);
+        assert.equal((await next.json()).sum, 299);
     });
 
     it('falls back to file records when pending operations cannot be listed and reports a failed fallback', async () => {
@@ -158,6 +190,63 @@ describe('read and list files', () => {
             assert.equal(response.status, authorized ? 200 : 401);
             assert.equal(reads, authorized ? 1 : 0);
             assert.equal(response.headers.get('Cache-Control'), authorized ? fileTools.FILE_CACHE_CONTROL.PRIVATE : fileTools.FILE_CACHE_CONTROL.NO_STORE);
+        }
+    });
+
+    async function listConsumers(readFiles, cache) {
+        const dependencies = {
+            ...adaptive, readIndex: readFiles, filterTagsByPrefix,
+            fetchOthersConfig: async () => ({
+                randomImageAPI: { enabled: true, allowedDir: 'album' },
+                publicBrowse: { enabled: true, allowedDir: 'album' },
+            }),
+        };
+        const globals = { caches: { default: cache } };
+        return {
+            random: await loadFunction('functions/random/index.js', dependencies, globals),
+            browse: await loadFunction('functions/api/public/list.js', dependencies, globals),
+            tags: await loadFunction('functions/api/manage/tags/autocomplete.js', dependencies),
+        };
+    }
+
+    it('reports unavailable file lists without caching a false empty result', async () => {
+        const routes = await listConsumers(async () => ({ success: false, files: [], directories: [] }), {
+            match: async () => undefined,
+            put: async () => assert.fail('A failed lookup must not populate the cache'),
+        });
+        for (const route of Object.values(routes)) {
+            const response = await route.onRequest(context('https://test/?dir=album'));
+            assert.equal(response.status, 503);
+            assert.equal(response.headers.get('Cache-Control'), 'no-store');
+        }
+    });
+
+    it('uses native file fields for public listings, random orientation and tag suggestions', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            const metadata = { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1, Directory: 'album/', Width: 200, Height: 100 };
+            await db.put('album/photo.png', '', { metadata: { ...metadata, Tags: ['Photo'], UploadIP: 'private' } });
+            await db.put('album/hidden.png', '', { metadata: { ...metadata, ListType: 'Block' } });
+            await db.put('album/sub/other.png', '', { metadata: { ...metadata, Width: 50, Directory: 'album/sub/' } });
+            const { random, browse, tags } = await listConsumers(readIndex, {
+                match: async () => undefined,
+                put: async (url, response) => assert.doesNotMatch(await response.text(), /private|hidden/),
+            });
+            const request = path => createContext('https://test/' + path, { env: { img_d1: sqlite } });
+            const listing = await (await browse.onRequest(request('api/public/list?dir=album'))).json();
+            assert.deepEqual(listing.directories, ['album/sub']);
+            assert.deepEqual(listing.files, [{
+                name: 'album/photo.png', metadata: { FileType: 'image/png', FileSize: '1.20', TimeStamp: 1 },
+            }]);
+            const percent = await browse.onRequest(request('api/public/list?dir=album&search=%25'));
+            assert.equal(percent.status, 200);
+            assert.deepEqual((await percent.json()).files, []);
+            const image = await random.onRequest(request('random?dir=album&orientation=portrait'));
+            assert.deepEqual(await image.json(), { url: '/file/album/sub/other.png' });
+            const suggestions = await tags.onRequest(request('api/manage/tags/autocomplete?prefix=ph'));
+            assert.deepEqual((await suggestions.json()).tags, ['photo']);
+        } finally {
+            sqlite.db.close();
         }
     });
 

@@ -2,7 +2,7 @@ import {
     readIndex, mergeOperationsToIndex, deleteAllOperations, rebuildIndex,
     getIndexInfo, getIndexStorageStats
 } from '../../utils/indexManager.js';
-import { getDatabase } from '../../utils/databaseAdapter.js';
+import { checkDatabaseConfig, getDatabase } from '../../utils/databaseAdapter.js';
 import { getListOperation } from '../../utils/auth/managePermissions.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
 import { maybeCleanupExpiredFiles } from '../../utils/fileExpiryService.js';
@@ -33,7 +33,7 @@ export async function onRequest(context) {
     let sum = url.searchParams.get('sum') === 'true';
     let recursive = url.searchParams.get('recursive') === 'true';
     let dir = url.searchParams.get('dir') || '';
-    let search = url.searchParams.get('search') || '';
+    const search = (url.searchParams.get('search') || '').trim();
     let channel = url.searchParams.get('channel') || '';
     let listType = url.searchParams.get('listType') || '';
     let accessStatus = url.searchParams.get('accessStatus') || '';
@@ -42,11 +42,6 @@ export async function onRequest(context) {
     let label = url.searchParams.get('label') || '';
     let fileType = url.searchParams.get('fileType') || '';
     let channelName = url.searchParams.get('channelName') || '';
-
-    // 处理搜索关键字
-    if (search) {
-        search = decodeURIComponent(search).trim();
-    }
 
     // 处理标签参数
     const includeTagsArray = includeTags ? includeTags.split(',').map(t => t.trim()).filter(t => t) : [];
@@ -95,9 +90,10 @@ export async function onRequest(context) {
 
         // 特殊操作：清除所有原子操作
         if (action === 'delete-operations') {
-            waitUntil(deleteAllOperations(context));
-
-            return new Response('All operations deleted asynchronously', {
+            const result = await deleteAllOperations(context);
+            const message = result.more ? 'More operations remain. Repeat the request to continue.' : 'All operations deleted';
+            return new Response(message, {
+                status: result.more ? 202 : 200,
                 headers: { "Content-Type": "text/plain", ...corsHeaders }
             });
         }
@@ -119,7 +115,9 @@ export async function onRequest(context) {
                 startDate: url.searchParams.get('trendStartDate'),
                 endDate: url.searchParams.get('trendEndDate')
             });
-            return new Response(JSON.stringify(info), {
+            const databaseType = checkDatabaseConfig(context.env).usingD1 ? 'd1' : 'kv';
+            return new Response(JSON.stringify({ ...info, databaseType }), {
+                status: info.success ? 200 : 503,
                 headers: { "Content-Type": "application/json", ...corsHeaders }
             });
         }

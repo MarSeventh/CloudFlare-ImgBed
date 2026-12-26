@@ -62,7 +62,7 @@ function isAllowedDirectory(dir, allowedDirs) {
 async function getPublicFileList(context, url, dir, recursive) {
     // 构建缓存键（目录格式去掉末尾的/，与清除缓存时的格式一致）
     const cacheDir = dir.replace(/\/$/, '');
-    const cacheKey = `${url.origin}/api/publicFileList?dir=${cacheDir}&recursive=${recursive}`;
+    const cacheKey = `${url.origin}/api/publicFileList?dir=${encodeURIComponent(cacheDir)}&recursive=${recursive}`;
 
     // 检查缓存中是否有记录
     const cache = caches.default;
@@ -80,11 +80,10 @@ async function getPublicFileList(context, url, dir, recursive) {
         count: -1,
         includeSubdirFiles: recursive,
         accessStatus: 'normal', // 只返回正常可访问的内容
+        projection: 'public',
     });
 
-    if (!result.success) {
-        return { files: [], directories: [], totalCount: 0, fromCache: false };
-    }
+    if (!result.success) return null;
 
     // 转换文件格式（只保留必要信息）
     const files = result.files.map(file => ({
@@ -153,10 +152,7 @@ export async function onRequest(context) {
 
         // 获取请求的目录和搜索参数
         let dir = url.searchParams.get('dir') || '';
-        let search = url.searchParams.get('search') || '';
-        if (search) {
-            search = decodeURIComponent(search).trim().toLowerCase();
-        }
+        const search = (url.searchParams.get('search') || '').trim().toLowerCase();
 
         // 获取高级搜索参数
         const recursive = url.searchParams.get('recursive') === 'true';
@@ -188,6 +184,11 @@ export async function onRequest(context) {
 
         // 获取文件列表（带缓存）
         const cachedData = await getPublicFileList(context, url, dir, recursive);
+        if (!cachedData) {
+            return Response.json({ error: 'File list unavailable' }, {
+                status: 503, headers: { ...corsHeaders, 'Cache-Control': 'no-store' }
+            });
+        }
 
         // 过滤子目录，只返回允许的目录
         const filteredDirectories = cachedData.directories.filter(subDir => {

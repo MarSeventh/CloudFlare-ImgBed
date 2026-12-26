@@ -12,7 +12,7 @@ export async function loadFunction(path, mocks = {}, globals = {}) {
     globalThis[key] = { mocks, globals };
     let source = await readFile(filename, 'utf8');
     source = source.replace(/^import\s+\{([\s\S]*?)\}\s+from\s+['"]([^'"]+)['"];\r?\n/gm, (_, names, specifier) => {
-        if (/\/(?:fileBatch|fileId|managePermissions|mimeTypes|uploadFormat)(?:\.js)?$/.test(specifier)) {
+        if (/\/(?:fileBatch|fileId|managePermissions|mimeTypes|uploadFormat|queryIndexFiles|uploadTrend|kvIndex|nativeFileQuery|nativeFileStats|metadataSecurity)(?:\.js)?$/.test(specifier)) {
             const modulePath = specifier.endsWith('.js') ? specifier : `${specifier}.js`;
             return `import {${names}} from ${JSON.stringify(pathToFileURL(resolve(dirname(filename), modulePath)).href)};\n`;
         }

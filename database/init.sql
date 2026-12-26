@@ -5,8 +5,6 @@
 -- 注意：在生产环境中使用时请谨慎
 -- DROP TABLE IF EXISTS files;
 -- DROP TABLE IF EXISTS settings;
--- DROP TABLE IF EXISTS index_operations;
--- DROP TABLE IF EXISTS index_metadata;
 -- DROP TABLE IF EXISTS other_data;
 
 -- 执行主要的数据库架构创建
@@ -44,26 +42,6 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE TABLE IF NOT EXISTS index_operations (
-    id TEXT PRIMARY KEY,
-    type TEXT NOT NULL,
-    timestamp INTEGER NOT NULL,
-    data TEXT NOT NULL,
-    processed BOOLEAN DEFAULT FALSE,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS index_metadata (
-    key TEXT PRIMARY KEY,
-    last_updated INTEGER,
-    total_count INTEGER DEFAULT 0,
-    last_operation_id TEXT,
-    chunk_count INTEGER DEFAULT 0,
-    chunk_size INTEGER DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
-);
-
 CREATE TABLE IF NOT EXISTS other_data (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
@@ -73,8 +51,8 @@ CREATE TABLE IF NOT EXISTS other_data (
     updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
-CREATE INDEX IF NOT EXISTS idx_files_timestamp ON files(timestamp DESC);
-CREATE INDEX IF NOT EXISTS idx_files_directory ON files(directory);
+CREATE INDEX IF NOT EXISTS idx_files_timestamp_id ON files(timestamp DESC, id);
+CREATE INDEX IF NOT EXISTS idx_files_directory_timestamp_id ON files(directory, timestamp DESC, id);
 CREATE INDEX IF NOT EXISTS idx_files_channel ON files(channel);
 CREATE INDEX IF NOT EXISTS idx_files_file_type ON files(file_type);
 CREATE INDEX IF NOT EXISTS idx_files_upload_ip ON files(upload_ip);
@@ -85,10 +63,6 @@ CREATE INDEX IF NOT EXISTS idx_files_expires ON files(json_extract(metadata, '$.
     WHERE json_extract(metadata, '$.ExpiresAt') IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS idx_settings_category ON settings(category);
-
-CREATE INDEX IF NOT EXISTS idx_index_operations_timestamp ON index_operations(timestamp);
-CREATE INDEX IF NOT EXISTS idx_index_operations_processed ON index_operations(processed);
-CREATE INDEX IF NOT EXISTS idx_index_operations_type ON index_operations(type);
 
 CREATE INDEX IF NOT EXISTS idx_other_data_type ON other_data(type);
 
@@ -102,12 +76,6 @@ CREATE TRIGGER IF NOT EXISTS update_settings_updated_at
     AFTER UPDATE ON settings
     BEGIN
         UPDATE settings SET updated_at = CURRENT_TIMESTAMP WHERE key = NEW.key;
-    END;
-
-CREATE TRIGGER IF NOT EXISTS update_index_metadata_updated_at 
-    AFTER UPDATE ON index_metadata
-    BEGIN
-        UPDATE index_metadata SET updated_at = CURRENT_TIMESTAMP WHERE key = NEW.key;
     END;
 
 CREATE TRIGGER IF NOT EXISTS update_other_data_updated_at 

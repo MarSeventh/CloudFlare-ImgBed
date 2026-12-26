@@ -39,20 +39,17 @@ export async function onRequest(context) {
             });
         }
 
-        // Read from index (only first 1000 files)
+        // Suggestions come from the most recent 1000 files.
         const result = await readIndex(context, {
             start: 0,
             count: 1000,
+            projection: 'tags',
             includeSubdirFiles: true
         });
 
         if (!result.success) {
-            return new Response(JSON.stringify({
-                error: 'Failed to read index',
-                message: 'Index not available'
-            }), {
-                status: 500,
-                headers: { 'Content-Type': 'application/json' }
+            return Response.json({ error: 'File list unavailable' }, {
+                status: 503, headers: { 'Cache-Control': 'no-store' }
             });
         }
 

@@ -1,12 +1,12 @@
 /**
  * GET /api/manage/dedup/scan：探测 Node 部署支持情况。
- * POST /api/manage/dedup/scan：读取已索引的 R2 文件，以 SHA-256 分组报告重复内容。
+ * POST /api/manage/dedup/scan：分批读取 SQLite 中登记的 R2 文件，以 SHA-256 分组报告重复内容。
  *
  * 扫描不修改记录、索引或存储。每组建议保留有效时间戳最早的记录；
  * 整组时间戳未知时显式标注。单文件上限 100 MiB，总预算 30 秒，参数只能调低。
- * 读取异常、跳过文件、超时或索引变化均标记为不完整；其他渠道报告为不可读。
+ * 读取异常、跳过文件、超时或数据库变化均标记为不完整；其他渠道报告为不可读。
  */
-import { getDatabase } from '../../../utils/databaseAdapter.js';
+import { getExpiresAt } from '../../../utils/fileExpiryHelpers.js';
 
 class ScanTimeoutError extends Error {
     constructor() {
@@ -86,7 +86,11 @@ async function readRecordBytes(env, fileId, meta, maxFileBytes, deadline) {
             void obj.body.cancel().catch(() => {});
             return { oversized: true };
         }
-        return await readBounded(obj.body, maxFileBytes, deadline);
+        const result = await readBounded(obj.body, maxFileBytes, deadline);
+        if (!result.oversized && Number.isFinite(obj.size) && result.bytes.length !== obj.size) {
+            throw new Error('incomplete object read');
+        }
+        return result;
     }
     return null;
 }
@@ -132,150 +136,116 @@ export async function onRequest(context) {
     const deadline = Date.now() + timeoutMs;
     let timedOut = false;
 
-    const db = getDatabase(env);
-
-    // ===== 读取分片索引,显式报告读取失败(含 meta 本身损坏/缺失)=====
-    const INDEX_META_KEY = 'manage@index@meta';
-    const INDEX_KEY = 'manage@index';
-    const meta = { chunkCount: 0 };
+    const db = env.img_d1;
     const chunkErrors = [];
-    let metaStr = null;
-    let metaReadFailed = false;
-    try {
-        metaStr = await withDeadline(() => db.get(INDEX_META_KEY), deadline);
-    } catch (err) {
-        if (err instanceof ScanTimeoutError) {
-            timedOut = true;
-        } else {
-            console.error('dedup scan: failed to read index meta:', err);
-            chunkErrors.push({ chunk: 'meta', error: String(err?.message || err) });
-            metaReadFailed = true;
-        }
-    }
-    if (!metaReadFailed && !timedOut && metaStr !== null && metaStr !== undefined) {
-        try {
-            const parsed = JSON.parse(metaStr);
-            if (!Number.isSafeInteger(parsed?.chunkCount) || parsed.chunkCount < 0) {
-                throw new Error('invalid index chunk count');
-            }
-            meta.chunkCount = parsed.chunkCount;
-        } catch (err) {
-            console.error('dedup scan: failed to parse index meta:', err);
-            chunkErrors.push({ chunk: 'meta', error: String(err?.message || err) });
-        }
-    } else if (!metaReadFailed && !timedOut) {
-        chunkErrors.push({ chunk: 'meta', error: 'index meta missing' });
-    }
-    const entries = [];
-    for (let i = 0; i < (meta.chunkCount || 0); i++) {
-        if (timedOut) break;
-        try {
-            const chunkStr = await withDeadline(() => db.get(`${INDEX_KEY}_${i}`), deadline);
-            if (chunkStr === null || chunkStr === undefined) {
-                // 缺失分片:不能当空数组静默吞掉,否则 scanned 偏少却报完整
-                chunkErrors.push({ chunk: i, error: 'chunk missing' });
-                continue;
-            }
-            const chunk = JSON.parse(chunkStr);
-            if (!Array.isArray(chunk)) throw new Error('invalid index chunk');
-            for (const entry of chunk) entries.push(entry);
-        } catch (err) {
-            if (err instanceof ScanTimeoutError) {
-                timedOut = true;
-                break;
-            }
-            console.error(`dedup scan: failed to read chunk ${i}:`, err);
-            chunkErrors.push({ chunk: i, error: String(err?.message || err) });
-        }
-    }
-
-    // ===== 逐条目读取记录元数据(记录缺失计入 recordErrors)=====
-    const records = [];
     const recordErrors = [];
-    const seen = new Set();
-    for (const entry of entries) {
-        if (timedOut) break;
-        if (typeof entry?.id !== 'string' || !entry.id || seen.has(entry.id)) {
-            recordErrors.push({ id: entry?.id ?? null, error: 'invalid or repeated index entry' });
-            continue;
-        }
-        seen.add(entry.id);
-        try {
-            const rec = await withDeadline(() => db.getWithMetadata(entry.id), deadline);
-            if (!rec || (rec.value === null && rec.metadata === null)) {
-                recordErrors.push({ id: entry.id, error: 'record not found' });
-                continue;
-            }
-            records.push({ id: entry.id, metadata: rec.metadata || {} });
-        } catch (err) {
-            if (err instanceof ScanTimeoutError) {
-                timedOut = true;
-                break;
-            }
-            recordErrors.push({ id: entry.id, error: String(err?.message || err) });
-        }
-    }
-
-    // ===== 按记录元数据定位渠道并读取内容(管理员路径:直接读存储绑定,不经公开 /file/ 路由)=====
     const groups = new Map();
     const readErrors = [];
     const skippedOversized = [];
     let processed = 0;
-    for (const record of records) {
-        if (timedOut) break;
+    let indexChanged = false;
+    let firstExpiry = Infinity;
+
+    async function sha256(bytes) {
+        const digest = await withDeadline(() => crypto.subtle.digest('SHA-256', bytes), deadline);
+        return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    async function scanFile(id, meta) {
+        const expiresAt = getExpiresAt(meta);
+        if (expiresAt !== null) {
+            if (expiresAt <= Date.now()) return;
+            firstExpiry = Math.min(firstExpiry, expiresAt);
+        }
         processed++;
-        const meta = record.metadata || {};
-        // 元数据侧 fail-closed:缺失/非法按超限跳过;实际读取另有 obj.size + 有界流双保险
         const sizeBytes = Number(meta.FileSizeBytes);
         if (!Number.isFinite(sizeBytes) || sizeBytes <= 0 || sizeBytes > maxFileBytes) {
-            skippedOversized.push(record.id);
-            continue;
+            skippedOversized.push(id);
+            return;
         }
         try {
-            const result = await readRecordBytes(env, record.id, meta, maxFileBytes, deadline);
+            const result = await readRecordBytes(env, id, meta, maxFileBytes, deadline);
             if (result === null) {
-                readErrors.push({ id: record.id, error: 'content not readable via storage binding' });
-                continue;
+                readErrors.push({ id, error: 'content not readable via storage binding' });
+                return;
             }
             if (result.oversized) {
-                skippedOversized.push(record.id);
-                continue;
+                skippedOversized.push(id);
+                return;
             }
-            const digest = await withDeadline(() => crypto.subtle.digest('SHA-256', result.bytes), deadline);
-            const hash = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+            const hash = await sha256(result.bytes);
             if (!groups.has(hash)) groups.set(hash, []);
             groups.get(hash).push({
-                id: record.id,
-                name: meta.FileName || record.id,
+                id,
+                name: meta.FileName || id,
                 size: meta.FileSize || '',
                 channel: meta.ChannelName || meta.Channel || '',
                 timestamp: meta.TimeStamp ?? null,
             });
         } catch (err) {
-            if (err instanceof ScanTimeoutError) {
-                timedOut = true;
-                break;
+            if (err instanceof ScanTimeoutError) throw err;
+            readErrors.push({ id, error: String(err?.message || err) });
+        }
+    }
+
+    // SQLite 在当前连接和其他连接上的写入分别反映在 total_changes 和 data_version 中。
+    const version = () => withDeadline(() => db.prepare(
+        'SELECT total_changes() AS changes, data_version AS version FROM pragma_data_version'
+    ).first(), deadline);
+
+    const limit = 256;
+    const readPage = async cursor => {
+        const { results } = await withDeadline(() => db.prepare(`
+            SELECT id, metadata FROM files
+            WHERE id > ? AND id NOT GLOB 'manage@*'
+            ORDER BY id LIMIT ?
+        `).bind(cursor, limit).all(), deadline);
+        const digest = await sha256(new TextEncoder().encode(JSON.stringify(results)));
+        return { results, digest };
+    };
+
+    const pages = [];
+    let page = 0;
+    try {
+        const before = await version();
+        let cursor = '';
+        while (true) {
+            const { results, digest } = await readPage(cursor);
+            pages.push({ cursor, digest });
+            for (const { id, metadata } of results) {
+                let meta;
+                try {
+                    meta = JSON.parse(metadata);
+                } catch {
+                    recordErrors.push({ id, error: 'invalid metadata' });
+                    continue;
+                }
+                // 旧文件可能缺少上传时间，仍可根据渠道读取。临时上传分片不参与扫描。
+                if (!meta?.TimeStamp && !meta?.Channel) continue;
+                await scanFile(id, meta);
             }
-            console.error(`dedup scan: failed to read ${record.id}:`, err);
-            readErrors.push({ id: record.id, error: String(err?.message || err) });
+            if (results.length < limit) break;
+            cursor = results[results.length - 1].id;
+            page++;
         }
+        const after = await version();
+        // 仅在数据库发生写入时复核文件页，避免登录或保存设置使报告失效。
+        if (before.changes !== after.changes || before.version !== after.version) {
+            for (page = 0; page < pages.length; page++) {
+                const current = await readPage(pages[page].cursor);
+                if (current.digest !== pages[page].digest) {
+                    indexChanged = true;
+                    break;
+                }
+            }
+        }
+        if (Date.now() >= firstExpiry) indexChanged = true;
+    } catch (err) {
+        if (err instanceof ScanTimeoutError) timedOut = true;
+        else chunkErrors.push({ chunk: page, error: String(err?.message || err) });
     }
 
-    // 扫描只读取索引快照，不触发索引合并；待处理操作或期间的索引变化须标记不完整。
-    let indexChanged = false;
-    if (!timedOut) {
-        try {
-            const pending = await withDeadline(() => db.list({ prefix: 'manage@index@operation_', limit: 1 }), deadline);
-            const currentMeta = await withDeadline(() => db.get(INDEX_META_KEY), deadline);
-            indexChanged = pending.keys.length > 0 || currentMeta !== metaStr;
-        } catch (err) {
-            if (err instanceof ScanTimeoutError) timedOut = true;
-            else chunkErrors.push({ chunk: 'meta', error: String(err?.message || err) });
-        }
-    }
-
-    // ===== 分组:显式按有效时间戳升序选建议保留(索引为倒序,不能取 items[0];
-    // 缺失/非法时间戳不参与「最早」,排组内末位,整组无效时标注 keepTimestampUnknown)=====
+    // 无法确定上传时间的记录排在最后。
     const duplicateGroups = [];
     let redundantCopies = 0;
     for (const [hash, items] of groups) {
@@ -299,7 +269,7 @@ export async function onRequest(context) {
         redundantCopies += items.length - 1;
     }
 
-    // 完整性 = 未超时 且 分片/记录/内容三类错误与超限跳过全部为零:
+    // 完整性 = 未超时 且 分页/记录/内容三类错误与超限跳过全部为零:
     // 任何文件未能真正读取,都不得报「完整扫描」(哪怕结论恰好也是零重复)
     const complete = !timedOut && !indexChanged
         && chunkErrors.length === 0
