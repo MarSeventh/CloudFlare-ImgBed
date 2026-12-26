@@ -3,8 +3,9 @@ import { onRequest as config } from '../functions/api/manage/batch/index/config.
 import { onRequest as chunk } from '../functions/api/manage/batch/index/chunk.js';
 import { onRequest as finalize } from '../functions/api/manage/batch/index/finalize.js';
 import {
-    readIndex, getIndexInfo, getDirectoryTree, mergeOperationsToIndex, addFileToIndex, batchMoveFilesInIndex, removeFileFromIndex
+    readIndex, getIndexInfo, getDirectoryTree, addFileToIndex, batchMoveFilesInIndex, removeFileFromIndex
 } from '../functions/utils/indexManager.js';
+import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import { createContext } from './helpers/context.js';
 import { memoryDatabase } from './helpers/loadFunction.js';
 
@@ -37,14 +38,14 @@ describe('KV index updates', () => {
             if (args[0] === key) throw new Error('rate limited');
             return put(...args);
         };
-        const result = await mergeOperationsToIndex(ctx);
+        const result = await getDatabase(ctx.env).index.merge();
         assert.equal(result.deferred, true);
         assert.deepEqual(result.index.files.map(file => file.id), ['b', 'a']);
         assert.equal(await db.get('manage@index_0'), original);
         assert.ok(await db.get('manage@index@operation_10_old'));
         db.put = put;
-        assert.equal((await mergeOperationsToIndex(ctx)).processedOperations, 1);
-        assert.equal((await mergeOperationsToIndex(ctx)).processedOperations, 0);
+        assert.equal((await getDatabase(ctx.env).index.merge()).processedOperations, 1);
+        assert.equal((await getDatabase(ctx.env).index.merge()).processedOperations, 0);
         assert.equal((await readIndex(ctx)).files[0].metadata.TimeStamp, 4);
     });
 
@@ -65,7 +66,7 @@ describe('KV index updates', () => {
         const published = await call(finalize, env, { sessionId, totalChunks: 1, totalFiles: 3 });
         assert.equal(published.indexedCount, 2);
         assert.equal(JSON.parse(await db.get('manage@index@meta')).totalCount, 2);
-        assert.equal((await mergeOperationsToIndex(ctx)).processedOperations, 0);
+        assert.equal((await getDatabase(ctx.env).index.merge()).processedOperations, 0);
         assert.deepEqual((await readIndex(ctx)).files.map(file => file.id), ['c', 'd']);
     });
 
@@ -91,7 +92,7 @@ describe('KV index updates', () => {
         await db.put('manage@index_0', JSON.stringify([file('a/1', 4), file('a/sub/2', 3)]));
         await db.put('manage@index_1', JSON.stringify([file('a/3', 2), file('b/4', 1)]));
         await addFileToIndex(ctx, 'a/1', { TimeStamp: 5 });
-        await mergeOperationsToIndex(ctx);
+        await getDatabase(ctx.env).index.merge();
         assert.equal(JSON.parse(await db.get(key)).keys[1], 'manage@index_1');
         const page = await readIndex(ctx, { directory: 'a', count: 2 });
         assert.equal(page.totalCount, 3);

@@ -77,7 +77,7 @@ import * as fileCatchAll from '../../functions/file/[[path]].js';
 import { maybeServeFromCache } from './workerCache.js';
 import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
-import { runExpiryCleanupJob } from '../../functions/utils/fileExpiryService.js';
+import { runMaintenanceJob } from '../../functions/utils/maintenanceService.js';
 
 // ==================== 自动生成的路由表 ====================
 
@@ -274,11 +274,10 @@ export default {
         return withProjectHeaders(response);
     },
 
-    // 文件有效期清理：仅在部署时配置了 EXPIRY_CLEANUP_CRON 后由 Cron Trigger 触发
-    // 后台入口不经过 functions/_middleware.js，由 runExpiryCleanupJob 显式标记平台
+    // 使用同一个 Cron Trigger 清理到期文件并维护 KV 索引。
     async scheduled(controller, env, ctx) {
-        ctx.waitUntil(runExpiryCleanupJob(env, 'worker', ctx.waitUntil.bind(ctx)).then(result => {
-            console.log(`Expired files cleanup: ${JSON.stringify(result)}`);
+        ctx.waitUntil(runMaintenanceJob(env, 'worker').then(result => {
+            console.log(`Scheduled maintenance: ${JSON.stringify(result)}`);
         }));
     },
 };

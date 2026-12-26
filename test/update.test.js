@@ -14,8 +14,8 @@ describe('update files', () => {
 
     beforeEach(async () => {
         fixture = await managementFixture();
-        const { fileIdentity, exceedsKVLimit } = await updates;
-        metadata = await loadFunction('functions/api/manage/metadata/[[path]].js', { ...fixture.mocks, fileIdentity, exceedsKVLimit, getAIConfig: defaultAIConfig });
+        const { fileIdentity, exceedsMetadataLimit } = await updates;
+        metadata = await loadFunction('functions/api/manage/metadata/[[path]].js', { ...fixture.mocks, fileIdentity, exceedsMetadataLimit, getAIConfig: defaultAIConfig });
         rename = await loadFunction('functions/api/manage/rename/[[path]].js', fixture.mocks);
         move = await loadFunction('functions/api/manage/move/[[path]].js', fixture.mocks);
         await fixture.seed([{ id: 'album/photo.png', metadata: original }]);
@@ -53,7 +53,6 @@ describe('update files', () => {
         assert.equal((await save({ Description: 'x'.repeat(51) })).status, 400);
         assert.deepEqual((await (await save({ Description: '' })).json()).metadata, original);
         const large = context('metadata', { method: 'PATCH', body: { FileName: 'x'.repeat(970), Description: 'test' } });
-        large.env.img_url = {};
         assert.equal((await metadata.onRequest(large)).status, 413);
         assert.deepEqual((await fixture.db.getWithMetadata('album/photo.png')).metadata, original);
     });

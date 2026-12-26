@@ -6,7 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createServer } from 'node:net';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
-import { D1Database } from '../../functions/utils/d1Database.js';
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
 import { LocalR2Storage } from '../../deploy/server/r2Storage.js';
 
 // Run the real server in an isolated checkout so no user database or R2 files are touched.
@@ -49,7 +49,7 @@ try {
     const sqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
         sqlite.exec(await readFile(join(fixture, 'database/init.sql'), 'utf8'));
-        const db = new D1Database(sqlite);
+        const db = getDatabase({ img_d1: sqlite });
         await db.put('manage@sysConfig@others', JSON.stringify({ webDAV: { enabled: true, username: 'dav-user', password: 'test-password' } }));
         await db.put('blobs/ab/test-image', '', { metadata: { Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png' } });
         await new LocalR2Storage(join(fixture, 'data/r2')).put('blobs/ab/test-image', 'image-bytes');
@@ -94,6 +94,9 @@ try {
         ['/style.css', {}, 200],
         ['/style.css', { method: 'HEAD' }, 200],
         ['/api/userConfig', {}, 200],
+        ['/api/manage/list?action=info', {}, 200],
+        ['/api/manage/list?action=rebuild', {}, 200],
+        ['/api/manage/batch/index/config', {}, 409],
         ['/api/auth/adminLogin', {}, 405],
         ['/api/auth/adminLogin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' }, 500],
         ['/missing', { method: 'POST' }, 404],
@@ -110,13 +113,20 @@ try {
             assert.ok(body.includes('<div id="app"></div>'), `${path} missing #app`);
         }
         if (path === '/style.css' && !init.method) assert.equal(body, 'body { color: red; }');
-        if (path === '/api/userConfig') assert.equal(JSON.parse(body).serverRuntime, 'node');
+        if (path === '/api/userConfig') {
+            const config = JSON.parse(body);
+            assert.equal(config.serverRuntime, 'node');
+            assert.equal(config.supportsIndexRebuild, false);
+        }
+        if (path.endsWith('action=info')) assert.equal(JSON.parse(body).databaseType, 'd1');
+        if (path.endsWith('action=rebuild')) assert.match(body, /No action needed/);
+        if (path.endsWith('/index/config')) assert.equal(JSON.parse(body).code, 'UNSUPPORTED');
     }
 
     // 开启 CDN 后验证 /、/index.html、/dashboard 均能收到完整 HTML（含 #app，无 Content-Length 截断），以及 ?local=1 绕过。
     const enableSqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
-        const db = new D1Database(enableSqlite);
+        const db = getDatabase({ img_d1: enableSqlite });
         await db.put('manage@sysConfig@page', JSON.stringify({
             assetCdnEnabled: true,
             assetCdnProvider: 'jsdelivr',

@@ -1,6 +1,6 @@
-import { isFileRecord } from './fileId.js';
-import { extractDirectory, createIndexQuery } from './queryIndexFiles.js';
-import { stripSensitiveMetadataInPlace } from './metadata/metadataSecurity.js';
+import { isFileRecord } from '../../fileId.js';
+import { extractDirectory, createIndexQuery } from '../queryIndexFiles.js';
+import { stripSensitiveMetadataInPlace } from '../../metadata/metadataSecurity.js';
 
 export const META_KEY = 'manage@index@meta';
 export const OPERATION_PREFIX = 'manage@index@operation_';
@@ -8,15 +8,14 @@ const CHUNK_SIZE = 5000;
 const CHUNK_PREFIX = 'manage@index_';
 const MERGE_LIMIT = 100;
 export const MERGE_INTERVAL_MS = 1000;
-const BACKGROUND_BATCHES = 2;
 // 前后台共用一次请求的 1000 次内部服务调用，给文件列表回退、鉴权和到期清理留出余量。
 const MERGE_BUDGET = 800;
 // 给其他节点留出读取旧版本的时间。只回收已经发布且不再被引用的分块。
 const RETENTION_MS = 120000;
 
 // 迟到的日志需要额外核对文件，旧分块也可能需要回收，不能只按日志条数估算开销。
-export function trackMergeUsage(db) {
-    const tracked = { remaining: MERGE_BUDGET, background: false };
+export function trackMergeUsage(db, budget = MERGE_BUDGET) {
+    const tracked = { remaining: Math.min(budget, MERGE_BUDGET), background: false };
     for (const method of ['get', 'getWithMetadata', 'list', 'put', 'delete']) {
         tracked[method] = async (...args) => {
             if (tracked.background && tracked.remaining <= 0) throw new Error('Background merge budget exhausted');
@@ -252,7 +251,7 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
     const now = Date.now();
     const writes = parts.flatMap((part, i) => part.key ? [] : [{ key: keys[i], files: part.files }]);
     // 先给分块写入、版本检查和冲突时的回收留出额度，剩余额度再用于清理旧数据。
-    const cleanupBudget = db.background ? db.remaining - writes.length * 2 - 2 : Infinity;
+    const cleanupBudget = db.background ? db.remaining - writes.length * 2 - (chunks ? 2 : 3) : Infinity;
     if (cleanupBudget < 0) return { success: false, deferred: true };
     if (meta) await collectRetired(db, meta, cleanupBudget);
     const applied = { ...meta?.applied };
@@ -297,26 +296,13 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
     return result;
 }
 
-// 只有上一批已发布、仍有积压时才继续。复用刚写入的分块，避免重新读取整套索引。
-export async function continueMerge(db, files, published) {
-    db.background = true;
-    for (let batch = 0; batch < BACKGROUND_BATCHES; batch++) {
-        // 除了读取日志，至少还要列举一次、核对两次版本并写入清单。
-        if (db.remaining < MERGE_LIMIT + 4) return;
-        await new Promise(resolve => setTimeout(resolve, MERGE_INTERVAL_MS));
-        const { metadata: meta, chunks } = published;
-        if (await getIndexVersion(db) !== meta.version) return;
-        const { operations, more } = await pendingOperations(db, meta);
-        if (!operations.length) return;
-        const updated = await applyOperations(db, files, operations, meta);
-        if (!updated) return;
-        files = updated.files;
-        published = await publish(db, files, {
-            meta, baseVersion: meta.version, chunks, operations,
-            lastOperationAt: updated.lastOperationAt, rebuiltAt: meta.rebuiltAt
-        });
-        if (!published.success || !more) return;
-    }
+// 定时任务在没有新写入时也要回收旧数据。清理后切换版本，避免并发发布再带回已删除的键。
+export async function pruneSnapshot(db, meta) {
+    if (Date.now() - meta.lastUpdated < MERGE_INTERVAL_MS) return;
+    const baseVersion = versionOf(meta);
+    if (!await collectRetired(db, meta, db.remaining - 2)) return;
+    if (await getIndexVersion(db) !== baseVersion) return;
+    await db.put(META_KEY, JSON.stringify({ ...meta, version: Date.now() + '_' + crypto.randomUUID() }));
 }
 
 // 只清理从已发布清单读到的记录，未成功发布的操作始终可重试。
@@ -336,9 +322,11 @@ async function collectRetired(db, meta, budget) {
         await db.delete(OPERATION_PREFIX + id);
         delete meta.applied[id];
     });
+    return true;
 }
 
-export async function pendingOperations(db, meta, since) {
+// 先列出键名，查询可据此决定是否使用现有快照，无需逐条读取日志。
+export async function pendingOperationIds(db, meta, since) {
     const ids = [];
     let cursor;
     do {
@@ -356,12 +344,15 @@ export async function pendingOperations(db, meta, since) {
         }
         cursor = page.cursor;
     } while (cursor && ids.length <= MERGE_LIMIT);
-    const operations = await mapLimited(ids.slice(0, MERGE_LIMIT), async id => {
+    return { ids: ids.slice(0, MERGE_LIMIT), more: ids.length > MERGE_LIMIT };
+}
+
+export function readOperations(db, ids) {
+    return mapLimited(ids, async id => {
         const value = await db.get(OPERATION_PREFIX + id);
         if (!value) throw new Error('Pending operation unavailable');
         return { ...JSON.parse(value), id };
     });
-    return { operations, more: ids.length > MERGE_LIMIT };
 }
 
 export function newestFirst(a, b) {
@@ -410,7 +401,7 @@ export async function applyOperations(db, files, operations, meta) {
         if (metadata === undefined) lateIds.push(id);
     }
     // 额度不足时整批留给下次请求，避免核对到一半才中断。
-    if (db.background && lateIds.length > db.remaining - 2) return null;
+    if (db.background && lateIds.length <= 300 && lateIds.length > db.remaining - 2) return null;
     // 大批量移动可能涉及数千个键，改为分页列举，避免逐个读取耗尽请求额度。
     if (lateIds.length > 300) {
         let cursor;

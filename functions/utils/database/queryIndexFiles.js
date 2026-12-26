@@ -1,4 +1,4 @@
-import { getFileTypeCategory } from './mimeTypes.js';
+import { getFileTypeCategory } from '../mimeTypes.js';
 
 // 全目录查询只保留调用方需要的字段，避免随机图、公开浏览和标签补全持有全部元数据。
 export const FILE_PROJECTIONS = new Map([

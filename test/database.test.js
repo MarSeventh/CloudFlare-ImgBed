@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { Miniflare } from 'miniflare';
-import { D1Database } from '../functions/utils/d1Database.js';
+import { getDatabase, checkDatabaseConfig, readBackupSettings } from '../functions/utils/databaseAdapter.js';
 import { sqliteDatabase } from './helpers/database.js';
 
 describe('D1 database adapter', () => {
@@ -98,7 +98,7 @@ describe('D1 literal prefix listing', () => {
         });
     }
 
-    it('lists long file and settings prefixes on the local Cloudflare D1 runtime', async function() {
+    it('paginates long prefixes and queries files and upload IPs on the Cloudflare D1 runtime', async function() {
         this.timeout(30000);
         const mf = new Miniflare({ modules: true, script: 'export default { fetch() { return new Response("ok"); } };', d1Databases: ['DB'] });
         try {
@@ -107,7 +107,21 @@ describe('D1 literal prefix listing', () => {
             for (const statement of schema.split(/(?=CREATE (?:TABLE|INDEX|TRIGGER))/).filter(sql => sql.trim())) {
                 await binding.prepare(statement).run();
             }
-            const db = new D1Database(binding);
+            const env = { img_d1: binding, SERVER_RUNTIME: 'worker' };
+            const db = getDatabase(env);
+            assert.equal(checkDatabaseConfig(env).capabilities.duplicateScan, false);
+            const metadata = { FileName: 'a.png', Directory: 'album/', UploadIP: '192.0.2.1', TimeStamp: 10, IsChunked: true };
+            await db.put('album/a.png', 'file', { metadata });
+            await db.putUploadChunk('chunk_pending', new ArrayBuffer(1024), { status: 'uploading' });
+            assert.equal(await db.get('chunk_pending'), '');
+            const page = await db.queryFiles({ directory: 'album/' });
+            assert.deepEqual(page.files, [{ id: 'album/a.png', metadata }]);
+            assert.equal((await db.getFileStats()).totalFiles, 1);
+            assert.equal((await db.listUploadIPs(0, 1))[0].ip, metadata.UploadIP);
+            assert.equal((await db.listFilesByIP(metadata.UploadIP, 0, 1)).files[0].id, 'album/a.png');
+            await db.put('manage@sysConfig@upload', '{}');
+            assert.deepEqual(Object.keys(await readBackupSettings(db)), ['sysConfig@upload']);
+
             for (const prefix of [`blobs/ab/${'a'.repeat(64)}.tmp-`, `manage@session@${'会话'.repeat(20)}`]) {
                 await db.put(`${prefix}0`, 'zero');
                 await db.put(`${prefix}1`, 'one');

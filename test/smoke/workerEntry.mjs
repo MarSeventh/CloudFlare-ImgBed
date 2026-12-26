@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { memoryDatabase } from '../helpers/loadFunction.js';
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
+import { addFileToIndex } from '../../functions/utils/indexManager.js';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 
 // Drive the generated Worker entry with the production loader: real routes,
@@ -125,5 +128,27 @@ await worker.scheduled({}, env, { waitUntil: promise => tasks.push(promise) });
 await Promise.all(tasks);
 assert.equal(objects.has('old.png'), false);
 assert.equal(await sqlite.prepare('SELECT id FROM files WHERE id = ?').bind('old.png').first(), null);
+
+// A single trigger cleans expired objects and publishes the resulting KV index.
+const kv = memoryDatabase();
+const kvEnv = { img_url: kv, img_r2: env.img_r2 };
+const store = getDatabase(kvEnv);
+const old = { Channel: 'CloudflareR2', TimeStamp: 1, ExpiresAt: Date.now() - HOUR };
+await store.put('expired.png', '', { metadata: old });
+objects.set('expired.png', 'x');
+await store.index.rebuild();
+await kv.put('photo.jpg', '', { metadata: { TimeStamp: 2 } });
+await addFileToIndex({ env: kvEnv }, 'photo.jpg', { TimeStamp: 2 });
+const scheduled = () => {
+    const pending = [];
+    worker.scheduled({}, kvEnv, { waitUntil: promise => pending.push(promise) });
+    return Promise.all(pending);
+};
+await scheduled();
+assert.equal(objects.has('expired.png'), false);
+const manifest = JSON.parse(await kv.get('manage@index@meta'));
+assert.equal(manifest.totalCount, 1);
+assert.equal(JSON.parse(await kv.get(manifest.keys[0]))[0].id, 'photo.jpg');
+assert.equal(Object.keys(manifest.applied).length, 2);
 
 console.log('Worker entry passed: response headers, cache check, ETag revalidation and scheduled cleanup');

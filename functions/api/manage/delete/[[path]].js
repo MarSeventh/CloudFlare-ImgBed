@@ -5,7 +5,7 @@ import { purgeFileBatch, purgeCFCache, purgeRandomFileListCache, purgePublicFile
 import { removeFileFromIndex, batchRemoveFilesFromIndex } from "../../../utils/indexManager.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { isFileId } from '../../../utils/fileId.js';
-import { getSubrequestBudget, buildExpiryMarkerKey, getExpiresAt, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
+import { getSubrequestBudget, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
 import { DiscordAPI } from '../../../utils/storage/discordAPI.js';
 import { HuggingFaceAPI } from '../../../utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../../../utils/storage/webdavAPI.js';
@@ -191,17 +191,7 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
 
         // 删除数据库中的记录
         // 注意：容量统计现在由索引自动维护，删除文件后索引更新时会自动重新计算
-        await db.delete(fileId);
-
-        const expiresAt = getExpiresAt(img.metadata);
-        if (expiresAt !== null && typeof db.listExpiredFiles !== 'function') {
-            try {
-                await db.delete(buildExpiryMarkerKey(expiresAt, fileId));
-            } catch (error) {
-                // 文件已删除；残留标记由后续清理任务重试移除。
-                console.warn('Failed to remove deleted file expiry marker:', error);
-            }
-        }
+        await db.deleteFile(fileId, img.metadata);
 
         if (!options.batch) {
             await purgeCFCache(env, cdnUrl);

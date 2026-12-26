@@ -1,138 +1,70 @@
-/**
- * 数据库适配器
- * 提供统一的接口，可以在KV和D1之间切换
- */
+import { D1Database } from './database/d1/adapter.js';
+import { KVAdapter } from './database/kv/adapter.js';
 
-import { D1Database } from './d1Database.js';
-import { getExpiresAt, buildExpiryMarkerKey } from './fileExpiryHelpers.js';
+// 业务层通过适配器查询文件、读写设置和处理到期记录。只有维护独立快照的适配器提供 index。
+// 部署层负责提供 KV 或 D1 绑定，Node 通过 SqliteD1 复用 D1 的查询实现。
 
-/**
- * 创建数据库适配器
- * @param {Object} env - 环境变量
- * @returns {Object} 数据库适配器实例
- */
-export function createDatabaseAdapter(env) {
-    const { usingKV, usingD1 } = checkDatabaseConfig(env);
-    if (usingKV) {
-        // 使用KV存储
-        return new KVAdapter(env.img_url);
-    } else if (usingD1) {
-        // 使用D1数据库
-        return new D1Database(env.img_d1);
-    } else {
-        console.error('No database configured. Please configure either KV (env.img_url) or D1 (env.img_d1).');
-        return null;
-    }
-}
-
-/**
- * KV适配器类
- * 保持与原有KV接口的兼容性
- */
-class KVAdapter {
-    constructor(kv) {
-        this.kv = kv;
-    }
-
-    // 直接代理到KV的方法
-    async put(key, value, options) {
-        options = options || {};
-        // 有效期文件记录先写到期标记再写记录：标记写入失败时记录不会写入，不会出现清理任务找不到的文件；
-        // 记录写入失败留下的标记，清理时发现记录不存在会删除。所有写入记录的路径（上传、修改、移动、恢复）都经过这里
-        const expiresAt = key.startsWith('manage@') ? null : getExpiresAt(options.metadata);
-        if (expiresAt !== null) {
-            await this.kv.put(buildExpiryMarkerKey(expiresAt, key), '');
+// 同时绑定两种数据库时沿用 KV，避免读写落到不同的数据源。
+export function checkDatabaseConfig(env) {
+    const usingKV = typeof env.img_url?.get === 'function';
+    const usingD1 = !usingKV && typeof env.img_d1?.prepare === 'function';
+    return {
+        usingKV,
+        usingD1,
+        configured: usingKV || usingD1,
+        capabilities: {
+            indexRebuild: usingKV,
+            duplicateScan: usingD1 && env.SERVER_RUNTIME === 'node' && typeof env.img_d1.getChangeToken === 'function'
         }
-        return await this.kv.put(key, value, options);
-    }
-
-    async get(key, options) {
-        options = options || {};
-        return await this.kv.get(key, options);
-    }
-
-    async getWithMetadata(key, options) {
-        options = options || {};
-        return await this.kv.getWithMetadata(key, options);
-    }
-
-    async delete(key, options) {
-        options = options || {};
-        return await this.kv.delete(key, options);
-    }
-
-    async list(options) {
-        options = options || {};
-        return await this.kv.list(options);
-    }
-
-    // 为了兼容性，添加一些别名方法
-    async putFile(fileId, value, options) {
-        return await this.put(fileId, value, options);
-    }
-
-    async getFile(fileId, options) {
-        const result = await this.getWithMetadata(fileId, options);
-        return result;
-    }
-
-    async getFileWithMetadata(fileId, options) {
-        return await this.getWithMetadata(fileId, options);
-    }
-
-    async deleteFile(fileId, options) {
-        return await this.delete(fileId, options);
-    }
-
-    async listFiles(options) {
-        return await this.list(options);
-    }
-
-    async putSetting(key, value, options) {
-        return await this.put(key, value, options);
-    }
-
-    async getSetting(key, options) {
-        return await this.get(key, options);
-    }
-
-    async deleteSetting(key, options) {
-        return await this.delete(key, options);
-    }
-
-    async listSettings(options) {
-        return await this.list(options);
-    }
+    };
 }
 
-/**
- * 获取数据库实例的便捷函数
- * 这个函数可以在整个应用中使用，确保一致的数据库访问
- * @param {Object} env - 环境变量
- * @returns {Object} 数据库实例
- */
-export function getDatabase(env) {
-    var adapter = createDatabaseAdapter(env);
-    if (!adapter) {
+// 查询和写入只依赖适配器。后台合并需要保留运行时 waitUntil 的调用上下文。
+export function createDatabaseAdapter(env, execution) {
+    const { usingKV, usingD1 } = checkDatabaseConfig(env);
+    if (usingKV) return new KVAdapter(env.img_url, execution?.waitUntil?.bind(execution));
+    if (usingD1) return new D1Database(env.img_d1);
+    return null;
+}
+
+export function getDatabase(env, execution) {
+    const db = createDatabaseAdapter(env, execution);
+    if (!db) {
         throw new Error('Database not configured. Please configure D1 database (env.img_d1) or KV storage (env.img_url).');
     }
-    return adapter;
+    return db;
 }
 
-/**
- * 检查数据库配置
- * @param {Object} env - 环境变量
- * @returns {Object} 配置信息
- */
-export function checkDatabaseConfig(env) {
-    const hasD1 = typeof env.img_d1?.prepare === 'function';
-    const hasKV = typeof env.img_url?.get === 'function';
+// 备份只导出可恢复的设置，排除会话、旧索引和能从文件记录重新生成的数据。
+function isTransientKey(key) {
+    return key === 'manage@index' || key === 'manage@indexMeta' ||
+        key.startsWith('manage@index_') || key.startsWith('manage@index@') ||
+        key.startsWith('manage@session@') || key.startsWith('manage@expiry@');
+}
 
-    return {
-        hasD1,
-        hasKV,
-        usingD1: !hasKV && hasD1,
-        usingKV: hasKV,
-        configured: hasD1 || hasKV
-    };
+export async function readBackupSettings(db) {
+    const prefix = 'manage@';
+    const settings = Object.create(null);
+    let cursor;
+    do {
+        const page = await db.list({ prefix, cursor, limit: 1000 });
+        for (const item of page.keys) {
+            if (isTransientKey(item.name)) continue;
+            try {
+                // SQL 分页已返回设置值，KV 只返回键名。
+                const value = item.value ?? await db.get(item.name);
+                if (value == null) continue;
+                const name = item.name.slice(prefix.length);
+                try {
+                    settings[name] = JSON.parse(value);
+                } catch {
+                    settings[name] = value;
+                }
+            } catch (error) {
+                console.error(`Failed to read value for ${item.name}:`, error);
+            }
+        }
+        cursor = page.cursor;
+    } while (cursor);
+    return settings;
 }

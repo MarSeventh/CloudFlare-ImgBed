@@ -16,7 +16,7 @@ import { lookup as dnsLookup } from 'dns/promises';
 import { SqliteD1 } from './sqliteD1.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
-import { startExpiryCleanupTimer } from './expiryCleanup.js';
+import { startMaintenanceTimer } from './maintenance.js';
 import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 
@@ -441,11 +441,11 @@ serve({
     console.log(`Mode: Docker (Native Node.js)`);
 });
 
-// ==================== 文件有效期清理 ====================
+// ==================== 定时维护 ====================
 
-const { runExpiryCleanupJob } = await import(pathToFileURL(join(FUNCTIONS_DIR, 'utils', 'fileExpiryService.js')).href);
-startExpiryCleanupTimer({
-    runExpiryCleanupJob,
+const { runMaintenanceJob } = await import(pathToFileURL(join(FUNCTIONS_DIR, 'utils', 'maintenanceService.js')).href);
+startMaintenanceTimer({
+    runMaintenanceJob,
     createEnv,
     intervalMinutes: Number(process.env.EXPIRY_CLEANUP_INTERVAL_MINUTES ?? 10),
 });

@@ -19,8 +19,8 @@ export async function fileIdentity(metadata) {
     return Array.from(new Uint8Array(bytes), byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
-export function exceedsKVLimit(env, metadata) {
-    return env.img_url && encoder.encode(JSON.stringify(metadata)).length > 1024;
+export function exceedsMetadataLimit(db, metadata) {
+    return db.metadataLimit != null && encoder.encode(JSON.stringify(metadata)).length > db.metadataLimit;
 }
 
 export async function updateFileMetadataBatch(context, items, update) {
@@ -35,7 +35,7 @@ export async function updateFileMetadataBatch(context, items, update) {
             if (item.sourceIdentity && await fileIdentity(record.metadata) !== item.sourceIdentity) throw new APIError('FILE_CHANGED', 'File changed. Generate suggestions again.', 409);
             const metadata = cleanPersistedMetadata({ ...record.metadata });
             const { changed, result } = update(metadata, item);
-            if (exceedsKVLimit(context.env, metadata)) throw new APIError('METADATA_TOO_LARGE', 'File metadata exceeds the KV 1 KB limit. Reduce the metadata size.', 413);
+            if (exceedsMetadataLimit(db, metadata)) throw new APIError('METADATA_TOO_LARGE', 'File metadata exceeds the KV 1 KB limit. Reduce the metadata size.', 413);
             if (changed) {
                 await db.put(item.fileId, record.value, { metadata });
                 const dir = metadata.Directory || item.fileId.slice(0, Math.max(0, item.fileId.lastIndexOf('/')));

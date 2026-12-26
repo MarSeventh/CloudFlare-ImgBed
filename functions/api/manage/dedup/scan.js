@@ -6,6 +6,7 @@
  * 整组时间戳未知时显式标注。单文件上限 100 MiB，总预算 30 秒，参数只能调低。
  * 读取异常、跳过文件、超时或数据库变化均标记为不完整；其他渠道报告为不可读。
  */
+import { checkDatabaseConfig, getDatabase } from '../../../utils/databaseAdapter.js';
 import { getExpiresAt } from '../../../utils/fileExpiryHelpers.js';
 
 class ScanTimeoutError extends Error {
@@ -100,7 +101,7 @@ export async function onRequest(context) {
 
     // 能力标志:只有 Node 服务端部署提供(Workers/Pages 即便绑定 D1 也没有)。
     // 判定前置且对任意方法生效:前端可经 GET 无副作用地探测能力,统一与扫描相同的判定
-    if (env?.SERVER_RUNTIME !== 'node') {
+    if (!checkDatabaseConfig(env).capabilities.duplicateScan) {
         return new Response(JSON.stringify({
             error: 'duplicate scan is only available on Docker / Node.js server deployments',
             supported: false,
@@ -136,7 +137,7 @@ export async function onRequest(context) {
     const deadline = Date.now() + timeoutMs;
     let timedOut = false;
 
-    const db = env.img_d1;
+    const db = getDatabase(env);
     const chunkErrors = [];
     const recordErrors = [];
     const groups = new Map();
@@ -188,18 +189,10 @@ export async function onRequest(context) {
         }
     }
 
-    // SQLite 在当前连接和其他连接上的写入分别反映在 total_changes 和 data_version 中。
-    const version = () => withDeadline(() => db.prepare(
-        'SELECT total_changes() AS changes, data_version AS version FROM pragma_data_version'
-    ).first(), deadline);
-
+    const version = () => withDeadline(() => db.getChangeToken(), deadline);
     const limit = 256;
     const readPage = async cursor => {
-        const { results } = await withDeadline(() => db.prepare(`
-            SELECT id, metadata FROM files
-            WHERE id > ? AND id NOT GLOB 'manage@*'
-            ORDER BY id LIMIT ?
-        `).bind(cursor, limit).all(), deadline);
+        const results = await withDeadline(() => db.readScanPage(cursor, limit), deadline);
         const digest = await sha256(new TextEncoder().encode(JSON.stringify(results)));
         return { results, digest };
     };
@@ -212,12 +205,9 @@ export async function onRequest(context) {
         while (true) {
             const { results, digest } = await readPage(cursor);
             pages.push({ cursor, digest });
-            for (const { id, metadata } of results) {
-                let meta;
-                try {
-                    meta = JSON.parse(metadata);
-                } catch {
-                    recordErrors.push({ id, error: 'invalid metadata' });
+            for (const { id, metadata: meta, error } of results) {
+                if (error) {
+                    recordErrors.push({ id, error });
                     continue;
                 }
                 // 旧文件可能缺少上传时间，仍可根据渠道读取。临时上传分片不参与扫描。
@@ -230,7 +220,7 @@ export async function onRequest(context) {
         }
         const after = await version();
         // 仅在数据库发生写入时复核文件页，避免登录或保存设置使报告失效。
-        if (before.changes !== after.changes || before.version !== after.version) {
+        if (before !== after) {
             for (page = 0; page < pages.length; page++) {
                 const current = await readPage(pages[page].cursor);
                 if (current.digest !== pages[page].digest) {

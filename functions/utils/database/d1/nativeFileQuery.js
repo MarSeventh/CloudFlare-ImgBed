@@ -1,5 +1,4 @@
-import { getDatabase } from './databaseAdapter.js';
-import { createFileFilter, queryIndexFiles, FILE_PROJECTIONS } from './queryIndexFiles.js';
+import { createFileFilter, queryIndexFiles, FILE_PROJECTIONS } from '../queryIndexFiles.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME, FILE_LABEL, FILE_LIST_TYPE
 } from './nativeFileFields.js';
@@ -249,9 +248,8 @@ async function queryUnicode(db, options, prefix) {
     return result;
 }
 
-export async function readNativeFiles(context, options = {}) {
+export async function readNativeFiles(db, options = {}) {
     const { directory = '', start = 0, count = 50, includeSubdirFiles = false } = options;
-    const db = getDatabase(context.env).db;
     const prefix = !directory || directory.endsWith('/') ? directory : directory + '/';
     const text = [options.search, ...values(options.includeTags), ...values(options.excludeTags)].join('');
     const nonAscii = text.replace(/[\x00-\x7f]/g, '');

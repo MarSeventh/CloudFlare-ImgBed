@@ -1,5 +1,4 @@
-import { getDatabase } from './databaseAdapter.js';
-import { stripSensitiveMetadata } from './metadata/metadataSecurity.js';
+import { stripSensitiveMetadata } from '../../metadata/metadataSecurity.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME,
     FILE_LIST_TYPE, FILE_LABEL, directoryOf,
@@ -7,7 +6,7 @@ import {
 import {
     DAY_MS, incrementStat, normalizeChannel, createUploadTrendAccumulator,
     addUploadBucket, finalizeUploadTrend,
-} from './uploadTrend.js';
+} from '../uploadTrend.js';
 
 // LIMIT -1 保留子查询边界，SQLite 分组时只需排序选出的列，避免拷贝整条 metadata。
 async function directoryCounts(db) {
@@ -26,8 +25,8 @@ async function directoryCounts(db) {
     return counts;
 }
 
-export async function getNativeDirectories(context) {
-    const counts = await directoryCounts(getDatabase(context.env).db);
+export async function getNativeDirectories(db) {
+    const counts = await directoryCounts(db);
     return Object.keys(counts).filter(directory => directory !== '/');
 }
 
@@ -49,8 +48,7 @@ async function getTimeBounds(db) {
     }));
 }
 
-export async function getNativeFileInfo(context, options = {}) {
-    const db = getDatabase(context.env).db;
+export async function getNativeFileInfo(db, options = {}) {
     const [bounds, directoryStats] = await Promise.all([getTimeBounds(db), directoryCounts(db)]);
     const trend = createUploadTrendAccumulator(bounds, options);
     const channelStats = Object.create(null);
@@ -94,12 +92,12 @@ export async function getNativeFileInfo(context, options = {}) {
     };
 }
 
-export async function getNativeFileMeta(context, channels) {
+export async function getNativeFileMeta(db, channels) {
     // 上传时按 channel 列走索引。旧记录可能只有 JSON 中的渠道名，需一并计入。
     const channelFilter = channels
         ? `AND (channel IN (${channels.map(() => '?').join(',')}) OR channel IS NULL)`
         : '';
-    const query = getDatabase(context.env).db.prepare(`
+    const query = db.prepare(`
         SELECT kind, name, COUNT(*) AS fileCount, SUM(size) AS usedMB FROM (
             SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
                    CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL) AS size

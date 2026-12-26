@@ -166,9 +166,9 @@ export async function onRequest(context) {
         metadata.Directory = DirectoryPath;
         cleanPersistedMetadataInPlace(metadata);
 
-        // 更新 KV 存储
+        // 保存新记录后再移除原记录
         await db.put(newFileId, fileData.value, { metadata });
-        await db.delete(fileId);
+        await db.deleteFile(fileId, metadata);
 
         // 清除 CDN 缓存
         const cdnUrl = `https://${url.hostname}/file/${fileId}`;

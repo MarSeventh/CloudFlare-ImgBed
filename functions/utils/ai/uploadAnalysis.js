@@ -2,7 +2,7 @@ import { createAIContext } from './index.js';
 import { readUploadImage, waitForImageOperation, MAX_UPLOAD_IMAGE_BYTES } from './uploadImage.js';
 import { getDatabase } from '../databaseAdapter.js';
 import { capabilityModelId } from './config.js';
-import { updateFileMetadataBatch, exceedsKVLimit, fileIdentity } from '../metadata/fileUpdates.js';
+import { updateFileMetadataBatch, exceedsMetadataLimit, fileIdentity } from '../metadata/fileUpdates.js';
 import { mergeTags } from '../tagHelpers.js';
 import { normalizeMimeType } from '../mimeTypes.js';
 import { isExpired } from '../fileExpiryHelpers.js';
@@ -10,18 +10,18 @@ import { isExpired } from '../fileExpiryHelpers.js';
 const SOURCE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/avif', 'image/gif']);
 
 // 自动识别只写一次文件记录。KV 空间不足时优先保留标签，已有描述由用户管理。
-async function saveUploadAnalysis(context, fileId, sourceIdentity, { tags, description }) {
+async function saveUploadAnalysis(context, db, fileId, sourceIdentity, { tags, description }) {
     const result = await updateFileMetadataBatch(context, [{ fileId, sourceIdentity }], metadata => {
         if (isExpired(metadata)) return { changed: false };
         let changed = false;
         if (tags?.length) {
             const merged = mergeTags(metadata.Tags, tags, 'add');
-            if (JSON.stringify(metadata.Tags) !== JSON.stringify(merged) && !exceedsKVLimit(context.env, { ...metadata, Tags: merged })) {
+            if (JSON.stringify(metadata.Tags) !== JSON.stringify(merged) && !exceedsMetadataLimit(db, { ...metadata, Tags: merged })) {
                 metadata.Tags = merged;
                 changed = true;
             }
         }
-        if (description && !metadata.Description && !exceedsKVLimit(context.env, { ...metadata, Description: description })) {
+        if (description && !metadata.Description && !exceedsMetadataLimit(db, { ...metadata, Description: description })) {
             metadata.Description = description;
             changed = true;
         }
@@ -61,7 +61,8 @@ export async function analyzeUploadedImage(context, fileId, metadata) {
         if (deadlineAt <= Date.now()) return false;
         timer = setTimeout(() => controller.abort(), deadlineAt - Date.now());
         const sourceIdentity = await waitForImageOperation(fileIdentity(metadata), signal);
-        const record = await waitForImageOperation(getDatabase(context.env).getWithMetadata(fileId), signal);
+        const db = getDatabase(context.env);
+        const record = await waitForImageOperation(db.getWithMetadata(fileId), signal);
         if (!record?.metadata || isExpired(record.metadata) || await waitForImageOperation(fileIdentity(record.metadata), signal) !== sourceIdentity) return false;
         const image = await readUploadImage(context, fileId, record, signal);
         signal.throwIfAborted();
@@ -83,7 +84,7 @@ export async function analyzeUploadedImage(context, fileId, metadata) {
             }
         }
         if (!data.tags?.length && !data.description) return false;
-        return await saveUploadAnalysis({ ...context, waitUntil: undefined }, fileId, sourceIdentity, data);
+        return await saveUploadAnalysis({ ...context, waitUntil: undefined }, db, fileId, sourceIdentity, data);
     } catch {
         // Storage errors may contain signed URLs or credentials; do not log upstream messages.
         console.warn('Could not read the uploaded image or save its analysis.');

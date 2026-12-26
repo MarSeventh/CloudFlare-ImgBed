@@ -1,3 +1,4 @@
+import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
 import { File } from 'node:buffer';
 import { loadFunction, memoryDatabase } from './helpers/loadFunction.js';
@@ -16,8 +17,7 @@ describe('upload', () => {
         mocks = {
             ...tools,
             ...responses,
-            getDatabase: () => db,
-            checkDatabaseConfig: () => ({ usingD1: false }),
+            getDatabase: () => getDatabase({ img_url: db }),
             fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: false }, recordUploadIp: true } }),
             fetchUploadConfig: async () => ({
                 cfr2: { channels: [{ name: 'mock' }] },

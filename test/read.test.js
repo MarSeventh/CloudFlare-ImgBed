@@ -1,3 +1,4 @@
+import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
 import { GetObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
@@ -18,7 +19,7 @@ describe('read and list files', () => {
 
     beforeEach(() => {
         db = memoryDatabase();
-        mocks = { getDatabase: () => db, checkDatabaseConfig: () => ({ usingD1: false }), ...fileExpiryHelpers };
+        mocks = { getDatabase: () => getDatabase({ img_url: db }), ...fileExpiryHelpers };
     });
 
     function context(url) { return createContext(url); }
@@ -99,7 +100,7 @@ describe('read and list files', () => {
         assert.equal((await empty.json()).totalFiles, 0);
     });
 
-    it('counts all matching files while KV merges one foreground and at most two background batches', async function () {
+    it('counts all matching files while KV merges at most three batches in the background', async function () {
         this.timeout(6000);
         const fixture = await managementFixture();
         await fixture.seed([]);
@@ -117,12 +118,38 @@ describe('read and list files', () => {
         const first = await route.onRequest(ctx);
         assert.equal(first.status, 200);
         assert.equal((await first.json()).sum, 299);
-        assert.equal(await indexedCount(), 100);
         assert.equal(ctx.backgroundTasks.length, 1);
         await Promise.all(ctx.backgroundTasks);
         assert.equal(await indexedCount(), 300);
         const next = await route.onRequest(ctx);
         assert.equal((await next.json()).sum, 299);
+    });
+
+    it('serves an opt-in snapshot without waiting on log reads, then returns the current page', async () => {
+        const fixture = await managementFixture();
+        await fixture.seed([{ id: 'old.png', metadata: { TimeStamp: 1 } }]);
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        const url = 'https://test/api/manage/list?count=60&fast=';
+        const ctx = context(url + 'true');
+        for (let i = 0; i < 21; i++) {
+            await fixture.mocks.addFileToIndex(ctx, i + '.png', { TimeStamp: i + 2 });
+        }
+        const get = fixture.db.get;
+        const gate = Promise.withResolvers();
+        fixture.db.get = async key => {
+            if (key.startsWith('manage@index@operation_')) await gate.promise;
+            return get(key);
+        };
+        const stale = await (await route.onRequest(ctx)).json();
+        assert.equal(stale.indexSyncing, true);
+        assert.equal(stale.totalCount, 1);
+        assert.deepEqual(await (await route.onRequest(context(url + 'sync'))).json(), { indexSyncing: true });
+        gate.resolve();
+        await Promise.all(ctx.backgroundTasks);
+        const fresh = await (await route.onRequest(context(url + 'sync'))).json();
+        assert.equal(fresh.indexSyncing, undefined);
+        assert.equal(fresh.totalCount, 22);
+        assert.equal(fresh.files[0].name, '20.png');
     });
 
     it('falls back to file records when pending operations cannot be listed and reports a failed fallback', async () => {

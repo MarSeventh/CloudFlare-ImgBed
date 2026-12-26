@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { sqliteDatabase } from './helpers/database.js';
 import { loadFunction } from './helpers/loadFunction.js';
-import { getNativeDirectories, getNativeFileInfo, getNativeFileMeta } from '../functions/utils/nativeFileStats.js';
 
 describe('native file statistics', () => {
     let sqlite, db, context;
@@ -13,11 +12,11 @@ describe('native file statistics', () => {
 
     it('distinguishes an empty database from a failed query', async () => {
         await db.put('chunk_1', '', { metadata: {} });
-        const info = await getNativeFileInfo(context);
+        const info = await db.getFileStats();
         assert.equal(info.totalFiles, 0);
         assert.deepEqual(info.uploadTrend.labels, []);
         sqlite.prepare = () => { throw new Error('unavailable'); };
-        await assert.rejects(getNativeFileInfo(context), /unavailable/);
+        await assert.rejects(db.getFileStats(), /unavailable/);
     });
 
     it('includes legacy rows, groups quotas by channel type and name, and strips secrets', async () => {
@@ -30,7 +29,7 @@ describe('native file statistics', () => {
             Label: 'adult', ListType: 'White',
         } });
         await db.put('last', '', { metadata: { TimeStamp: 3, FileSize: '1', S3SecretAccessKey: 'hidden' } });
-        const info = await getNativeFileInfo(context);
+        const info = await db.getFileStats();
         assert.equal(info.totalFiles, 3);
         assert.equal(info.oldestFile.id, 'old/sub/file');
         assert.equal(info.oldestFile.metadata.TgBotToken, undefined);
@@ -39,18 +38,18 @@ describe('native file statistics', () => {
         assert.deepEqual({ ...info.channelStats }, { Telegram: 1, S3: 1, Telegraph: 1 });
         assert.deepEqual({ ...info.directoryStats }, { 'old/sub/': 1, '/': 2 });
         assert.deepEqual({ ...info.typeStats }, { Block: 1, White: 1, None: 1 });
-        assert.deepEqual(await getNativeDirectories(context), ['old/sub/']);
-        const meta = await getNativeFileMeta(context);
+        assert.deepEqual(await db.listDirectories(), ['old/sub/']);
+        const meta = await db.getFileMeta();
         assert.equal(meta.totalCount, 3);
         assert.equal(meta.totalSizeMB, 4.38);
         assert.deepEqual({ ...meta.channelStats }, {
             'TelegramNew:same': { usedMB: 1.25, fileCount: 1 },
             'S3:same': { usedMB: 2.125, fileCount: 1 },
         });
-        const s3 = await getNativeFileMeta(context, ['S3']);
+        const s3 = await db.getFileMeta({ channels: ['S3'] });
         assert.equal(s3.totalCount, 1);
         assert.equal(s3.channelStats['S3:same'].usedMB, 2.125);
-        const legacy = await getNativeFileMeta(context, ['TelegramNew']);
+        const legacy = await db.getFileMeta({ channels: ['TelegramNew'] });
         assert.equal(legacy.channelStats['TelegramNew:same'].usedMB, 1.25);
     });
 
@@ -60,7 +59,7 @@ describe('native file statistics', () => {
         for (const time of [start - 1, start, start + 1, end - 1, end]) {
             await db.put(String(time), '', { metadata: { Channel: 'S3', TimeStamp: time } });
         }
-        const info = await getNativeFileInfo(context, {
+        const info = await db.getFileStats({
             startDate: '2026-03-01', endDate: '2026-03-09', maxPoints: 7, timezoneOffset: -480,
         });
         assert.equal(info.totalFiles, 5);

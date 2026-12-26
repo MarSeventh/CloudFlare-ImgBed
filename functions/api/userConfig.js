@@ -30,7 +30,7 @@ export async function onRequest(context) {
     }
 
     userConfig.serverRuntime = env.SERVER_RUNTIME;
-    userConfig.supportsIndexRebuild = checkDatabaseConfig(env).usingKV;
+    userConfig.supportsIndexRebuild = checkDatabaseConfig(env).capabilities.indexRebuild;
 
     // 文件有效期：上传页和 API 用户据此展示可选项，最终仍由上传接口按设置校验
     // 字段始终存在，前端据此区分“后端支持但功能关闭”（enabled=false）和“后端尚不支持”（没有该字段）；

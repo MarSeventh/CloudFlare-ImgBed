@@ -1,13 +1,11 @@
 import assert from 'node:assert/strict';
 import { sqliteDatabase } from './helpers/database.js';
-import { readNativeFiles, listNativeFilesByIP, listNativeUploadIPs } from '../functions/utils/nativeFileQuery.js';
-import { queryIndexFiles } from '../functions/utils/queryIndexFiles.js';
+import { queryIndexFiles } from '../functions/utils/database/queryIndexFiles.js';
 
 describe('native file queries', () => {
-    let sqlite, db, context;
+    let sqlite, db;
     beforeEach(async () => {
         ({ sqlite, db } = await sqliteDatabase());
-        context = { env: { img_d1: sqlite } };
     });
     afterEach(() => sqlite.db.close());
 
@@ -46,7 +44,7 @@ describe('native file queries', () => {
             { listType: 'None', label: ['normal', 'teen'], fileType: ['other', 'video'] },
             { fileType: ['audio', 'video'], includeSubdirFiles: true }
         ]) {
-            const actual = await readNativeFiles(context, options);
+            const actual = await db.queryFiles(options);
             const expected = queryIndexFiles(files, options, { indexLastUpdated: actual.indexLastUpdated });
             assert.deepEqual(actual, expected, JSON.stringify(options));
         }
@@ -61,11 +59,11 @@ describe('native file queries', () => {
             TimeStamp: 2, UploadIP: ip, UploadAddress: 'new location', FileType: 'image/jpeg', Tags: ['photo']
         } });
         await db.put('anonymous', '', { metadata: { TimeStamp: 3 } });
-        assert.deepEqual(await listNativeUploadIPs(sqlite, 0, 10), [{ ip, address: 'new location', count: 2 }]);
-        const page = await listNativeFilesByIP(sqlite, ip, 1, 1);
+        assert.deepEqual(await db.listUploadIPs(0, 10), [{ ip, address: 'new location', count: 2 }]);
+        const page = await db.listFilesByIP(ip, 1, 1);
         assert.equal(page.total, 2);
         assert.deepEqual(page.files.map(file => file.id), ['old']);
-        const result = await readNativeFiles(context, { projection: 'public', search: 'new' });
+        const result = await db.queryFiles({ projection: 'public', search: 'new' });
         assert.deepEqual(result.files[0].metadata, { TimeStamp: 2, FileType: 'image/jpeg' });
     });
 
@@ -73,9 +71,9 @@ describe('native file queries', () => {
         const ids = Array.from({ length: 1005 }, (_, i) => 'album/' + String(i).padStart(4, '0'));
         for (const id of ids) await db.put(id, '', { metadata: { Directory: 'album/', TimeStamp: 1 } });
         const query = { directory: 'album/' };
-        const page = await readNativeFiles(context, { ...query, start: 999, count: 5 });
+        const page = await db.queryFiles({ ...query, start: 999, count: 5 });
         assert.deepEqual(page.files.map(file => file.id), ids.slice(999, 1004));
-        const all = await readNativeFiles(context, { ...query, start: 999, count: -1 });
+        const all = await db.queryFiles({ ...query, start: 999, count: -1 });
         assert.deepEqual(all.files.map(file => file.id), ids);
     });
 });
