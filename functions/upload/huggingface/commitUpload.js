@@ -58,9 +58,11 @@ export async function onRequestPost(context) {
         const uploadConfig = await fetchUploadConfig(env);
         const formatError = checkUploadFormat(fileName || fullId, uploadConfig);
         if (formatError) return formatError;
+        // LFS 请求只允许绑定 Dataset，避免同组的存储桶被当作同名数据集。
         const hfSettings = uploadConfig.huggingface;
+        const datasets = hfSettings.channels.filter(channel => channel.storageType !== 'bucket');
 
-        if (!hfSettings || !hfSettings.channels || hfSettings.channels.length === 0) {
+        if (!datasets.length) {
             return createResponse(JSON.stringify({ error: 'No HuggingFace channel configured' }), {
                 status: 400,
                 headers: { 'Content-Type': 'application/json' }
@@ -70,10 +72,9 @@ export async function onRequestPost(context) {
         // 选择渠道
         let hfChannel;
         if (channelName) {
-            hfChannel = hfSettings.channels.find(c => c.name === channelName);
-        }
-        if (!hfChannel) {
-            hfChannel = hfSettings.channels[0];
+            hfChannel = datasets.find(c => c.name === channelName);
+        } else {
+            hfChannel = datasets[0];
         }
 
         if (!hfChannel || !hfChannel.token || !hfChannel.repo) {

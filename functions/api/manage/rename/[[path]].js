@@ -1,5 +1,6 @@
-import { createS3Client } from '../../../utils/storage/s3Client.js';
-import { CopyObjectCommand, DeleteObjectCommand } from "@aws-sdk/client-s3";
+import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
+import { copyS3Object, createS3Client } from '../../../utils/storage/s3Client.js';
+import { DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
 import { moveFileInIndex } from "../../../utils/indexManager.js";
 import { getDatabase } from '../../../utils/databaseAdapter.js';
@@ -133,7 +134,7 @@ export async function onRequest(context) {
         }
 
         // S3 渠道的图片，需要移动 S3 中对应的图片
-        if (metadata?.Channel === 'S3') {
+        if (usesS3Storage(metadata)) {
             const { success, newKey, error } = await moveS3File(env, fileData, newFileId);
             if (!success) {
                 throw new Error(error || 'S3 Move Failed');
@@ -216,11 +217,7 @@ async function moveS3File(env, img, newFileId) {
 
     try {
         // 复制文件到新位置
-        await s3Client.send(new CopyObjectCommand({
-            Bucket: bucketName,
-            CopySource: `/${bucketName}/${oldKey}`,
-            Key: newKey,
-        }));
+        await copyS3Object(s3Client, bucketName, oldKey, newKey);
 
         // 复制成功后，删除旧文件
         await s3Client.send(new DeleteObjectCommand({

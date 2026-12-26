@@ -79,7 +79,10 @@ function enrichHuggingFaceMetadata(context, sourceMetadata, view) {
     const channel = findConfiguredChannel(context.uploadConfig, 'huggingface', sourceMetadata);
     if (!channel) return;
 
-    if (channel.repo && sourceMetadata.HfFilePath) {
+    if (channel.storageType === 'bucket' && sourceMetadata.S3FileKey) {
+      const key = sourceMetadata.S3FileKey.split('/').map(encodeURIComponent).join('/');
+      view.HfFileUrl = `https://huggingface.co/buckets/${channel.repo}/resolve/${key}`;
+    } else if (channel.repo && sourceMetadata.HfFilePath) {
       view.HfFileUrl = `https://huggingface.co/datasets/${channel.repo}/resolve/main/${sourceMetadata.HfFilePath}`;
     }
   } catch (error) {

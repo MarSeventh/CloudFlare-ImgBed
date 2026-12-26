@@ -1,6 +1,6 @@
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ========== 分块合并处理 ========== */
-import { createResponse, createUploadResponse, checkUploadFormat, getUploadIpMetadata, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
+import { bindChunkChannel, multipartS3Channel, createResponse, createUploadResponse, checkUploadFormat, getUploadIpMetadata, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
 import { retryFailedChunks, cleanupFailedMultipartUploads, checkChunkUploadStatuses, cleanupChunkData, cleanupUploadSession } from './chunkUpload';
 import { CompleteMultipartUploadCommand } from "@aws-sdk/client-s3";
 import { getDatabase } from '../utils/databaseAdapter.js';
@@ -54,14 +54,10 @@ export async function handleChunkMerge(context) {
         }
 
         // 使用会话中的上传渠道，或者从URL参数获取
-        uploadChannel = url.searchParams.get('uploadChannel') || sessionInfo.uploadChannel || 'telegram';
+        uploadChannel = bindChunkChannel(context, sessionInfo);
         if (uploadChannel === 'webdav') {
             return createResponse('Error: WebDAV channel does not support chunked uploads. Please use non-chunked upload within your Cloudflare request body limit.', { status: 400 });
         }
-
-        // 获取指定的渠道名称（优先URL参数，其次会话信息）
-        const channelName = url.searchParams.get('channelName') || sessionInfo.channelName || '';
-        context.specifiedChannelName = channelName;
 
         // 文件有效期由后端按设置决定（合并请求需携带与初始化时相同的 expire 参数）
         const expiry = await resolveUploadExpiry(context);
@@ -338,24 +334,11 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
 
 // 合并S3分块信息
 async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
-    const { env, waitUntil, uploadConfig, url, specifiedChannelName } = context;
+    const { env, waitUntil, url } = context;
     const db = getDatabase(env);
 
     try {
-        const s3Settings = uploadConfig.s3;
-        const s3Channels = s3Settings.channels;
-        
-        // 优先使用指定的渠道名称
-        let s3Channel;
-        if (specifiedChannelName) {
-            s3Channel = s3Channels.find(ch => ch.name === specifiedChannelName);
-        }
-        if (!s3Channel) {
-            s3Channel = selectConsistentChannel(s3Channels, uploadId, s3Settings.loadBalance.enabled);
-        }
-
-        console.log(`Merging S3 chunks for uploadId: ${uploadId}, selected channel: ${s3Channel.name || 'default'}`);
-
+        const s3Channel = multipartS3Channel(context, uploadId);
         const { bucketName } = s3Channel;
 
         const s3Client = createS3Client(s3Channel);
@@ -395,7 +378,7 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
 
         // 使用multipart info中的finalFileId更新metadata
         const finalFileId = multipartInfo.key;
-        metadata.Channel = "S3";
+        metadata.Channel = context.hfBucket ? 'HuggingFace' : 'S3';
         metadata.ChannelName = s3Channel.name;
         metadata.FileSize = (totalSize / 1024 / 1024).toFixed(2);
         metadata.FileSizeBytes = totalSize;

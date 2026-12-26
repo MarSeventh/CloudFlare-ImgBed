@@ -5,11 +5,12 @@ import { getOthersConfig } from '../api/manage/sysConfig/others.js';
 import { getDatabase } from './databaseAdapter.js';
 import { getIndexMeta } from './indexManager.js';
 
-const quotaTypes = { cfr2: 'CloudflareR2', s3: 'S3', webdav: 'WebDAV' };
+const quotaTypes = { cfr2: 'CloudflareR2', s3: 'S3', huggingface: 'HuggingFace', webdav: 'WebDAV' };
 
 async function filterChannelsByQuota(context, settings) {
-    const limited = channel => channel.quota?.enabled && channel.quota.limitGB;
-    const types = Object.keys(quotaTypes).filter(type => settings[type].channels.some(limited));
+    const limited = (type, channel) => (type !== 'huggingface' || channel.storageType === 'bucket')
+        && channel.quota?.enabled && channel.quota.limitGB;
+    const types = Object.keys(quotaTypes).filter(type => settings[type].channels.some(channel => limited(type, channel)));
     if (!types.length) return;
 
     // 多种渠道共用同一次容量查询。统计暂不可用时，保留已启用的上传渠道。
@@ -18,7 +19,7 @@ async function filterChannelsByQuota(context, settings) {
     if (!success || !channelStats) return;
     for (const type of types) {
         settings[type].channels = settings[type].channels.filter(channel => {
-            if (!limited(channel)) return true;
+            if (!limited(type, channel)) return true;
             const key = `${quotaTypes[type]}:${channel.name}`;
             // 旧 KV 索引仅按渠道名统计。
             const stats = channelStats[key] ?? channelStats[channel.name];

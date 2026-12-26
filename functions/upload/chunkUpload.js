@@ -1,6 +1,7 @@
+import { HuggingFaceAPI } from '../utils/storage/huggingfaceAPI.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ======= 客户端分块上传处理 ======= */
-import { createResponse, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
+import { createResponse, selectUploadChannel, bindChunkChannel, multipartS3Channel, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
 import { TelegramAPI } from '../utils/storage/telegramAPI';
 import { DiscordAPI } from '../utils/storage/discordAPI';
 import { CreateMultipartUploadCommand, UploadPartCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
@@ -39,7 +40,19 @@ export async function initializeChunkedUpload(context) {
             return createResponse('Error: WebDAV channel does not support chunked uploads. Please use non-chunked upload within your Cloudflare request body limit.', { status: 400 });
         }
         // 获取指定的渠道名称
-        const channelName = url.searchParams.get('channelName') || '';
+        let channelName = url.searchParams.get('channelName') || '';
+        if (uploadChannel === 'huggingface') {
+            const channel = selectUploadChannel(context.uploadConfig.huggingface, channelName);
+            if (!channel) return createResponse('No Hugging Face channel available.', { status: 400 });
+            channelName = channel.name;
+            // Dataset 通过 LFS 直传，无需在数据库创建分块会话。
+            if (channel.storageType !== 'bucket') {
+                return createResponse(JSON.stringify({ success: true, storageType: 'dataset', channelName }), {
+                    headers: { 'Content-Type': 'application/json' }
+                });
+            }
+            await HuggingFaceAPI.fromChannel(channel).createRepoIfNotExists();
+        }
 
         // 存储上传会话信息
         const sessionInfo = {
@@ -126,16 +139,10 @@ export async function handleChunkUpload(context) {
         }
 
         // 获取上传渠道
-        const uploadChannel = url.searchParams.get('uploadChannel') || sessionInfo.uploadChannel || 'telegram';
+        const uploadChannel = bindChunkChannel(context, sessionInfo);
         if (uploadChannel === 'webdav') {
             return createResponse('Error: WebDAV channel does not support chunked uploads. Please use non-chunked upload within your Cloudflare request body limit.', { status: 400 });
         }
-        // 获取指定的渠道名称
-        const channelName = url.searchParams.get('channelName') || sessionInfo.channelName || '';
-
-        // 将渠道名称存入 context
-        context.specifiedChannelName = channelName;
-
         // 立即创建分块记录，标记为"uploading"状态
         const chunkKey = `chunk_${uploadId}_${chunkIndex.toString().padStart(3, '0')}`;
         const chunkData = await chunk.arrayBuffer();
@@ -411,24 +418,11 @@ async function uploadSingleChunkToR2Multipart(context, chunkData, chunkIndex, to
 
 // 上传单个分块到S3 (Multipart Upload)
 async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType) {
-    const { env, uploadConfig, specifiedChannelName } = context;
+    const { env } = context;
     const db = getDatabase(env);
 
     try {
-        const s3Settings = uploadConfig.s3;
-        const s3Channels = s3Settings.channels;
-        
-        // 优先使用指定的渠道名称
-        let s3Channel;
-        if (specifiedChannelName) {
-            s3Channel = s3Channels.find(ch => ch.name === specifiedChannelName);
-        }
-        if (!s3Channel) {
-            s3Channel = selectConsistentChannel(s3Channels, uploadId, s3Settings.loadBalance.enabled);
-        }
-
-        console.log(`Uploading S3 chunk ${chunkIndex} for uploadId: ${uploadId}, selected channel: ${s3Channel.name || 'default'}`);
-
+        const s3Channel = multipartS3Channel(context, uploadId);
         if (!s3Channel) {
             return { success: false, error: 'No S3 channel provided' };
         }
@@ -438,13 +432,11 @@ async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, to
         const s3Client = createS3Client(s3Channel);
 
         const multipartKey = `multipart_${uploadId}`;
-
-
-        let finalFileId;
+        let multipartInfo;
 
         // 如果是第一个分块，生成并保存 finalFileId
         if (chunkIndex === 0) {
-            finalFileId = await buildUniqueFileId(context, originalFileName, originalFileType);
+            const finalFileId = await buildUniqueFileId(context, originalFileName, originalFileType);
 
             const createResponse = await s3Client.send(new CreateMultipartUploadCommand({
                 Bucket: bucketName,
@@ -452,7 +444,7 @@ async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, to
                 ContentType: originalFileType || 'application/octet-stream'
             }));
 
-            const multipartInfo = {
+            multipartInfo = {
                 uploadId: createResponse.UploadId,
                 key: finalFileId
             };
@@ -481,22 +473,13 @@ async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, to
                 return { success: false, error: 'Multipart upload not initialized after waiting' };
             }
 
-            const multipartInfo = JSON.parse(multipartInfoData);
-            finalFileId = multipartInfo.key;
+            multipartInfo = JSON.parse(multipartInfoData);
         }
-
-        // 获取multipart info
-        const multipartInfoData = await db.get(multipartKey);
-        if (!multipartInfoData) {
-            return { success: false, error: 'Multipart upload not initialized' };
-        }
-
-        const multipartInfo = JSON.parse(multipartInfoData);
 
         // 上传分块
         const uploadResponse = await s3Client.send(new UploadPartCommand({
             Bucket: bucketName,
-            Key: finalFileId,
+            Key: multipartInfo.key,
             PartNumber: chunkIndex + 1,
             UploadId: multipartInfo.uploadId,
             Body: new Uint8Array(chunkData)
@@ -514,7 +497,7 @@ async function uploadSingleChunkToS3Multipart(context, chunkData, chunkIndex, to
             uploadTime: Date.now(),
             s3Channel: s3Channel.name,
             multipartUploadId: multipartInfo.uploadId,
-            key: finalFileId
+            key: multipartInfo.key
         };
 
     } catch (error) {
@@ -904,7 +887,7 @@ async function retrySingleChunk(context, chunk, uploadChannel, maxRetries = 5, r
 
 // 清理失败的multipart upload
 export async function cleanupFailedMultipartUploads(context, uploadId, uploadChannel) {
-    const { env, uploadConfig } = context;
+    const { env } = context;
     const db = getDatabase(env);
 
     try {
@@ -925,19 +908,7 @@ export async function cleanupFailedMultipartUploads(context, uploadId, uploadCha
 
         } else if (uploadChannel === 's3') {
             // 清理S3 multipart upload
-            const s3Settings = uploadConfig.s3;
-            const s3Channels = s3Settings.channels;
-            
-            // 优先使用指定的渠道名称
-            let s3Channel;
-            const specifiedChannelName = context.specifiedChannelName;
-            if (specifiedChannelName) {
-                s3Channel = s3Channels.find(ch => ch.name === specifiedChannelName);
-            }
-            if (!s3Channel) {
-                s3Channel = selectConsistentChannel(s3Channels, uploadId, s3Settings.loadBalance.enabled);
-            }
-
+            const s3Channel = multipartS3Channel(context, uploadId);
             if (s3Channel) {
                 const { bucketName } = s3Channel;
 
@@ -1082,7 +1053,7 @@ export async function forceCleanupUpload(context, uploadId, totalChunks) {
         // 读取 session 信息
         const sessionKey = `upload_session_${uploadId}`;
         const sessionRecord = await db.get(sessionKey);
-        const uploadChannel = sessionRecord ? JSON.parse(sessionRecord).uploadChannel : 'cfr2'; // 默认使用 cfr2
+        const uploadChannel = sessionRecord ? bindChunkChannel(context, JSON.parse(sessionRecord)) : 'cfr2';
 
         // 清理 multipart upload信息
         await cleanupFailedMultipartUploads(context, uploadId, uploadChannel);

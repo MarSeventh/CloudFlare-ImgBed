@@ -1,5 +1,6 @@
-import { CopyObjectCommand, DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
-import { createS3Client } from '../../../utils/storage/s3Client.js';
+import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
+import { DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
+import { copyS3Object, createS3Client } from '../../../utils/storage/s3Client.js';
 import { WebDAVAPI } from '../../../utils/storage/webdavAPI.js';
 import { resolveS3Credentials, resolveWebDAVCredentials } from '../../../utils/metadata/channelCredentials.js';
 import { cleanPersistedMetadata } from '../../../utils/metadata/metadataSecurity.js';
@@ -150,7 +151,7 @@ async function prepareStorageMove(batch, fileId, newFileId, original, metadata) 
         return { rollback: () => bucket.delete(newFileId), removeSource: () => bucket.delete(fileId) };
     }
 
-    if (original.Channel === 'S3') {
+    if (usesS3Storage(original)) {
         const credentials = await resolveS3Credentials(db, env, original, batch);
         const { bucketName: Bucket, key } = credentials;
         if (!Bucket || !key) return { error: 'MISSING' };
@@ -162,8 +163,7 @@ async function prepareStorageMove(batch, fileId, newFileId, original, metadata) 
         } catch (error) {
             if (error.$metadata?.httpStatusCode !== 404) throw error;
         }
-        const encodedKey = key.split('/').map(encodeURIComponent).join('/');
-        await client.send(new CopyObjectCommand({ Bucket, CopySource: '/' + Bucket + '/' + encodedKey, Key: newFileId }));
+        await copyS3Object(client, Bucket, key, newFileId);
         metadata.S3FileKey = newFileId;
         return {
             rollback: () => client.send(new DeleteObjectCommand({ Bucket, Key: newFileId })),

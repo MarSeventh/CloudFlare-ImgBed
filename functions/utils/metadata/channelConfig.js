@@ -2,6 +2,7 @@
  * 渠道配置匹配工具
  * 负责从当前上传配置中定位历史文件 metadata 对应的渠道配置
  */
+import { usesS3Storage } from '../storage/storageRouting.js';
 import { getUploadConfig } from '../../api/manage/sysConfig/upload.js';
 
 // 旧 metadata 中可能保存过渠道身份字段，按强匹配到弱匹配依次尝试
@@ -84,7 +85,12 @@ export async function loadChannelConfig(db, env, logContext = 'channel config') 
 export function findConfiguredChannel(uploadConfig, groupName, metadata = {}) {
   if (!uploadConfig) return null;
 
-  const channels = uploadConfig[groupName]?.channels || [];
+  let channels = uploadConfig[groupName]?.channels || [];
+  if (groupName === 'huggingface') {
+    // 旧文件可能只记录了仓库名，同名的 Bucket 不能参与 Dataset 匹配。
+    const bucket = usesS3Storage(metadata);
+    channels = channels.filter(channel => (channel.storageType === 'bucket') === bucket);
+  }
   // 优先使用当前版本写入的渠道名，避免多渠道配置相似时误匹配
   if (metadata?.ChannelName) {
     const namedChannel = channels.find((channel) => channel.name === metadata.ChannelName);

@@ -1,10 +1,11 @@
+import { hfBucketAsS3 } from '../utils/storage/storageRouting.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 import { userAuthCheck, UnauthorizedResponse } from "../utils/auth/userAuth";
 import { fetchUploadConfig, fetchSecurityConfig, fetchPageConfig } from "../utils/sysConfig";
 import {
     createResponse, createUploadResponse, checkUploadFormat, getUploadIp, getUploadIpMetadata, resolveFileExt,
     moderateContent, purgeCDNCache, isBlockedUploadIp, buildUniqueFileId, endUpload, getImageDimensions,
-    sanitizeUploadFolder
+    sanitizeUploadFolder, selectUploadChannel
 } from "./uploadTools";
 import { getFileTypeCategory, normalizeMimeType, resolveFileType } from "../utils/mimeTypes.js";
 import { initializeChunkedUpload, handleChunkUpload, uploadLargeFileToTelegram, handleCleanupRequest } from "./chunkUpload";
@@ -37,11 +38,12 @@ export async function onRequest(context) {  // Contents of context object
         return createResponse('Error: Your IP is blocked', { status: 403 });
     }
 
-    // 初始化和清理只需要上传配置，无需为它们查询各渠道的已用容量。
+    // HF 在分块初始化时就要选定渠道，提前排除容量已满的桶。
     const cleanupRequest = url.searchParams.get('cleanup') === 'true';
     const initChunked = url.searchParams.get('initChunked') === 'true';
     context.securityConfig = data?.securityConfig ?? await fetchSecurityConfig(env);
-    context.uploadConfig = await fetchUploadConfig(env, cleanupRequest || initChunked ? null : context);
+    const needsQuota = !cleanupRequest && (!initChunked || url.searchParams.get('uploadChannel') === 'huggingface');
+    context.uploadConfig = await fetchUploadConfig(env, needsQuota ? context : null);
 
     if (cleanupRequest) {
         const uploadId = url.searchParams.get('uploadId');
@@ -354,26 +356,11 @@ async function uploadFileToCloudflareR2(context, fullId, metadata, returnLink) {
 
 
 // 上传到 S3（支持自定义端点）
-async function uploadFileToS3(context, fullId, metadata, returnLink) {
+async function uploadFileToS3(context, fullId, metadata, returnLink, bucket) {
     const { env, waitUntil, uploadConfig, securityConfig, url, formdata, specifiedChannelName } = context;
     const db = getDatabase(env);
-
     const uploadModerate = securityConfig.upload.moderate;
-
-    const s3Settings = uploadConfig.s3;
-    const s3Channels = s3Settings.channels;
-    
-    // 选择渠道：优先使用指定的渠道名称
-    let s3Channel;
-    if (specifiedChannelName) {
-        s3Channel = s3Channels.find(ch => ch.name === specifiedChannelName);
-    }
-    if (!s3Channel) {
-        s3Channel = s3Settings.loadBalance.enabled
-            ? s3Channels[Math.floor(Math.random() * s3Channels.length)]
-            : s3Channels[0];
-    }
-
+    const s3Channel = bucket || selectUploadChannel(uploadConfig.s3, specifiedChannelName, { allowFallback: true });
     if (!s3Channel) {
         return createResponse('Error: No S3 channel provided', { status: 400 });
     }
@@ -406,7 +393,7 @@ async function uploadFileToS3(context, fullId, metadata, returnLink) {
         await s3Client.send(new PutObjectCommand(putObjectParams));
 
         // 更新 metadata
-        metadata.Channel = "S3";
+        metadata.Channel = bucket ? 'HuggingFace' : 'S3';
         metadata.ChannelName = s3Channel.name;
         metadata.S3FileKey = s3FileName;
 
@@ -676,36 +663,22 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
 
 
 // 上传到 HuggingFace
-async function uploadFileToHuggingFace(context, fullId, metadata, returnLink) {
-    const { env, waitUntil, uploadConfig, formdata, specifiedChannelName } = context;
+async function uploadFileToHuggingFace(context, fullId, sourceMetadata, returnLink) {
+    const { env, waitUntil, uploadConfig, formdata, specifiedChannelName, url } = context;
     const db = getDatabase(env);
 
-    console.log('=== HuggingFace Upload Start ===');
-
-    // 获取 HuggingFace 渠道配置
-    const hfSettings = uploadConfig.huggingface;
-    console.log('HuggingFace settings:', hfSettings ? 'found' : 'not found');
-
-    if (!hfSettings || !hfSettings.channels || hfSettings.channels.length === 0) {
-        console.log('Error: No HuggingFace channel configured');
-        return createResponse('Error: No HuggingFace channel configured', { status: 400 });
+    // 指定的桶已满或停用时，不能把文件写入同组的 Dataset。跨渠道重试时忽略原渠道名。
+    const channelName = url.searchParams.get('uploadChannel') === 'huggingface' ? specifiedChannelName : null;
+    const hfChannel = selectUploadChannel(uploadConfig.huggingface, channelName);
+    const metadata = { ...sourceMetadata };
+    if (hfChannel?.storageType === 'bucket') {
+        try {
+            await HuggingFaceAPI.fromChannel(hfChannel).createRepoIfNotExists();
+        } catch (error) {
+            return createResponse(error.message, { status: 400 });
+        }
+        return uploadFileToS3(context, fullId, metadata, returnLink, hfBucketAsS3(hfChannel));
     }
-
-    // 选择渠道：优先使用指定的渠道名称
-    const hfChannels = hfSettings.channels;
-    console.log('HuggingFace channels count:', hfChannels.length);
-
-    let hfChannel;
-    if (specifiedChannelName) {
-        hfChannel = hfChannels.find(ch => ch.name === specifiedChannelName);
-    }
-    if (!hfChannel) {
-        hfChannel = hfSettings.loadBalance?.enabled
-            ? hfChannels[Math.floor(Math.random() * hfChannels.length)]
-            : hfChannels[0];
-    }
-
-    console.log('Selected channel:', hfChannel?.name, 'repo:', hfChannel?.repo);
 
     if (!hfChannel || !hfChannel.token || !hfChannel.repo) {
         console.log('Error: HuggingFace channel not properly configured', {
@@ -745,6 +718,7 @@ async function uploadFileToHuggingFace(context, fullId, metadata, returnLink) {
         // 更新 metadata
         metadata.Channel = "HuggingFace";
         metadata.ChannelName = hfChannel.name || "HuggingFace_env";
+        delete metadata.S3FileKey;
         metadata.HfFilePath = hfFilePath;
 
         // 图像审查

@@ -36,6 +36,7 @@ import * as apiManageCusConfigWhiteip from '../../functions/api/manage/cusConfig
 import * as apiManageDedupScan from '../../functions/api/manage/dedup/scan.js';
 import * as apiManageDeleteBatch from '../../functions/api/manage/delete/batch.js';
 import * as apiManageSysConfigAi from '../../functions/api/manage/sysConfig/ai.js';
+import * as apiManageSysConfigHuggingface from '../../functions/api/manage/sysConfig/huggingface.js';
 import * as apiManageSysConfigOthers from '../../functions/api/manage/sysConfig/others.js';
 import * as apiManageSysConfigPage from '../../functions/api/manage/sysConfig/page.js';
 import * as apiManageSysConfigSecurity from '../../functions/api/manage/sysConfig/security.js';
@@ -101,6 +102,7 @@ const routes = [
     { path: '/api/manage/dedup/scan', module: apiManageDedupScan, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/delete/batch', module: apiManageDeleteBatch, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/ai', module: apiManageSysConfigAi, middlewares: [mw_root, mw_api, mw_api_manage] },
+    { path: '/api/manage/sysConfig/huggingface', module: apiManageSysConfigHuggingface, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/others', module: apiManageSysConfigOthers, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/page', module: apiManageSysConfigPage, middlewares: [mw_root, mw_api, mw_api_manage] },
     { path: '/api/manage/sysConfig/security', module: apiManageSysConfigSecurity, middlewares: [mw_root, mw_api, mw_api_manage] },

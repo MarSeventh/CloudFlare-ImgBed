@@ -3,14 +3,19 @@
  * 负责从当前渠道配置解析读取、删除、移动等操作需要的真实凭据
  */
 import { findConfiguredChannel, loadChannelConfig } from './channelConfig.js';
+import { hfBucketAsS3 } from '../storage/storageRouting.js';
 import { normalizeWebDAVHeaders } from '../storage/webdavAPI.js';
 
 /* ========== 主要函数 ========== */
 
 // 解析 S3 渠道凭据，并保留文件对象 key
 export async function resolveS3Credentials(db, env, metadata = {}, batch) {
-  const channel = await loadConfiguredChannel(db, env, 's3', metadata, batch);
-  if (channel) {
+  const hf = metadata.Channel === 'HuggingFace';
+  const channel = await loadConfiguredChannel(db, env, hf ? 'huggingface' : 's3', metadata, batch);
+  if (hf && channel?.storageType === 'bucket') {
+    return { source: 'config', ...hfBucketAsS3(channel), key: metadata.S3FileKey };
+  }
+  if (!hf && channel) {
     return {
       source: 'config',
       endpoint: channel.endpoint,

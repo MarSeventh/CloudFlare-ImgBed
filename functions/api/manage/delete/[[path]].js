@@ -1,3 +1,4 @@
+import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
 import { createS3Client } from '../../../utils/storage/s3Client.js';
 import { DeleteObjectCommand } from "@aws-sdk/client-s3";
 import { mapConcurrent, resolveBatch, runBatch } from "../../../utils/fileBatch.js";
@@ -128,7 +129,7 @@ export async function deleteStoredFile(env, fileId, img, options = {}) {
     }
 
     // S3 渠道的图片，需要删除S3中对应的图片
-    if (img.metadata?.Channel === 'S3') {
+    if (usesS3Storage(img.metadata)) {
         return await deleteS3File(env, img, options.batch);
     }
 

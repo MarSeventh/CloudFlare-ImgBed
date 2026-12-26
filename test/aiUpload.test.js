@@ -6,6 +6,7 @@ import { capabilityModelId } from '../functions/utils/ai/config.js';
 import { isExpired } from '../functions/utils/fileExpiryHelpers.js';
 import { HuggingFaceAPI } from '../functions/utils/storage/huggingfaceAPI.js';
 import { WebDAVAPI } from '../functions/utils/storage/webdavAPI.js';
+import { readS3Object } from '../functions/utils/storage/s3Client.js';
 
 const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+j1XQAAAAASUVORK5CYII=', 'base64'));
 const imageUrl = bytes => 'data:image/png;base64,' + Buffer.from(bytes).toString('base64');
@@ -16,6 +17,7 @@ const signal = () => new AbortController().signal;
 async function readerModule(mocks = {}, globals = {}) {
     return loadFunction('functions/utils/ai/uploadImage.js', {
         getDatabase: () => ({}),
+        readS3Object,
         GetObjectCommand: class { constructor(input) { this.input = input; } },
         ...mocks,
     }, globals);
@@ -51,7 +53,7 @@ describe('server-side upload image input', () => {
                 return { send: async (command, options) => {
                     assert.deepEqual(command.input, { Bucket: 'bucket', Key: 'actual/key.png' });
                     assert.equal(options.abortSignal, controller.signal);
-                    return { Body: { transformToWebStream: () => new Blob([png]).stream() }, ContentLength: png.length };
+                    return { Body: { transformToWebStream: () => new Blob([png]).stream() }, ContentLength: png.length, $metadata: { httpStatusCode: 200 } };
                 }, destroy: () => { destroyed = true; } };
             },
         });

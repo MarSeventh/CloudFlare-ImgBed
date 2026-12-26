@@ -1,5 +1,6 @@
+import { usesS3Storage } from '../storage/storageRouting.js';
 import { GetObjectCommand } from '@aws-sdk/client-s3';
-import { createS3Client } from '../storage/s3Client.js';
+import { createS3Client, readS3Object } from '../storage/s3Client.js';
 import { TelegramAPI } from '../storage/telegramAPI.js';
 import { DiscordAPI } from '../storage/discordAPI.js';
 import { HuggingFaceAPI } from '../storage/huggingfaceAPI.js';
@@ -113,21 +114,22 @@ export async function readUploadImage(context, fileId, record, signal) {
         await consume(object.body, object.size);
     } else {
         const db = getDatabase(context.env);
-        const resolveCredentials = {
-            S3: resolveS3Credentials, Telegram: resolveTelegramCredentials, TelegramNew: resolveTelegramCredentials,
+        const s3 = usesS3Storage(metadata);
+        const resolveCredentials = s3 ? resolveS3Credentials : {
+            Telegram: resolveTelegramCredentials, TelegramNew: resolveTelegramCredentials,
             Discord: resolveDiscordCredentials, HuggingFace: resolveHuggingFaceCredentials, WebDAV: resolveWebDAVCredentials,
         }[metadata.Channel];
         const credentials = await waitForImageOperation(resolveCredentials(db, context.env, metadata), signal);
         if (credentials.source !== 'config') throw new Error('CHANNEL_NOT_CONFIGURED');
         signal.throwIfAborted();
-        if (metadata.Channel === 'S3') {
+        if (s3) {
             if (!credentials.key) throw new Error('IMAGE_NOT_FOUND');
             const client = createS3Client(credentials);
             try {
-                const object = await waitForImageOperation(client.send(new GetObjectCommand({
+                const command = new GetObjectCommand({
                     Bucket: credentials.bucketName, Key: credentials.key,
-                }), { abortSignal: signal }), signal, value => cancelBody(value?.Body));
-                await consume(object.Body, object.ContentLength);
+                });
+                await consumeResponse(readS3Object(client, credentials, command, signal));
             } finally { client.destroy?.(); }
         } else if (metadata.Channel === 'HuggingFace') {
             if (!credentials.filePath) throw new Error('IMAGE_NOT_FOUND');

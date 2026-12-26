@@ -325,6 +325,7 @@ describe('upload', () => {
     for (const [channel, fileType, expected, responseFormat] of [
         ['cfr2', 'application/octet-stream; charset=binary', 'image/png', 'array'],
         ['s3', 'application/pdf', 'application/pdf', 'object'],
+        ['huggingface', 'image/png', 'image/png', 'array'],
     ]) {
         it(`normalizes ${channel} chunk session, multipart headers and ${responseFormat} merged metadata: ${fileType}`, async () => {
             const expiresAt = Date.now() + 3600000;
@@ -341,6 +342,11 @@ describe('upload', () => {
             form.set('totalChunks', '1');
             const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
             uploadContext.uploadConfig = await mocks.fetchUploadConfig();
+            if (channel === 'huggingface') {
+                const hf = uploadContext.uploadConfig.huggingface;
+                hf.channels.unshift({ name: 'photos', storageType: 'bucket', repo: 'owner/photos' });
+                mocks.HuggingFaceAPI.fromChannel = () => ({ async createRepoIfNotExists() {} });
+            }
             uploadContext.uploadIp = '192.0.2.1';
             uploadContext.securityConfig.upload.recordUploadIp = true;
             const initialized = await chunk.initializeChunkedUpload(uploadContext);
@@ -350,6 +356,11 @@ describe('upload', () => {
             const { uploadId } = initBody;
             const session = JSON.parse(await db.get(`upload_session_${uploadId}`));
             assert.equal(session.originalFileType, expected);
+            if (channel === 'huggingface') {
+                assert.equal(session.channelName, 'photos');
+                uploadContext.uploadConfig.huggingface.channels.reverse();
+                uploadContext.url.searchParams.set('channelName', 'mock');
+            }
             assert.equal('uploadIp' in session || 'ipAddress' in session, false);
 
             const partForm = new FormData();
@@ -383,6 +394,11 @@ describe('upload', () => {
             const metadata = (await db.getWithMetadata(src.slice('/file/'.length))).metadata;
             assert.equal(metadata.FileType, expected);
             assert.equal(metadata.FileSizeBytes, 24);
+            if (channel === 'huggingface') {
+                assert.equal(metadata.Channel, 'HuggingFace');
+                assert.equal(metadata.ChannelName, 'photos');
+                assert.equal(metadata.S3FileKey, src.slice('/file/'.length));
+            }
             assert.equal('UploadIP' in metadata || 'UploadAddress' in metadata, false);
             await Promise.all(waits);
             assert.deepEqual(completed, [{ id: src.slice('/file/'.length), preview: undefined }]);

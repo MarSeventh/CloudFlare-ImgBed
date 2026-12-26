@@ -1,19 +1,14 @@
-/**
- * Hugging Face Hub API 封装类
- * 手动实现 LFS 上传协议（Cloudflare Workers 兼容）
- * 
- * HuggingFace 要求二进制文件通过 LFS 协议上传
- * 流程：preupload -> LFS batch -> upload to LFS storage -> commit
- * 
- * 优化方案：
- * 1. 小文件（<20MB）：前端 → CF Workers → HuggingFace S3
- * 2. 大文件（>=20MB）：前端直接上传到 HuggingFace S3，CF Workers 只负责获取签名 URL 和提交
- * 
- * SHA256 由前端预计算传入，避免后端 CPU 超时
- */
+import { APIError } from '../apiResponse.js';
 
+// Bucket 的管理操作和 Dataset 共用 Hub API，文件内容分别经 S3 和 LFS 传输。
 export class HuggingFaceAPI {
-    constructor(token, repo, isPrivate = false) {
+    static fromChannel({ token, repo, isPrivate, storageType }) {
+        return new HuggingFaceAPI(token, repo, isPrivate, storageType);
+    }
+
+    constructor(token, repo, isPrivate = false, storageType = 'dataset') {
+        this.isBucket = storageType === 'bucket';
+        this.resource = this.isBucket ? 'buckets' : 'datasets';
         this.token = token;
         this.repo = repo;  // 格式: username/repo-name
         this.isPrivate = isPrivate;
@@ -32,55 +27,83 @@ export class HuggingFaceAPI {
         return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
     }
 
-    /**
-     * 检查仓库是否存在
-     */
-    async repoExists() {
-        try {
-            const response = await fetch(`${this.baseURL}/api/datasets/${this.repo}`, {
-                headers: { 'Authorization': `Bearer ${this.token}` }
-            });
-            return response.ok;
-        } catch (error) {
-            console.error('Error checking repo:', error.message);
-            return false;
+    async repositoryRequest(path, method = 'GET', body) {
+        if (!/^[\w-]+\/\w(?:[\w.-]*\w)?$/.test(this.repo)) {
+            throw new APIError('HF_REPO', 'Expected a Hugging Face repository ID in owner/name format.');
         }
+        let response;
+        try {
+            response = await fetch(this.baseURL + '/api/' + path, {
+                method,
+                headers: { Authorization: `Bearer ${this.token}`, 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+                redirect: 'manual',
+                signal: AbortSignal.timeout(30000),
+            });
+            if (response.ok) return await response.json();
+        } catch {
+            throw new APIError('HF_REQUEST', 'Could not read the Hugging Face response.', 502);
+        }
+
+        const code = response.headers.get('X-Error-Code');
+        await response.body?.cancel();
+        // Hub 也可能对尚未创建的仓库返回 401 RepoNotFound。
+        if (method === 'GET' && (response.status === 404 || (response.status === 401 && code === 'RepoNotFound'))) {
+            return null;
+        }
+        if (response.status === 401 || response.status === 403) {
+            throw new APIError('HF_ACCESS', 'Check the Hugging Face token and repository permissions.');
+        }
+        throw new APIError('HF_REQUEST', 'Hugging Face could not complete the request.', 502, { status: response.status });
     }
 
-    /**
-     * 创建仓库（如果不存在）
-     */
+    async getRepoInfo(includeStorage = false) {
+        const fields = includeStorage ? 'private&expand=usedStorage&expand=mainSize' : 'private';
+        const path = this.isBucket ? `buckets/${this.repo}` : `datasets/${this.repo}?expand=${fields}`;
+        const data = await this.repositoryRequest(path);
+        if (!data) return null;
+        if (typeof data.private !== 'boolean') throw new APIError('HF_REQUEST', 'Missing repository visibility.', 502);
+        if (this.isBucket) return { isPrivate: data.private, usedStorage: data.size };
+        return { isPrivate: data.private, usedStorage: data.usedStorage, mainSize: data.mainSize };
+    }
+
+    async setVisibility(isPrivate) {
+        const data = await this.repositoryRequest(`${this.resource}/${this.repo}/settings`, 'PUT', { private: isPrivate });
+        const updated = data.private ?? (await this.getRepoInfo())?.isPrivate;
+        if (updated !== isPrivate) throw new APIError('HF_REQUEST', 'Repository visibility was not confirmed.', 502);
+    }
+
+    async squashHistory() {
+        const result = await this.repositoryRequest(`datasets/${this.repo}/super-squash/main`, 'POST', {
+            message: 'Squash dataset history',
+        });
+        if (!result.commitId) throw new APIError('HF_REQUEST', 'History cleanup was not confirmed.', 502);
+    }
+
     async createRepoIfNotExists() {
-        try {
-            if (await this.repoExists()) {
-                console.log('Repository exists:', this.repo);
-                return true;
+        let info = await this.getRepoInfo();
+        if (!info) {
+            try {
+                if (this.isBucket) {
+                    await this.repositoryRequest(`buckets/${this.repo}`, 'POST', {
+                        visibility: this.isPrivate ? 'private' : 'public'
+                    });
+                } else {
+                    const [organization, name] = this.repo.split('/');
+                    await this.repositoryRequest('repos/create', 'POST', {
+                        organization, name, type: 'dataset', private: this.isPrivate
+                    });
+                }
+                return;
+            } catch (error) {
+                // 并发首次上传时，另一个请求可能已经建好仓库。
+                if (error.details?.status !== 409) throw error;
+                info = await this.getRepoInfo();
+                if (!info) throw error;
             }
-
-            console.log('Creating repository:', this.repo);
-            const response = await fetch(`${this.baseURL}/api/repos/create`, {
-                method: 'POST',
-                headers: {
-                    'Authorization': `Bearer ${this.token}`,
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({
-                    name: this.repo.split('/')[1],
-                    type: 'dataset',
-                    private: this.isPrivate
-                })
-            });
-
-            if (response.ok || response.status === 409) {
-                console.log('Repository ready');
-                return true;
-            }
-            
-            const errorText = await response.text();
-            throw new Error(`Failed to create repo: ${response.status} - ${errorText}`);
-        } catch (error) {
-            console.error('Error creating repo:', error.message);
-            return false;
+        }
+        if (this.isPrivate && !info.isPrivate) {
+            throw new Error('Hugging Face repository is public. Check channel visibility before uploading.');
         }
     }
 
@@ -285,14 +308,11 @@ export class HuggingFaceAPI {
      */
     async getLfsUploadInfo(fileSize, filePath, sha256, fileSample) {
         // 确保仓库存在
-        if (!await this.createRepoIfNotExists()) {
-            throw new Error('Failed to create or access repository');
-        }
+        await this.createRepoIfNotExists();
 
         // 1. Preupload 检查
         console.log('Preupload check for direct upload...');
         const preuploadResult = await this.preupload(filePath, fileSize, fileSample);
-        console.log('Preupload result:', JSON.stringify(preuploadResult));
 
         const fileInfo = preuploadResult.files?.[0];
         const needsLfs = fileInfo?.uploadMode === 'lfs';
@@ -305,7 +325,6 @@ export class HuggingFaceAPI {
         // 2. LFS Batch - 获取上传 URL
         console.log('LFS batch request for direct upload...');
         const batchResult = await this.lfsBatch(sha256, fileSize);
-        console.log('LFS batch result:', JSON.stringify(batchResult));
 
         const obj = batchResult.objects?.[0];
         if (obj?.error) {
@@ -342,9 +361,7 @@ export class HuggingFaceAPI {
     async uploadFile(file, filePath, commitMessage = 'Upload file', precomputedSha256 = null) {
         try {
             // 确保仓库存在
-            if (!await this.createRepoIfNotExists()) {
-                throw new Error('Failed to create or access repository');
-            }
+            await this.createRepoIfNotExists();
 
             console.log('=== HuggingFace LFS Upload ===');
             console.log('Repo:', this.repo);
@@ -369,7 +386,6 @@ export class HuggingFaceAPI {
             // 3. Preupload 检查
             console.log('Preupload check...');
             const preuploadResult = await this.preupload(filePath, file.size, sample);
-            console.log('Preupload result:', JSON.stringify(preuploadResult));
 
             const fileInfo = preuploadResult.files?.[0];
             const needsLfs = fileInfo?.uploadMode === 'lfs';
@@ -379,7 +395,6 @@ export class HuggingFaceAPI {
                 // 4. LFS Batch - 获取上传 URL
                 console.log('LFS batch request...');
                 const batchResult = await this.lfsBatch(oid, file.size);
-                console.log('LFS batch result:', JSON.stringify(batchResult));
 
                 const obj = batchResult.objects?.[0];
                 if (obj?.error) {

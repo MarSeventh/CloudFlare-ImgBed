@@ -1,4 +1,5 @@
-import { createS3Client, normalizeS3UserAgent } from '../utils/storage/s3Client.js';
+import { usesS3Storage } from '../utils/storage/storageRouting.js';
+import { createS3Client, isHuggingFaceS3, normalizeS3UserAgent, readS3Object } from '../utils/storage/s3Client.js';
 import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { fetchSecurityConfig } from "../utils/sysConfig";
@@ -143,7 +144,7 @@ async function serveFileContent(context, db, imgRecord, fileId, encodedFileName,
     }
 
     /* S3渠道 */
-    if (imgRecord.metadata?.Channel === "S3") {
+    if (usesS3Storage(imgRecord.metadata)) {
         const response = await handleS3File(context, imgRecord.metadata, encodedFileName, fileType);
         return await transformImageResponse(context, response);
     }
@@ -844,7 +845,7 @@ async function fetchS3Object(channel, env, method, range) {
     const client = createS3Client(channel);
     const params = { Bucket: channel.bucketName, Key: channel.key };
 
-    if (range && env.SERVER_RUNTIME !== 'node') {
+    if (range && env.SERVER_RUNTIME !== 'node' && !isHuggingFaceS3(channel.endpoint)) {
         // Cloudflare 回源时可能调整 Range。先为对象生成短期读取地址，再请求所需字节。
         const url = await getSignedUrl(client, new GetObjectCommand(params), { expiresIn: 60 });
         const headers = new Headers({ Range: range, 'Accept-Encoding': 'identity' });
@@ -855,20 +856,7 @@ async function fetchS3Object(channel, env, method, range) {
 
     if (range) params.Range = range;
     const command = method === 'HEAD' ? new HeadObjectCommand(params) : new GetObjectCommand(params);
-    try {
-        const result = await client.send(command);
-        const headers = new Headers();
-        if (result.ContentLength != null) headers.set('Content-Length', String(result.ContentLength));
-        if (result.ContentRange) headers.set('Content-Range', result.ContentRange);
-        return new Response(result.Body, { status: result.$metadata.httpStatusCode, headers });
-    } catch (error) {
-        if (error.$metadata?.httpStatusCode !== 416) throw error;
-        const contentRange = error.$response?.headers?.['content-range'];
-        return new Response(null, {
-            status: 416,
-            headers: contentRange ? { 'Content-Range': contentRange } : {},
-        });
-    }
+    return readS3Object(client, channel, command);
 }
 
 // 处理 Discord 文件读取
