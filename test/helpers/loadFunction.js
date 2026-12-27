@@ -5,7 +5,7 @@ import { dirname, resolve } from 'node:path';
 let sequence = 0;
 
 // Keep shared validation and permission rules real when isolating external dependencies.
-// serverImports.mjs checks unmodified imports with the production loader.
+// The Worker smoke test loads unmodified routes with the production loader.
 export async function loadFunction(path, mocks = {}, globals = {}) {
     const filename = resolve(path);
     const key = `__functionTest${sequence++}`;

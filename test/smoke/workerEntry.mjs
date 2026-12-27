@@ -9,6 +9,15 @@ import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 // middleware, Worker cache path and SQLite-backed D1. Only the Cache API and R2
 // are doubles.
 const worker = (await import('../../deploy/worker/index.js')).default;
+const { routes } = await import('../../deploy/worker/routes.js');
+for (const route of routes) {
+    const handlers = Object.keys(route.module).filter(name => name.startsWith('onRequest'));
+    assert.ok(handlers.length, route.path);
+    for (const name of handlers) {
+        const chain = [route.module[name]].flat();
+        assert.ok(chain.length && chain.every(fn => typeof fn === 'function'), route.path);
+    }
+}
 
 const HOUR = 60 * 60 * 1000;
 const entries = new Map();
@@ -50,6 +59,11 @@ async function call(path, method = 'GET', headers = {}) {
 // Responses outside the route middleware must also carry the project headers.
 assert.equal((await call('/missing')).status, 404);
 assert.equal((await call('/api/auth/adminLogin')).status, 405);
+env.BASIC_USER = 'test-admin';
+env.BASIC_PASS = 'test-password';
+assert.equal((await call('/api/manage/list')).status, 401);
+delete env.BASIC_USER;
+delete env.BASIC_PASS;
 env.ASSETS = { fetch: async () => new Response('body { color: red; }', {
     headers: { 'Content-Type': 'text/css', 'Cache-Control': 'public, max-age=3600' },
 }) };
