@@ -3,13 +3,28 @@ const databaseKeys = {
     d1: ['CF_ACCOUNT_ID', 'CF_D1_DATABASE_ID', 'CF_API_TOKEN'],
 };
 
-export const configKeys = ['DB_PROVIDER', ...Object.values(databaseKeys).flat(), 'EDGEONE_VARS', 'MAINTENANCE_CRON'];
+export const configKeys = [
+    'DB_PROVIDER', ...Object.values(databaseKeys).flat(), 'EDGEONE_VARS', 'MAINTENANCE_CRON',
+    'EDGEONE_API_TOKEN', 'EDGEONE_PROJECT_NAME', 'EDGEONE_AREA',
+];
 
 const reserved = new Set([
-    ...configKeys, 'EDGEONE_API_TOKEN', 'EDGEONE_PROJECT_NAME', 'MAINTENANCE_TOKEN',
+    ...configKeys, 'MAINTENANCE_TOKEN',
     'img_d1', 'img_url', 'img_r2', 'SERVER_RUNTIME', 'STRICT_SECURITY_CONFIG', 'DNS_LOOKUP',
     '__proto__', 'constructor', 'prototype',
 ]);
+
+export function projectConfig(env, nameOverride) {
+    const name = (nameOverride || env.EDGEONE_PROJECT_NAME || 'cloudflare-imgbed').trim();
+    const area = (env.EDGEONE_AREA || 'global').trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9-]*$/.test(name)) {
+        throw new Error('Invalid EDGEONE_PROJECT_NAME');
+    }
+    if (!['global', 'overseas', 'chinese-mainland'].includes(area)) {
+        throw new Error('EDGEONE_AREA must be global, overseas or chinese-mainland');
+    }
+    return { name, area };
+}
 
 function siteVariables(json) {
     if (!json) return {};

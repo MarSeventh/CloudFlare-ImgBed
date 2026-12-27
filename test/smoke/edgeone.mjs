@@ -7,7 +7,7 @@ import { getDatabase } from '../../functions/utils/databaseAdapter.js';
 import { d1Response } from '../helpers/database.js';
 import { powerShellForm } from '../helpers/powerShellForm.mjs';
 import { createRemoteD1 } from '../../deploy/common/remoteD1.js';
-import { deploymentConfig } from '../../deploy/edgeone/config.js';
+import { deploymentConfig, projectConfig } from '../../deploy/edgeone/config.js';
 import { prepareDatabase } from '../../deploy/common/schema.js';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 import { buildEdgeOne } from '../../deploy/edgeone/build.js';
@@ -23,6 +23,16 @@ assert.throws(() => createRemoteD1({ ...turso, ...env }), /DB_PROVIDER/);
 assert.throws(() => createRemoteD1({ ...env, DB_PROVIDER: 'turso' }), /TURSO_DATABASE_URL/);
 assert.throws(() => createRemoteD1({ ...env, CF_API_TOKEN: '' }), /CF_API_TOKEN/);
 
+// GitHub Actions supplies empty strings for unset secrets.
+assert.deepEqual(projectConfig({ EDGEONE_PROJECT_NAME: '', EDGEONE_AREA: '' }),
+    { name: 'cloudflare-imgbed', area: 'global' });
+assert.deepEqual(projectConfig({ EDGEONE_PROJECT_NAME: 'my-images', EDGEONE_AREA: 'overseas' }),
+    { name: 'my-images', area: 'overseas' });
+assert.deepEqual(projectConfig({ EDGEONE_PROJECT_NAME: 'my-images', EDGEONE_AREA: 'chinese-mainland' }, 'other'),
+    { name: 'other', area: 'chinese-mainland' });
+assert.throws(() => projectConfig({ EDGEONE_PROJECT_NAME: '--help' }), /EDGEONE_PROJECT_NAME/);
+assert.throws(() => projectConfig({ EDGEONE_AREA: 'china' }), /EDGEONE_AREA/);
+
 // Only explicitly selected GitHub secrets may reach the two server bundles.
 assert.deepEqual(deploymentConfig({ ...turso, EDGEONE_VARS: '', CF_D1_DATABASE_ID: '' }),
     { ...turso, DB_PROVIDER: 'turso' });
@@ -35,7 +45,7 @@ assert.throws(() => deploymentConfig({ ...env, CF_API_TOKEN: '' }), /CF_API_TOKE
 assert.throws(() => deploymentConfig({ ...turso, TURSO_AUTH_TOKEN: ' ' }), /TURSO_AUTH_TOKEN/);
 assert.throws(() => deploymentConfig({ ...turso, DB_PROVIDER: 'sqlite' }), /DB_PROVIDER/);
 for (const json of ['{private-value', 'null', '[]', '{"img_d1":1}', '{"__proto__":"x"}',
-    '{"EDGEONE_API_TOKEN":"private-value"}', '{"CF_API_TOKEN":"private-value"}',
+    '{"EDGEONE_API_TOKEN":"private-value"}', '{"EDGEONE_AREA":"overseas"}', '{"CF_API_TOKEN":"private-value"}',
     '{"BAD":{"type":"other","value":"private-value"}}']) {
     assert.throws(() => deploymentConfig({ ...turso, EDGEONE_VARS: json }),
         error => error.message.includes('EDGEONE_VARS') && !error.message.includes('private-value'));
@@ -44,7 +54,7 @@ const { CF_ACCOUNT_ID, CF_D1_DATABASE_ID, CF_API_TOKEN, ...site } = env;
 const secrets = {
     CF_ACCOUNT_ID, CF_D1_DATABASE_ID, CF_API_TOKEN,
     MAINTENANCE_CRON: 'off',
-    EDGEONE_API_TOKEN: 'never-ship-this-token', EDGEONE_PROJECT_NAME: 'deployment-only-project',
+    EDGEONE_API_TOKEN: 'never-ship-this-token', EDGEONE_PROJECT_NAME: 'deployment-only-project', EDGEONE_AREA: 'overseas',
     TURSO_DATABASE_URL: turso.TURSO_DATABASE_URL, TURSO_AUTH_TOKEN: 'unused-provider-token',
     DB_PROVIDER: 'd1', OTHER_SECRET: 'unrelated-runner-secret',
     EDGEONE_VARS: JSON.stringify({

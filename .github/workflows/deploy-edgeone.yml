@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      project_name:
+        description: 'Makers Project Name'
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -40,7 +45,8 @@ jobs:
         if: env.SHOULD_DEPLOY == 'true'
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
-          EDGEONE_PROJECT_NAME: ${{ secrets.EDGEONE_PROJECT_NAME }}
+          EDGEONE_PROJECT_NAME: ${{ inputs.project_name || secrets.EDGEONE_PROJECT_NAME }}
+          EDGEONE_AREA: ${{ secrets.EDGEONE_AREA }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
@@ -50,6 +56,5 @@ jobs:
           MAINTENANCE_CRON: ${{ secrets.MAINTENANCE_CRON }}
           EDGEONE_VARS: ${{ secrets.EDGEONE_VARS }}
         run: |
-          : "${EDGEONE_PROJECT_NAME:?Set EDGEONE_PROJECT_NAME in repository secrets}"
           : "${EDGEONE_API_TOKEN:?Set EDGEONE_API_TOKEN in repository secrets}"
           npm run deploy:edgeone
