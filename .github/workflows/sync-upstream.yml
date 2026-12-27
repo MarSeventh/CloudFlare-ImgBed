@@ -67,6 +67,7 @@ jobs:
           fi
 
           git push origin HEAD:main
+          echo "updated=true" >> "$GITHUB_OUTPUT"
 
       - name: Complete breaking update notices
         if: steps.sync.outcome == 'success'
@@ -74,11 +75,23 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
-      - name: Trigger Worker deploy
-        if: steps.sync.outcome == 'success'
+      # GITHUB_TOKEN 推送不会触发 push 工作流。只在 main 实际更新后部署已配置的平台。
+      - name: Trigger configured deployments
+        if: steps.sync.outputs.updated == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
+          DEPLOY_WORKER: ${{ secrets.CLOUDFLARE_API_TOKEN != '' }}
+          DEPLOY_EDGEONE: ${{ secrets.EDGEONE_API_TOKEN != '' }}
+        shell: bash
+        run: |
+          status=0
+          if [[ "$DEPLOY_WORKER" == "true" ]]; then
+            gh workflow run deploy-worker.yml --repo "$GITHUB_REPOSITORY" --ref main || status=1
+          fi
+          if [[ "$DEPLOY_EDGEONE" == "true" ]]; then
+            gh workflow run deploy-edgeone.yml --repo "$GITHUB_REPOSITORY" --ref main || status=1
+          fi
+          exit "$status"
 
       - name: Sync failure guidance
         if: failure() && steps.sync.outcome == 'failure'

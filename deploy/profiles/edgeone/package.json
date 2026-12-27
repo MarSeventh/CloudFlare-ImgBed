@@ -4,6 +4,7 @@
   "type": "module",
   "dependencies": {
     "@libsql/client": "0.18.0",
+    "@remix-run/form-data-parser": "1.1.3",
     "croner": "^11.2.1",
     "esbuild": "0.28.1"
   }

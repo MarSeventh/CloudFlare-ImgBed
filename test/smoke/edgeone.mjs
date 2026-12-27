@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { sqliteDatabase } from '../helpers/database.js';
+import { powerShellForm } from '../helpers/powerShellForm.mjs';
 import { createRemoteD1 } from '../../deploy/common/remoteD1.js';
 import { deploymentConfig } from '../../deploy/edgeone/config.js';
 import { prepareDatabase } from '../../deploy/edgeone/schema.js';
@@ -253,6 +254,17 @@ async function verify() {
     assert.equal(config.supportsIndexRebuild, false);
     assert.equal(config.uploadLimits.chunkSize, 5 * 1024 ** 2);
     assert.ok(!JSON.stringify(config).includes('test-token'));
+
+    const form = powerShellForm(new Uint8Array([0, 255, 128]));
+    const external = '/upload?uploadChannel=external&autoRetry=false';
+    assert.equal((await call(upload, external, form)).status, 401);
+    form.headers.authCode = env.AUTH_CODE;
+    const uploaded = await call(upload, external, form);
+    assert.equal(uploaded.status, 200);
+    const [link] = await uploaded.json();
+    const record = await db.getWithMetadata(link.src.slice('/file/'.length));
+    assert.equal(record.metadata.FileName, '测试 图片.png');
+    assert.equal(record.metadata.ExternalLink, 'https://example.invalid/image.png');
 
     const fields = { originalFileName: 'sample.jpg', originalFileType: 'image/jpeg', totalChunks: '2' };
     async function submit(query, part) {
