@@ -17,7 +17,8 @@ function clientRequest({ request, clientIp }) {
     return new Request(url.href, normalized);
 }
 
-export function bindings(source) {
+export function bindings(platformEnv) {
+    const source = DEPLOYMENT_ENV ?? platformEnv;
     const img_d1 = createRemoteD1(source);
     const env = { ...source, STRICT_SECURITY_CONFIG: true, img_url: undefined, img_r2: undefined, img_d1 };
     for (const key of ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'CF_API_TOKEN', 'CF_D1_DATABASE_ID', 'CF_ACCOUNT_ID']) {

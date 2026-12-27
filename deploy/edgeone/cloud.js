@@ -12,6 +12,7 @@ export function cloud(event) {
 }
 
 export async function maintenance({ request, env }) {
+    if (!MAINTENANCE_TOKEN) return new Response(null, { status: 404 });
     if (request.method !== 'POST') return new Response(null, { status: 405 });
     const payload = await request.json().catch(() => null);
     if (payload?.token !== MAINTENANCE_TOKEN) return new Response(null, { status: 403 });

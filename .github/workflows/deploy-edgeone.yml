@@ -27,8 +27,16 @@ jobs:
       - name: Prepare database and deploy to EdgeOne Makers
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
-          EDGEONE_PROJECT_NAME: ${{ vars.EDGEONE_PROJECT_NAME }}
+          EDGEONE_PROJECT_NAME: ${{ secrets.EDGEONE_PROJECT_NAME }}
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          CF_D1_DATABASE_ID: ${{ secrets.CF_D1_DATABASE_ID }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          DB_PROVIDER: ${{ secrets.DB_PROVIDER }}
+          MAINTENANCE_CRON: ${{ secrets.MAINTENANCE_CRON }}
+          EDGEONE_VARS: ${{ secrets.EDGEONE_VARS }}
         run: |
-          : "${EDGEONE_PROJECT_NAME:?Set EDGEONE_PROJECT_NAME in repository variables}"
+          : "${EDGEONE_PROJECT_NAME:?Set EDGEONE_PROJECT_NAME in repository secrets}"
           : "${EDGEONE_API_TOKEN:?Set EDGEONE_API_TOKEN in repository secrets}"
           npm run deploy:edgeone

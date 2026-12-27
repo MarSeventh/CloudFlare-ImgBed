@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { parseEnv } from 'node:util';
 import { buildEdgeOne } from './build.js';
+import { configKeys, deploymentConfig } from './config.js';
 import { prepareDatabase } from './schema.js';
 import { createRemoteD1 } from '../common/remoteD1.js';
 
@@ -10,6 +10,11 @@ const project = process.argv[2] || process.env.EDGEONE_PROJECT_NAME;
 if (!project || !/^[a-zA-Z0-9-]+$/.test(project)) {
     throw new Error('Provide the existing EdgeOne Makers project name');
 }
+
+const config = deploymentConfig(process.env);
+const database = createRemoteD1(config);
+const cliEnv = { ...process.env, EDGEONE_CLS_DISABLE: '1' };
+for (const key of [...configKeys, 'EDGEONE_API_TOKEN']) delete cliEnv[key];
 
 function makers(directory, args) {
     const token = process.env.EDGEONE_API_TOKEN;
@@ -20,24 +25,22 @@ function makers(directory, args) {
         ...(token ? ['--token', token] : []),
     ], {
         cwd: directory,
-        env: { ...process.env, EDGEONE_CLS_DISABLE: '1' },
-        stdio: args[0] === 'env' ? 'ignore' : 'inherit',
+        env: cliEnv,
+        stdio: 'inherit',
     });
     if (result.status !== 0) throw new Error(`EdgeOne Makers ${args[0]} failed`);
 }
 
-// CLI 会合并本地 .env 并生成带密钥的函数包。每次使用独立目录，避免沿用旧变量或项目关联。
+// 带有服务端配置的函数包仅在本次部署的临时目录中生成。
 await mkdir('data', { recursive: true });
 const directory = await mkdtemp(resolve('data/edgeone-deploy-'));
 try {
-    await buildEdgeOne(directory, 'frontend-dist');
+    await buildEdgeOne(directory, 'frontend-dist', config, process.env.MAINTENANCE_CRON);
     makers(directory, ['link', '--mode', 'link_existing', '--skip-env-sync', '--name', project]);
     const linked = JSON.parse(await readFile(join(directory, '.edgeone/project.json'), 'utf8'));
     if (!linked.ProjectId || linked.Name !== project) throw new Error('Makers project mismatch');
 
-    makers(directory, ['env', 'pull', '--environment', 'production', '--file', '.env']);
-    const env = parseEnv(await readFile(join(directory, '.env'), 'utf8'));
-    const changes = await prepareDatabase(createRemoteD1(env));
+    const changes = await prepareDatabase(database);
     console.log(`Database ready. Applied ${changes} schema changes.`);
 
     makers(directory, ['deploy', '--env', 'production', '--name', project, '--skip-ai-gateway-sync']);
