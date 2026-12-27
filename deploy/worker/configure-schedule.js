@@ -27,7 +27,7 @@ export async function configureSchedule(env, request = fetch) {
     if (!result.success) throw new Error('Cloudflare did not confirm the schedule update.');
 }
 
-if (import.meta.filename === process.argv[1]) {
+async function main() {
     try {
         await configureSchedule(process.env);
         console.log('Worker maintenance schedule updated.');
@@ -37,3 +37,5 @@ if (import.meta.filename === process.argv[1]) {
         console.warn(`::warning title=Worker deployed, maintenance schedule not confirmed::${reason} Check the Cron expression, API token permissions and Cron Trigger quota.`);
     }
 }
+
+if (import.meta.filename === process.argv[1]) main();
