@@ -60,6 +60,7 @@ function listOptions(params) {
         includeTags: values('includeTags'),
         excludeTags: values('excludeTags'),
         includeSubdirFiles: params.get('recursive') === 'true',
+        withDirectoryCounts: params.get('directoryCounts') === 'true',
         countOnly: count === -1 && params.get('sum') === 'true',
         fallbackToDatabase: true,
     };
@@ -111,6 +112,7 @@ export async function onRequest(context) {
         return Response.json({
             files: compatibleFiles,
             directories: result.directories,
+            directoryCounts: result.directoryCounts,
             totalCount: result.totalCount,
             directFileCount: result.directFileCount,
             directFolderCount: result.directFolderCount,

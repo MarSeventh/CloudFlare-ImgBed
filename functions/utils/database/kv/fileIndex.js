@@ -1,7 +1,7 @@
 import {
     META_KEY, OPERATION_PREFIX, getIndexVersion, versionOf, chunkKeys, listRecords, readPage, readDirectorySummary,
     loadChunks, pendingOperationIds, readOperations, applyOperations, publish, newestFirst, mapLimited,
-    MERGE_INTERVAL_MS, trackMergeUsage, pruneSnapshot
+    MERGE_INTERVAL_MS, trackMergeUsage, pruneSnapshot, recentSnapshotFiles
 } from './snapshot.js';
 import { stagePage, collectPages } from './rebuild.js';
 
@@ -67,7 +67,11 @@ export class KVFileIndex {
         }
         // 文件可能在扫描它所在的页后又被移动或删除。发布前补齐变更，容量和总数也使用同一份结果。
         const { ids, more } = await pendingOperationIds(db, meta, startedAt);
-        if (more) return { success: false, conflict: true, error: 'Too many changes during rebuild' };
+        const recent = !more && await recentSnapshotFiles(db, meta, startedAt);
+        if (!recent) return { success: false, conflict: true, error: 'Too many changes during rebuild' };
+        if (recent.changes) {
+            files = files.filter(file => !recent.changes.has(file.id)).concat(recent.files);
+        }
 
         const operations = await readOperations(db, ids);
         let lastOperationAt = meta?.lastOperationAt;

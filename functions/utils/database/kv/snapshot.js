@@ -100,20 +100,40 @@ export async function listRecords(db, prefix = '', onProgress) {
     return files;
 }
 
-function summarizeFiles(files) {
-    const channelStats = Object.create(null);
-    let totalSizeMB = 0;
-    for (const { metadata } of files) {
+function addUsage(stats, files, skip) {
+    for (const { id, metadata } of files) {
+        if (skip?.has(id)) continue;
+        stats.totalCount++;
         const { Channel, ChannelName, FileSize, FileSizeBytes } = metadata;
         const size = FileSizeBytes == null ? parseFloat(FileSize) || 0 : FileSizeBytes / 1048576;
-        totalSizeMB += size;
+        stats.totalSizeMB += size;
         if (!Channel || !ChannelName) continue;
         const key = Channel + ':' + ChannelName;
-        const stats = channelStats[key] ??= { usedMB: 0, fileCount: 0 };
-        stats.usedMB += size;
-        stats.fileCount++;
+        const channel = stats.channelStats[key] ??= { usedMB: 0, fileCount: 0 };
+        channel.usedMB += size;
+        channel.fileCount++;
     }
-    return { totalCount: files.length, totalSizeMB: Math.round(totalSizeMB * 100) / 100, channelStats };
+}
+
+function summarizeFiles(files) {
+    const stats = { totalCount: 0, totalSizeMB: 0, channelStats: Object.create(null) };
+    addUsage(stats, files);
+    return stats;
+}
+
+// 手动刷新用量只逐页累计文件大小，不排序、构建或覆盖索引。
+export async function readUsage(db, meta) {
+    const recent = await recentSnapshotFiles(db, meta, Date.now());
+    // 近期变更超过核对预算时仍可直接统计原始记录，结果不会用于发布索引。
+    const stats = summarizeFiles(recent?.files ?? []);
+    let cursor;
+    do {
+        const page = await listRecordPage(db, '', cursor);
+        addUsage(stats, page.files, recent?.changes);
+        cursor = page.nextCursor;
+    } while (cursor);
+    stats.totalSizeMB = Math.round(stats.totalSizeMB * 100) / 100;
+    return { ...stats, lastUpdated: Date.now() };
 }
 
 // 每块以原有的末尾文件为边界。头部新增或中间删除文件时，后面的完整分块仍然可以复用。
@@ -193,7 +213,7 @@ export async function readPage(db, meta, options) {
         return { success: true, totalCount: meta.totalCount, indexLastUpdated };
     }
 
-    const directories = new Set();
+    const directories = new Map();
     const selected = [];
     let offset = count === -1 ? 0 : Math.max(start, 0);
     let remaining = count === -1 ? Infinity : Math.max(count, 1);
@@ -211,7 +231,10 @@ export async function readPage(db, meta, options) {
                 if (!dir.startsWith(prefix)) continue;
                 totalCount += size;
                 if (dir === prefix) directFileCount += size;
-                else directories.add(dir.slice(0, dir.indexOf('/', prefix.length)));
+                else {
+                    const child = dir.slice(0, dir.indexOf('/', prefix.length));
+                    directories.set(child, (directories.get(child) || 0) + size);
+                }
                 if (includeSubdirFiles || dir === prefix) matches += size;
             }
             if (countOnly || !matches || remaining <= 0) continue;
@@ -240,7 +263,10 @@ export async function readPage(db, meta, options) {
     const result = page.result();
     if (!useSummary) return result;
     if (countOnly) return { ...result, totalCount };
-    return { ...result, totalCount, directFileCount, directories: [...directories], directFolderCount: directories.size };
+    return {
+        ...result, totalCount, directFileCount, directories: [...directories.keys()], directFolderCount: directories.size,
+        directoryCounts: options.withDirectoryCounts ? Object.fromEntries(directories) : undefined,
+    };
 }
 
 export async function publish(db, files, { meta, baseVersion, chunks, operations = [], rebuiltAt, lastOperationAt }) {
@@ -267,8 +293,10 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
     for (const key of oldKeys) {
         if (!keys.includes(key)) retired[key] = now;
     }
+    const usage = summarizeFiles(files);
     const manifest = {
-        ...summarizeFiles(files), version, lastUpdated: now, chunkSize: CHUNK_SIZE,
+        ...usage, totalSizeMB: Math.round(usage.totalSizeMB * 100) / 100,
+        version, lastUpdated: now, chunkSize: CHUNK_SIZE,
         keys, chunkCount: keys.length, directories: directorySummary(parts), retired, applied, rebuiltAt, lastOperationAt,
     };
     // 先写不可变分块，最后切换清单。发布失败时仍能读取上一次完整快照。
@@ -298,8 +326,19 @@ export async function publish(db, files, { meta, baseVersion, chunks, operations
 
 // 定时任务在没有新写入时也要回收旧数据。清理后切换版本，避免并发发布再带回已删除的键。
 export async function pruneSnapshot(db, meta) {
-    if (Date.now() - meta.lastUpdated < MERGE_INTERVAL_MS) return;
+    if (Date.now() - meta.lastUpdated < MERGE_INTERVAL_MS || db.remaining < 4) return;
     const baseVersion = versionOf(meta);
+    // 写清单超时时无法确定是否已发布。等同步窗口过去，再回收未被当前清单引用的版本分块。
+    const cutoff = Date.now() - RETENTION_MS;
+    const page = await db.list({ prefix: CHUNK_PREFIX, limit: 1000 });
+    const active = new Set(chunkKeys(meta));
+    meta.retired ??= {};
+    for (const { name } of page.keys) {
+        const match = /^manage@index_(\d+)_[a-f0-9-]+_\d+$/.exec(name);
+        if (match && Number(match[1]) < cutoff && !active.has(name)) {
+            meta.retired[name] ??= Number(match[1]);
+        }
+    }
     if (!await collectRetired(db, meta, db.remaining - 2)) return;
     if (await getIndexVersion(db) !== baseVersion) return;
     await db.put(META_KEY, JSON.stringify({ ...meta, version: Date.now() + '_' + crypto.randomUUID() }));
@@ -309,17 +348,18 @@ export async function pruneSnapshot(db, meta) {
 async function collectRetired(db, meta, budget) {
     const cutoff = Date.now() - RETENTION_MS;
     const expired = [];
+    let changed = false;
     for (const [key, timestamp] of Object.entries(meta.retired || {})) {
         if (timestamp >= cutoff) continue;
         if (key.startsWith(OPERATION_PREFIX)) {
-            // 日志已经删除，只需在下次写清单时移除过期的键名。
             delete meta.retired[key];
-        } else if (key.startsWith(CHUNK_PREFIX) && expired.length < 40 && !meta.keys.includes(key)) {
+            changed = true;
+        } else if (key.startsWith(CHUNK_PREFIX) && expired.length < 40 && !meta.keys?.includes(key)) {
             expired.push(key);
         }
     }
     const ids = Object.keys(meta.applied || {}).filter(id => meta.applied[id] < cutoff).slice(0, MERGE_LIMIT * 2);
-    if ((!expired.length && !ids.length) || expired.length + ids.length + 1 > budget) return;
+    if ((!expired.length && !ids.length) || expired.length + ids.length + 1 > budget) return changed;
     if (await getIndexVersion(db) !== versionOf(meta)) return;
     await mapLimited(expired, async key => {
         await db.delete(key);
@@ -370,8 +410,7 @@ export function newestFirst(a, b) {
     return b.metadata.TimeStamp - a.metadata.TimeStamp;
 }
 
-// 一批操作只建立一次变更表，未变化的文件保留原对象，供分块复用。
-export async function applyOperations(db, files, operations, meta) {
+function collectChanges(files, operations, meta) {
     const changes = new Map();
     const existing = operations.some(op => op.data.options?.skipExisting) && new Set(files.map(file => file.id));
     const previous = meta.lastOperationAt || Number(meta.lastOperationId?.split('_')[0]) || 0;
@@ -407,6 +446,33 @@ export async function applyOperations(db, files, operations, meta) {
             default: throw new Error('Unknown index operation');
         }
     }
+    return { changes, lastOperationAt: Math.max(previous, operations.at(-1).timestamp) };
+}
+
+// 扫描开始时已合并的日志不会再次执行。KV.list 仍可能返回变更前的文件，
+// 仅对这些日志涉及的路径沿用已发布结果，避免覆盖删除、移动和标签更新。
+export async function recentSnapshotFiles(db, meta, startedAt) {
+    const ids = Object.keys(meta?.applied || {}).filter(id => meta.applied[id] >= startedAt - RETENTION_MS);
+    if (!ids.length) return { files: [] };
+    if (ids.length > MERGE_LIMIT) return null;
+    const operations = await readOperations(db, ids);
+    const { changes } = collectChanges([], operations, meta);
+    const files = [];
+    let scanned = 0;
+    for (const key of chunkKeys(meta)) {
+        const chunk = await readChunk(db, key);
+        scanned += chunk.length;
+        for (const file of chunk) {
+            if (changes.has(file.id)) files.push(file);
+        }
+    }
+    if (scanned !== meta.totalCount) throw new Error('Incomplete index chunks');
+    return { changes, files };
+}
+
+// 一批操作只建立一次变更表，未变化的文件保留原对象，供分块复用。
+export async function applyOperations(db, files, operations, meta) {
+    const { changes, lastOperationAt } = collectChanges(files, operations, meta);
     const lateIds = [];
     for (const [id, metadata] of changes) {
         if (metadata === undefined) lateIds.push(id);
@@ -446,5 +512,5 @@ export async function applyOperations(db, files, operations, meta) {
         if (metadata) updated.push({ id, metadata: stripSensitiveMetadataInPlace(metadata) });
     }
     updated.sort(newestFirst);
-    return { files: updated, lastOperationAt: Math.max(previous, operations.at(-1).timestamp) };
+    return { files: updated, lastOperationAt };
 }

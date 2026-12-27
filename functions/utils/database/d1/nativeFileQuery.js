@@ -114,7 +114,7 @@ export function subtree(query, directory, prefix) {
 }
 
 // LIMIT -1 让 SQLite 逐行传递路径和时间，避免物化所有匹配记录或对整段 metadata 排序。
-export async function summarize(db, query, prefix) {
+export async function summarize(db, query, prefix, withDirectoryCounts) {
     const { results } = await db.prepare(`
         WITH matches AS (
             SELECT id, timestamp, directory, ${FILE_TIMESTAMP} AS uploaded, ${FILE_DIRECTORY} AS folder
@@ -135,13 +135,19 @@ export async function summarize(db, query, prefix) {
     let directFileCount = 0;
     let legacy = false;
     const directories = [];
+    const counts = withDirectoryCounts ? new Map() : null;
     for (const row of results) {
         totalCount += row.count;
         if (row.child === '') directFileCount = row.count;
-        else if (row.child) directories.push(prefix + row.child);
+        else if (row.child) {
+            const child = prefix + row.child;
+            directories.push(child);
+            counts?.set(child, row.count);
+        }
         if (row.legacy) legacy = true;
     }
-    return { totalCount, directFileCount, directories, legacy };
+    const directoryCounts = counts ? Object.fromEntries(counts) : undefined;
+    return { totalCount, directFileCount, directories, directoryCounts, legacy };
 }
 
 export function directFiles(query, prefix, legacy) {
@@ -238,7 +244,7 @@ export async function queryUnicode(db, options, prefix, publicQuery) {
     const result = publicQuery ? {
         totalCount, files: candidates.slice(options.start, options.start + options.count)
     } : queryIndexFiles(candidates, {
-        directory: options.directory, includeSubdirFiles: options.includeSubdirFiles,
+        directory: options.directory, includeSubdirFiles: options.includeSubdirFiles, withDirectoryCounts: options.withDirectoryCounts,
         start: options.start, count: options.count
     });
     const projection = FILE_PROJECTIONS.get(options.projection);
@@ -274,14 +280,14 @@ export async function readNativeFiles(db, options = {}) {
         return { success: true, totalCount: row.total, indexLastUpdated };
     }
 
-    const { totalCount, directFileCount, directories, legacy } = await summarize(db, tree, prefix);
+    const { totalCount, directFileCount, directories, directoryCounts, legacy } = await summarize(db, tree, prefix, options.withDirectoryCounts);
     const query = includeSubdirFiles ? tree : directFiles(legacy ? tree : base, prefix, legacy);
     const available = includeSubdirFiles ? totalCount : directFileCount;
     const offset = count === -1 ? 0 : Math.max(0, start);
     const limit = count === -1 ? available : Math.min(available - offset, Math.max(1, count));
     const files = await fetchFiles(db, query, legacy ? FILE_TIMESTAMP : 'timestamp', offset, limit, options.projection);
     return {
-        success: true, files, directories, totalCount, directFileCount, directFolderCount: directories.length,
+        success: true, files, directories, directoryCounts, totalCount, directFileCount, directFolderCount: directories.length,
         returnedCount: files.length, indexLastUpdated, isIndexedResponse: true
     };
 }

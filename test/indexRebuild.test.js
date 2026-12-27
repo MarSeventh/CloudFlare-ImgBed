@@ -19,6 +19,40 @@ async function call(route, env, body) {
 }
 
 describe('KV index updates', () => {
+    it('keeps merged changes when a quota refresh or rebuild sees a stale file listing', async () => {
+        const db = memoryDatabase();
+        const store = getDatabase({ img_url: db });
+        const metadata = { TimeStamp: 1, Channel: 'CloudflareR2', ChannelName: 'images', FileSizeBytes: 1048576 };
+        for (const name of ['remove', 'source', 'edit']) await db.put(name, '', { metadata });
+        const stale = await db.list();
+        const edited = { ...metadata, Tags: ['edited'] };
+        const added = { ...metadata, TimeStamp: 2, FileSizeBytes: 2097152 };
+        await db.put('manage@index@meta', JSON.stringify({ chunkCount: 1, totalCount: 3 }));
+        await db.put('manage@index_0', JSON.stringify(stale.keys.map(({ name, metadata }) => ({ id: name, metadata }))));
+        await db.delete('remove');
+        await db.delete('source');
+        await db.put('dest', '', { metadata });
+        await db.put('edit', '', { metadata: edited });
+        await db.put('new', '', { metadata: added });
+        await store.index.record('remove', { fileId: 'remove' });
+        await store.index.record('move', { originalFileId: 'source', newFileId: 'dest', metadata });
+        await store.index.record('add', { fileId: 'edit', metadata: edited });
+        await store.index.record('add', { fileId: 'new', metadata: added });
+        assert.equal((await store.index.merge()).processedOperations, 4);
+        const list = db.list;
+        db.list = options => options.prefix ? list(options) : stale;
+        const manifest = await db.get('manage@index@meta');
+        const usage = await store.getFileMeta({ refresh: true });
+        assert.equal(usage.channelStats['CloudflareR2:images'].usedMB, 4);
+        assert.equal(await db.get('manage@index@meta'), manifest);
+        await store.index.stagePage('stale', 0, null);
+        assert.equal((await store.index.finalize('stale', 1, 3)).success, true);
+        db.list = list;
+        const { files } = await store.queryFiles({ count: -1 });
+        assert.deepEqual(files.map(file => file.id).sort(), ['dest', 'edit', 'new']);
+        assert.deepEqual(files.find(file => file.id === 'edit').metadata.Tags, ['edited']);
+    });
+
     it('ignores deleted operation keys still visible in KV.list without rescanning file records', async () => {
         const db = memoryDatabase();
         const ctx = createContext('https://test', { env: { img_url: db } });
@@ -45,13 +79,15 @@ describe('KV index updates', () => {
         assert.equal((await readIndex(ctx, { count: 60, fast: 'true' })).isIndexedResponse, true);
         assert.equal(scans, 0);
 
-        // A later publication drops the expired marker and still merges new changes.
+        // Idle maintenance drops the final marker even without another upload.
         db.list = list;
         const meta = JSON.parse(await db.get(key));
         assert.ok(meta.retired[old]);
         meta.retired[old] = 1;
         meta.lastUpdated = 1;
         await db.put(key, JSON.stringify(meta));
+        await getDatabase(ctx.env).index.maintain({ scheduled: true });
+        assert.equal(JSON.parse(await db.get(key)).retired[old], undefined);
         await removeFileFromIndex(ctx, 'new.png');
         assert.equal((await getIndexInfo(ctx)).totalFiles, 0);
         assert.equal(JSON.parse(await db.get(key)).retired[old], undefined);
@@ -65,6 +101,10 @@ describe('KV index updates', () => {
         for (let i = 0; i < 100; i++) {
             await db.put(String(i), '', { metadata: { ...metadata, FileSize: '0.00', FileSizeBytes: 4096 } });
         }
+        const store = getDatabase(env);
+        await store.getFileMeta({ refresh: true });
+        assert.equal(await db.get('manage@index@meta'), null);
+        assert.equal((await store.getFileMeta()).channelStats['S3:photos'].usedMB, 1.25 + 100 / 256);
         const { sessionId } = await call(config, env);
         await call(chunk, env, { sessionId, chunkId: 0, cursor: null });
         await call(finalize, env, { sessionId, totalChunks: 1, totalFiles: 101 });
@@ -96,10 +136,20 @@ describe('KV index updates', () => {
         assert.deepEqual(result.index.files.map(file => file.id), ['b', 'a']);
         assert.equal(await db.get('manage@index_0'), original);
         assert.ok(await db.get('manage@index@operation_10_old'));
+        const orphan = (await db.list({ prefix: 'manage@index_' })).keys.find(item => item.name !== 'manage@index_0');
         db.put = put;
         assert.equal((await getDatabase(ctx.env).index.merge()).processedOperations, 1);
         assert.equal((await getDatabase(ctx.env).index.merge()).processedOperations, 0);
         assert.equal((await readIndex(ctx)).files[0].metadata.TimeStamp, 4);
+        const meta = JSON.parse(await db.get(key));
+        meta.lastUpdated = 1;
+        await db.put(key, JSON.stringify(meta));
+        const abandoned = 'manage@index_1_abc_0';
+        await db.put(abandoned, '[]');
+        await getDatabase(ctx.env).index.maintain({ scheduled: true });
+        assert.equal(await db.get(abandoned), null);
+        assert.ok(await db.get(orphan.name));
+        assert.ok(await db.get(meta.keys[0]));
     });
 
     it('keeps changes made after a rebuild page was scanned, including moves to an existing destination', async () => {

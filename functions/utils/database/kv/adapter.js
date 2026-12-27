@@ -6,8 +6,10 @@ import { extractDirectory, queryIndexFiles } from '../queryIndexFiles.js';
 import {
     normalizeChannel, incrementStat, createUploadTrendAccumulator, addUploadTrendPoint, finalizeUploadTrend
 } from '../uploadTrend.js';
-import { META_KEY, listRecords, mapLimited, newestFirst } from './snapshot.js';
+import { META_KEY, listRecords, mapLimited, newestFirst, readUsage } from './snapshot.js';
 import { KVFileIndex } from './fileIndex.js';
+
+const INITIAL_USAGE_KEY = 'manage@index@initialUsage';
 
 export class KVAdapter {
     #kv;
@@ -112,11 +114,14 @@ export class KVAdapter {
     }
 
     async getFileMeta({ refresh = false } = {}) {
+        let meta = JSON.parse(await this.get(META_KEY));
         if (refresh) {
-            const result = await this.index.rebuild();
-            return result.success ? { success: true, ...result.metadata } : result;
+            const usage = await readUsage(this, meta);
+            // 首次启用容量限制时可能还没有索引，供后续上传检查阈值。正常索引建立后优先使用其统计。
+            if (!meta) await this.put(INITIAL_USAGE_KEY, JSON.stringify(usage));
+            return { success: true, ...usage };
         }
-        const meta = JSON.parse(await this.get(META_KEY));
+        if (!meta) meta = JSON.parse(await this.get(INITIAL_USAGE_KEY));
         if (!meta) return { success: false, error: 'Index unavailable' };
         const { totalCount, totalSizeMB, channelStats, lastUpdated } = meta;
         return { success: true, totalCount, totalSizeMB, channelStats, lastUpdated };

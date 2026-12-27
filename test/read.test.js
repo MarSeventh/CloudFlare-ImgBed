@@ -64,6 +64,9 @@ describe('read and list files', () => {
         assert.equal(page.totalCount, 3);
         assert.equal(page.directFileCount, 2);
         assert.equal(page.returnedCount, 1);
+        assert.equal(page.directoryCounts, undefined);
+        const filtered = await list('dir=album&fileType=image&directoryCounts=true');
+        assert.deepEqual(filtered.directoryCounts, { 'album/sub': 1 });
         const recursive = await list('dir=album&count=-1&recursive=true');
         assert.deepEqual(recursive.files.map(file => file.name), ['album/a.png', 'album/b.png', 'album/sub/c.png']);
         assert.equal((await list('dir=album&count=-1&sum=true')).sum, 3);

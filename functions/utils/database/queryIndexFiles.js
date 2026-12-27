@@ -77,7 +77,7 @@ export function createIndexQuery(options, { indexed = true, indexLastUpdated = D
     const matches = createFileFilter(options);
     const fields = FILE_PROJECTIONS.get(options.projection);
     const files = [];
-    const directories = new Set();
+    const directories = new Map();
     const offset = count === -1 ? 0 : Math.max(0, start);
     const limit = count === -1 ? Infinity : Math.max(1, count);
     let totalCount = 0;
@@ -94,7 +94,10 @@ export function createIndexQuery(options, { indexed = true, indexLastUpdated = D
                 directFileCount++;
             } else {
                 const separator = dir.indexOf('/', prefix.length);
-                if (separator !== -1) directories.add(dir.slice(0, separator));
+                if (separator !== -1) {
+                    const child = dir.slice(0, separator);
+                    directories.set(child, (directories.get(child) || 0) + 1);
+                }
                 if (!includeSubdirFiles) continue;
             }
             const position = includeSubdirFiles ? totalCount : directFileCount;
@@ -107,7 +110,8 @@ export function createIndexQuery(options, { indexed = true, indexLastUpdated = D
     function result() {
         if (countOnly) return { success: true, totalCount, indexLastUpdated };
         return {
-            success: true, files, directories: [...directories], totalCount, directFileCount,
+            success: true, files, directories: [...directories.keys()], totalCount, directFileCount,
+            directoryCounts: options.withDirectoryCounts ? Object.fromEntries(directories) : undefined,
             directFolderCount: directories.size, indexLastUpdated,
             isIndexedResponse: indexed, returnedCount: files.length
         };
