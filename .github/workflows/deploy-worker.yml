@@ -29,7 +29,7 @@ on:
 #   WORKER_VARS           - JSON 格式的业务环境变量，支持 value 和可选 type（text/secret，默认 text）。
 #                           非必要不建议配置，业务设置请在管理面板中配置。
 #   WRANGLER_CONFIG      - JSON 格式的额外 Wrangler 配置，如 workers_dev、observability
-#   MAINTENANCE_CRON      - 定时清理到期文件并合并 KV 索引，未填写时沿用 EXPIRY_CLEANUP_CRON，填 off 可移除触发器。
+#   MAINTENANCE_CRON      - 默认每 30 分钟清理到期文件并合并 KV 索引，填 off 关闭。未填写时优先沿用 EXPIRY_CLEANUP_CRON。
 #                           免费计划每个账号最多 5 个 Cron Trigger
 
 jobs:
@@ -38,6 +38,8 @@ jobs:
     # 仅在 fork 仓库且配置了 Cloudflare secrets 时运行
     # 原仓库 push 和未配置 secrets 的 fork 不会触发部署
     if: ${{ github.event.repository.fork }}
+    env:
+      WORKER_NAME: ${{ inputs.worker_name || secrets.WORKER_NAME || 'cloudflare-imgbed' }}
     steps:
       - name: Check deployment config
         id: check
@@ -75,14 +77,11 @@ jobs:
         id: config
         if: steps.check.outputs.skip != 'true'
         env:
-          WORKER_NAME: ${{ inputs.worker_name || secrets.WORKER_NAME }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           WORKER_VARS: ${{ secrets.WORKER_VARS }}
           WRANGLER_CONFIG: ${{ secrets.WRANGLER_CONFIG }}
-          MAINTENANCE_CRON: ${{ secrets.MAINTENANCE_CRON }}
-          EXPIRY_CLEANUP_CRON: ${{ secrets.EXPIRY_CLEANUP_CRON }}
         run: node deploy/worker/generate-toml.js
 
       - name: Deploy to Cloudflare Workers
@@ -108,3 +107,13 @@ jobs:
         env:
           WORKER_SECRETS_FILE: ${{ steps.config.outputs.secrets_path }}
         run: rm -f -- "$WORKER_SECRETS_FILE"
+
+      # 定时维护是可选功能，触发器额度不足时仍应完成部署和密钥上传。
+      - name: Configure maintenance schedule
+        if: steps.check.outputs.skip != 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MAINTENANCE_CRON: ${{ secrets.MAINTENANCE_CRON }}
+          EXPIRY_CLEANUP_CRON: ${{ secrets.EXPIRY_CLEANUP_CRON }}
+        run: node deploy/worker/configure-schedule.js

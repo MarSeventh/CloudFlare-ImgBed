@@ -10,7 +10,6 @@
  *   WORKER_VARS      - JSON 对象，值可直接填写或使用 { value, type: 'text' | 'secret' }
  *                     type 默认 text；secret 单独生成文件供部署后批量上传
  *   WRANGLER_CONFIG - 可选，追加 Wrangler 配置的 JSON 对象
- *   MAINTENANCE_CRON - 可选，定时清理到期文件并合并 KV 索引
  */
 
 import { appendFileSync, writeFileSync } from 'fs';
@@ -119,13 +118,6 @@ if (env.WORKER_VARS) {
     }
 }
 
-const maintenanceCron = env.MAINTENANCE_CRON?.trim() || env.EXPIRY_CLEANUP_CRON?.trim();
-const maintenanceDisabled = maintenanceCron?.toLowerCase() === 'off';
-if (maintenanceCron && !maintenanceDisabled && !/^[0-9A-Za-z*\/,#?-]+(\s+[0-9A-Za-z*\/,#?-]+){4}$/.test(maintenanceCron)) {
-    console.error('Error: MAINTENANCE_CRON must be a 5-field cron expression, for example "*/30 * * * *".');
-    process.exit(1);
-}
-
 let toml = `name = "${name}"
 main = "index.js"
 compatibility_date = "2024-08-21"
@@ -169,15 +161,7 @@ bucket_name = "${env.R2_BUCKET_NAME}"
 `;
 }
 
-// 省略 triggers 会保留线上已有的触发器，只有显式关闭时才清空。
-if (maintenanceCron) {
-    const crons = maintenanceDisabled ? [] : [maintenanceCron.replace(/\s+/g, ' ')];
-    toml += `
-[triggers]
-crons = ${JSON.stringify(crons)}
-`;
-}
-
+// 省略 triggers，等部署和密钥上传成功后再单独更新定时计划。
 toml += `
 [vars]
 # Secret 类型的变量在部署后单独上传，不写入此配置。

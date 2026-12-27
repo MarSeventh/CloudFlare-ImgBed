@@ -897,6 +897,14 @@ describe('file expiry', () => {
             assert.equal(startMaintenanceTimer({ intervalMinutes: '0', schedule }), null);
             startMaintenanceTimer({ intervalMinutes: '90', schedule: (fn, ms) => scheduled.push([fn, ms]) });
             assert.equal(scheduled.at(-1)[1], 90 * 60_000);
+            for (const env of [{}, { cronExpression: '', intervalMinutes: '' }]) {
+                startMaintenanceTimer({
+                    ...env,
+                    now: () => new Date('2026-01-01T00:07:00Z'),
+                    schedule: (fn, ms) => scheduled.push([fn, ms]),
+                });
+                assert.equal(scheduled.at(-1)[1], 23 * 60_000);
+            }
         });
     });
 });

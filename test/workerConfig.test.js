@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { unstable_readConfig as readWorkerConfig } from 'wrangler';
+import { configureSchedule } from '../deploy/worker/configure-schedule.js';
 
 describe('Worker deployment config', function () {
     this.timeout(10000);
@@ -27,10 +28,10 @@ describe('Worker deployment config', function () {
         return { ...result, toml: existsSync(output) ? readFileSync(output, 'utf8') : null };
     }
 
-    it('generates a deployable Worker config with storage, Cron and public variables', () => {
+    it('keeps Cron out of deployment and secret generation even when the schedule is invalid', () => {
         const result = generate(JSON.stringify({ workers_dev: false, observability: { enabled: true } }), {
             D1_DATABASE_ID: 'database-test', KV_NAMESPACE_ID: 'kv-test', R2_BUCKET_NAME: 'bucket-test',
-            MAINTENANCE_CRON: '*/30 * * * *',
+            MAINTENANCE_CRON: 'invalid',
             WORKER_VARS: JSON.stringify({ TEXT: 'public-value', SECRET: { value: 'secret-value', type: 'secret' } }),
         });
         assert.equal(result.status, 0, result.stderr);
@@ -45,26 +46,14 @@ describe('Worker deployment config', function () {
         assert.equal(config.d1_databases[0].database_id, 'database-test');
         assert.equal(config.kv_namespaces[0].id, 'kv-test');
         assert.equal(config.r2_buckets[0].bucket_name, 'bucket-test');
-        assert.deepEqual(config.triggers.crons, ['*/30 * * * *']);
+        assert.equal(config.triggers?.crons, undefined);
         assert.equal(config.vars.TEXT, 'public-value');
         assert.ok(!result.toml.includes('secret-value'));
         assert.ok(!(result.stdout + result.stderr).includes('secret-value'));
         assert.deepEqual(JSON.parse(readFileSync(join(directory, 'worker-secrets.json'), 'utf8')), { SECRET: 'secret-value' });
     });
 
-    it('uses one maintenance trigger and leaves it optional', () => {
-        const legacy = { EXPIRY_CLEANUP_CRON: '0 * * * *' };
-        const result = generate(undefined, { ...legacy, MAINTENANCE_CRON: '*/15 * * * *' });
-        assert.equal(result.status, 0, result.stderr);
-        const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
-        assert.deepEqual(config.triggers.crons, ['*/15 * * * *']);
-        assert.doesNotMatch(generate().toml, /\[triggers\]/);
-        assert.ok(generate(undefined, legacy).toml.includes('crons = ["0 * * * *"]'));
-        assert.match(generate(undefined, { ...legacy, MAINTENANCE_CRON: 'off' }).toml, /\[triggers\]\s+crons = \[\]/);
-        assert.notEqual(generate(undefined, { MAINTENANCE_CRON: 'bad' }).status, 0);
-    });
-
-    for (const [reason, config] of [['override of a managed binding', '{"assets":{}}'], ['malformed JSON', '{']]) {
+    for (const [reason, config] of [['override of a managed binding', '{"assets":{}}'], ['inline triggers', '{"triggers":{}}'], ['malformed JSON', '{']]) {
         it(`refuses to deploy with ${reason}`, () => {
             const result = generate(config);
             assert.notEqual(result.status, 0);
@@ -72,4 +61,38 @@ describe('Worker deployment config', function () {
             assert.equal(existsSync(join(directory, 'outputs')), false);
         });
     }
+});
+
+describe('Worker maintenance schedule', () => {
+    const env = { WORKER_NAME: 'photos', CLOUDFLARE_ACCOUNT_ID: 'account', CLOUDFLARE_API_TOKEN: 'test-token' };
+
+    it('uses the deployed Worker name and applies one schedule, with off taking precedence over legacy settings', async () => {
+        const updates = [];
+        const request = async (url, options) => {
+            assert.equal(url, 'https://api.cloudflare.com/client/v4/accounts/account/workers/scripts/photos/schedules');
+            assert.equal(options.method, 'PUT');
+            assert.equal(options.headers.Authorization, 'Bearer test-token');
+            updates.push(JSON.parse(options.body));
+            return Response.json({ success: true });
+        };
+        const legacy = { ...env, EXPIRY_CLEANUP_CRON: '0 * * * *' };
+        await configureSchedule(env, request);
+        await configureSchedule({ ...legacy, MAINTENANCE_CRON: '' }, request);
+        await configureSchedule({ ...legacy, MAINTENANCE_CRON: '*/15  * * * *' }, request);
+        await configureSchedule({ ...legacy, MAINTENANCE_CRON: 'off' }, request);
+        assert.deepEqual(updates, [
+            [{ cron: '*/30 * * * *' }], [{ cron: '0 * * * *' }], [{ cron: '*/15 * * * *' }], [],
+        ]);
+    });
+
+    it('never clears schedules on invalid input or a rejected update', async () => {
+        const updates = [];
+        const reject = async (url, options) => {
+            updates.push(JSON.parse(options.body));
+            return Response.json({ success: false }, { status: 400 });
+        };
+        await assert.rejects(configureSchedule({ ...env, MAINTENANCE_CRON: 'invalid' }, reject), /five-field/);
+        await assert.rejects(configureSchedule(env, reject), /HTTP 400/);
+        assert.deepEqual(updates, [[{ cron: '*/30 * * * *' }]]);
+    });
 });

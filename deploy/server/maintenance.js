@@ -6,13 +6,14 @@ function maintenanceSchedule(cronExpression, intervalMinutes) {
     if (expression?.toLowerCase() === 'off') return null;
 
     // 旧配置从服务启动时开始计时，90 分钟等间隔无法直接换成分钟字段。
-    if (!expression && intervalMinutes !== undefined) {
-        const delay = Number(intervalMinutes) * 60_000;
+    const legacyInterval = String(intervalMinutes ?? '').trim();
+    if (!expression && legacyInterval) {
+        const delay = Number(legacyInterval) * 60_000;
         return Number.isFinite(delay) && delay > 0 ? () => delay : null;
     }
 
     // Croner 还接受单个日期和 @hourly 等别名，Workers 只接受五段式计划。
-    const fields = (expression || '*/10 * * * *').split(/\s+/);
+    const fields = (expression || '*/30 * * * *').split(/\s+/);
     if (fields.length !== 5) throw new Error('Expected a five-field Cron expression');
     const cron = new Cron(fields.join(' '), {
         mode: '5-part',
