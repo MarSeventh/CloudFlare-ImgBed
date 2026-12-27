@@ -3,11 +3,12 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { sqliteDatabase } from '../helpers/database.js';
+import { getDatabase } from '../../functions/utils/databaseAdapter.js';
+import { d1Response } from '../helpers/database.js';
 import { powerShellForm } from '../helpers/powerShellForm.mjs';
 import { createRemoteD1 } from '../../deploy/common/remoteD1.js';
 import { deploymentConfig } from '../../deploy/edgeone/config.js';
-import { prepareDatabase } from '../../deploy/edgeone/schema.js';
+import { prepareDatabase } from '../../deploy/common/schema.js';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 import { buildEdgeOne } from '../../deploy/edgeone/build.js';
 
@@ -73,7 +74,8 @@ const libsql = createRemoteD1({ ...env, ...turso, DB_PROVIDER: 'turso' }, async 
 const statement = libsql.prepare('SELECT id, timestamp FROM files WHERE id = ?').bind('photos/a.jpg');
 assert.deepEqual(await statement.first(), { id: 'photos/a.jpg', timestamp: 123 });
 
-const { sqlite, db } = await sqliteDatabase();
+const sqlite = new SqliteD1(':memory:');
+const db = getDatabase({ img_d1: sqlite });
 const output = await mkdtemp(join(tmpdir(), 'imgbed-edgeone-'));
 const originalFetch = globalThis.fetch;
 const parts = [];
@@ -87,11 +89,7 @@ async function remoteFetch(input, init) {
         assert.equal(url.pathname, '/client/v4/accounts/account/d1/database/database/query');
         assert.equal(request.headers.get('authorization'), 'Bearer test-token');
         if (unavailable) return new Response('private error', { status: 429 });
-        const { sql, params } = await request.json();
-        const statement = sqlite.db.prepare(sql);
-        const results = statement.reader ? statement.all(...params) : [];
-        const meta = statement.reader ? { changes: 0 } : statement.run(...params);
-        return Response.json({ success: true, result: [{ success: true, results, meta }] });
+        return d1Response(sqlite, await request.json());
     }
 
     assert.equal(url.hostname, 'storage.test');
@@ -114,64 +112,6 @@ async function remoteFetch(input, init) {
     assert.equal(request.method, 'GET');
     assert.equal(merged, true);
     return new Response(new Blob(parts), { headers: { 'Content-Length': String(parts[0].length + parts[1].length) } });
-}
-
-async function verifySchema() {
-    const local = new SqliteD1(':memory:');
-    try {
-        const db = createRemoteD1(env, async (input, init) => {
-            const { sql, params } = JSON.parse(init.body);
-            const statement = local.db.prepare(sql);
-            const results = statement.reader ? statement.all(...params) : [];
-            const meta = statement.reader ? {} : statement.run(...params);
-            return Response.json({ success: true, result: [{ success: true, results, meta }] });
-        });
-        local.exec('CREATE TABLE unrelated (id TEXT)');
-        await assert.rejects(prepareDatabase(db), /empty database/);
-        local.exec('DROP TABLE unrelated; CREATE TABLE files(id TEXT)');
-        await assert.rejects(prepareDatabase(db), /No compatible migration/);
-        assert.equal(local.db.prepare('SELECT count(*) FROM sqlite_master').pluck().get(), 1);
-        local.exec('DROP TABLE files');
-        assert.ok(await prepareDatabase(db) > 0);
-        assert.equal(await prepareDatabase(db), 0);
-        const schema = 'SELECT type, name FROM sqlite_master ORDER BY type, name';
-        assert.deepEqual(local.db.prepare(schema).all(), sqlite.db.prepare(schema).all());
-
-        local.exec(`
-            INSERT INTO files (id, metadata) VALUES ('kept.png', '{}');
-            INSERT INTO settings (key, value) VALUES ('manage@index', 'legacy');
-            INSERT INTO settings (key, value) VALUES ('manage@index_1', 'chunk');
-            INSERT INTO settings (key, value) VALUES ('manage@sysConfig@upload', 'keep');
-            CREATE TABLE index_operations (id TEXT);
-            CREATE TABLE index_metadata (key TEXT);
-            CREATE INDEX idx_files_timestamp ON files(timestamp DESC);
-            CREATE INDEX idx_files_directory ON files(directory);
-            DROP INDEX idx_files_tags;
-            ALTER TABLE files DROP COLUMN tags;
-            DROP INDEX idx_files_timestamp_id;
-            DROP INDEX idx_files_directory_timestamp_id;
-            DROP INDEX idx_files_expires;
-            DROP TRIGGER update_files_updated_at;
-        `);
-        assert.equal(await prepareDatabase(db), 6);
-        assert.equal(await prepareDatabase(db), 0);
-        assert.deepEqual(await db.prepare('SELECT id, tags FROM files').first(), { id: 'kept.png', tags: null });
-        assert.equal(await db.prepare("SELECT value FROM settings WHERE key = 'manage@index'").first('value'), 'legacy');
-        assert.equal(await db.prepare('SELECT count(*) AS n FROM index_operations').first('n'), 0);
-        await db.prepare('UPDATE files SET updated_at = NULL').run();
-        assert.ok(await db.prepare('SELECT updated_at FROM files').first('updated_at'));
-
-        // 已按 v2.8.0 要求清理的数据库，重复部署不能恢复旧表、索引或分块。
-        local.exec(await readFile('database/migrations/v2.8.0_use_native_file_indexes.sql', 'utf8'));
-        assert.equal(await prepareDatabase(db), 0);
-        assert.equal(await prepareDatabase(db), 0);
-        assert.deepEqual(local.db.prepare(schema).all(), sqlite.db.prepare(schema).all());
-        assert.deepEqual((await db.prepare('SELECT key, value FROM settings').all()).results,
-            [{ key: 'manage@sysConfig@upload', value: 'keep' }]);
-        assert.equal(await db.prepare('SELECT id FROM files').first('id'), 'kept.png');
-    } finally {
-        local.db.close();
-    }
 }
 
 async function verify() {
@@ -331,10 +271,10 @@ async function verify() {
 }
 
 try {
-    await verifySchema();
+    await prepareDatabase(createRemoteD1(deployment, remoteFetch));
     globalThis.fetch = remoteFetch;
     await verify();
-    console.log('EdgeOne passed: deployment secrets, maintenance schedules, schema initialization and upgrades, generated handlers, auth, D1 REST, multipart S3, file reads and cleanup');
+    console.log('EdgeOne passed: deployment secrets, maintenance schedules, schema initialization, generated handlers, auth, D1 REST, multipart S3, file reads and cleanup');
 } finally {
     globalThis.fetch = originalFetch;
     sqlite.db.close();

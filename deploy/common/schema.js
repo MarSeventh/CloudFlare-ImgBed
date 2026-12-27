@@ -4,7 +4,7 @@ import { createClient } from '@libsql/client';
 const schemaUrl = new URL('../../database/init.sql', import.meta.url);
 const schemaQuery = "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL ORDER BY rowid";
 
-// 让 SQLite 解析 init.sql，保留触发器和表达式索引的完整定义。此步骤只在部署机上运行。
+// Workers 和 Makers 部署时用 SQLite 解析 init.sql，保留触发器和表达式索引的完整定义。
 async function targetSchema() {
     const model = createClient({ url: ':memory:' });
     try {

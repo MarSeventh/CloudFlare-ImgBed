@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { buildEdgeOne } from './build.js';
 import { configKeys, deploymentConfig } from './config.js';
-import { prepareDatabase } from './schema.js';
+import { prepareDatabase } from '../common/schema.js';
 import { createRemoteD1 } from '../common/remoteD1.js';
 
 const project = process.argv[2] || process.env.EDGEONE_PROJECT_NAME;

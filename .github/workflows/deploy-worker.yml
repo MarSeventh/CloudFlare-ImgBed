@@ -16,10 +16,10 @@ on:
 # 在仓库 Settings → Secrets and variables → Actions → Secrets 中配置：
 #
 # 必填：
-#   CLOUDFLARE_API_TOKEN  - Cloudflare API Token（需要 Workers 编辑权限）
+#   CLOUDFLARE_API_TOKEN  - Cloudflare API Token（需要 Workers 编辑权限，使用 D1 时还需 D1 编辑权限）
 #   CLOUDFLARE_ACCOUNT_ID - Cloudflare Account ID
 #
-# 数据库（二选一）：
+# 数据库（可选，均未填写时自动创建或复用 <Worker 名称>-db）：
 #   D1_DATABASE_ID        - D1 数据库 ID
 #   KV_NAMESPACE_ID       - KV 命名空间 ID
 #
@@ -32,6 +32,10 @@ on:
 #   MAINTENANCE_CRON      - 默认每 30 分钟清理到期文件并合并 KV 索引，填 off 关闭。未填写时优先沿用 EXPIRY_CLEANUP_CRON。
 #                           免费计划每个账号最多 5 个 Cron Trigger
 
+concurrency:
+  group: deploy-worker-${{ inputs.worker_name || 'default' }}
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -43,8 +47,10 @@ jobs:
     steps:
       - name: Check deployment config
         id: check
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: |
-          if [ -z "${{ secrets.CLOUDFLARE_API_TOKEN }}" ]; then
+          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
             echo "CLOUDFLARE_API_TOKEN not configured, skipping Worker deployment"
             echo "skip=true" >> $GITHUB_OUTPUT
           else
@@ -73,16 +79,18 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: node deploy/worker/generate-routes.js
 
-      - name: Generate wrangler config
+      - name: Prepare database and generate Wrangler config
         id: config
         if: steps.check.outputs.skip != 'true'
         env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           D1_DATABASE_ID: ${{ secrets.D1_DATABASE_ID }}
           KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID }}
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           WORKER_VARS: ${{ secrets.WORKER_VARS }}
           WRANGLER_CONFIG: ${{ secrets.WRANGLER_CONFIG }}
-        run: node deploy/worker/generate-toml.js
+        run: node deploy/worker/generate-toml.js --prepare-database
 
       - name: Deploy to Cloudflare Workers
         if: steps.check.outputs.skip != 'true'
