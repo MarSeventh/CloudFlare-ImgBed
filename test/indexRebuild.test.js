@@ -19,6 +19,44 @@ async function call(route, env, body) {
 }
 
 describe('KV index updates', () => {
+    it('ignores deleted operation keys still visible in KV.list without rescanning file records', async () => {
+        const db = memoryDatabase();
+        const ctx = createContext('https://test', { env: { img_url: db } });
+        const key = 'manage@index@meta';
+        const old = 'manage@index@operation_1_old';
+        await db.put(key, JSON.stringify({
+            totalCount: 0, chunkCount: 0, keys: [], version: 'original', lastUpdated: 1, applied: { '1_old': 1 },
+        }));
+        await db.put(old, '{}');
+        await addFileToIndex(ctx, 'new.png', { TimeStamp: 2, Channel: 'CloudflareR2' });
+        const list = db.list;
+        const stale = await list({ prefix: 'manage@index@operation_' });
+        assert.equal((await getIndexInfo(ctx)).totalFiles, 1);
+        assert.equal(await db.get(old), null);
+
+        let scans = 0;
+        db.list = options => {
+            if (options.prefix === 'manage@index@operation_') return stale;
+            if (!options.prefix) scans++;
+            return list(options);
+        };
+        const stats = await getIndexInfo(ctx);
+        assert.equal(stats.channelStats?.CloudflareR2, 1);
+        assert.equal((await readIndex(ctx, { count: 60, fast: 'true' })).isIndexedResponse, true);
+        assert.equal(scans, 0);
+
+        // A later publication drops the expired marker and still merges new changes.
+        db.list = list;
+        const meta = JSON.parse(await db.get(key));
+        assert.ok(meta.retired[old]);
+        meta.retired[old] = 1;
+        meta.lastUpdated = 1;
+        await db.put(key, JSON.stringify(meta));
+        await removeFileFromIndex(ctx, 'new.png');
+        assert.equal((await getIndexInfo(ctx)).totalFiles, 0);
+        assert.equal(JSON.parse(await db.get(key)).retired[old], undefined);
+    });
+
     it('keeps byte precision when rebuilding channel usage from small files and legacy records', async () => {
         const db = memoryDatabase();
         const env = { img_url: db };

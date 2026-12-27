@@ -50,16 +50,24 @@ export class KVAdapter {
     async getFileStats(options = {}) {
         const result = await this.index.merge();
         let index = result.index;
-        if (result.more) {
-            const files = await listRecords(this);
-            files.sort(newestFirst);
-            index = { files, totalCount: files.length, lastUpdated: Date.now() };
-        } else if (!result.success) {
+        if (!result.success) {
+            // 上传后，索引清单、分块和操作日志可能先后可见。回查文件记录只用于本次统计，不覆盖索引。
             const { totalCount, lastUpdated } = result.metadata || {};
-            if (Number.isSafeInteger(totalCount) && totalCount > 0) {
-                return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+            let files;
+            try {
+                files = await listRecords(this);
+            } catch (error) {
+                console.error('Failed to list file records for statistics:', error);
             }
-            return { success: false, error: 'Index unavailable' };
+            // 索引读取异常时，不能用空列表把已知的文件总数覆盖为 0。
+            if (!files || (!files.length && !result.more && !result.conflict)) {
+                if (Number.isSafeInteger(totalCount) && totalCount > 0) {
+                    return { success: true, partial: true, totalFiles: totalCount, lastUpdated };
+                }
+                return { success: false, error: 'Index unavailable' };
+            }
+            files.sort(newestFirst);
+            index = { files, totalCount: files.length, lastUpdated: lastUpdated ?? Date.now() };
         }
         const publicRecord = file => file && { id: file.id, metadata: stripSensitiveMetadata(file.metadata) };
         // 统计各渠道文件数量

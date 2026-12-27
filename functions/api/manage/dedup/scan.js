@@ -99,22 +99,15 @@ async function readRecordBytes(env, fileId, meta, maxFileBytes, deadline) {
 export async function onRequest(context) {
     const { request, env } = context;
 
-    // 能力标志:只有 Node 服务端部署提供(Workers/Pages 即便绑定 D1 也没有)。
-    // 判定前置且对任意方法生效:前端可经 GET 无副作用地探测能力,统一与扫描相同的判定
-    if (!checkDatabaseConfig(env).capabilities.duplicateScan) {
-        return new Response(JSON.stringify({
-            error: 'duplicate scan is only available on Docker / Node.js server deployments',
-            supported: false,
-        }), {
-            status: 501,
-            headers: { 'content-type': 'application/json' },
-        });
-    }
-
+    const supported = checkDatabaseConfig(env).capabilities.duplicateScan;
     if (request.method === 'GET') {
-        return new Response(JSON.stringify({ supported: true }), {
-            headers: { 'content-type': 'application/json' },
-        });
+        return Response.json({ supported });
+    }
+    if (!supported) {
+        return Response.json({
+            error: 'duplicate scan is only available on Docker / Node.js server deployments',
+            supported,
+        }, { status: 501 });
     }
 
     if (request.method !== 'POST') {

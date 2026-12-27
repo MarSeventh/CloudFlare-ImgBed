@@ -109,6 +109,11 @@ describe('duplicate scan (read-only, Node-only)', () => {
         const res = await scan.onRequest(c);
         assert.equal(res.status, 200);
         assert.deepEqual(await res.json(), { supported: true });
+
+        const pages = createContext('https://test/api/manage/dedup/scan', { env: { SERVER_RUNTIME: 'pages', img_url: { get() {} } } });
+        const unsupported = await scan.onRequest(pages);
+        assert.equal(unsupported.status, 200);
+        assert.deepEqual(await unsupported.json(), { supported: false });
     });
 
     it('stops within the time budget and marks the report timedOut and incomplete', async () => {

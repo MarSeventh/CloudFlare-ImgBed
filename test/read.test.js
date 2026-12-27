@@ -84,6 +84,17 @@ describe('read and list files', () => {
         assert.deepEqual(await partial.json(), { success: true, databaseType: 'kv', partial: true, totalFiles: 2, lastUpdated: 123 });
         assert.equal(pending.backgroundTasks.length, 0);
 
+        // The new manifest can be visible before all its chunks. File records still provide full statistics.
+        await fixture.db.put('a.jpg', '', { metadata: { TimeStamp: 1, Channel: 'S3' } });
+        await fixture.db.put('b.jpg', '', { metadata: { TimeStamp: 2, Channel: 'S3' } });
+        const recovered = await (await route.onRequest(info())).json();
+        assert.equal(recovered.channelStats.S3, 2);
+        assert.equal(recovered.newestFile.id, 'b.jpg');
+        assert.equal(recovered.lastUpdated, 123);
+        assert.equal(await fixture.db.get('manage@index_1'), null);
+        await fixture.db.delete('a.jpg');
+        await fixture.db.delete('b.jpg');
+
         await fixture.db.put('manage@index_1', JSON.stringify([{ id: 'b.jpg', metadata: {} }]));
         const full = await (await route.onRequest(info())).json();
         assert.equal(full.totalFiles, 2);
@@ -98,6 +109,29 @@ describe('read and list files', () => {
         const empty = await route.onRequest(info());
         assert.equal(empty.status, 200);
         assert.equal((await empty.json()).totalFiles, 0);
+    });
+
+    it('returns current file statistics if a concurrent list publishes the index first', async () => {
+        const fixture = await managementFixture();
+        await fixture.seed([]);
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        const ctx = context('https://test/api/manage/list?action=info');
+        const metadata = { TimeStamp: 1, Channel: 'S3' };
+        await fixture.db.put('new.jpg', '', { metadata });
+        await fixture.mocks.addFileToIndex(ctx, 'new.jpg', metadata);
+        const put = fixture.db.put;
+        fixture.db.put = async (key, ...args) => {
+            if (key.startsWith('manage@index_')) {
+                fixture.db.put = put;
+                await fixture.mocks.readIndex(context('https://test/api/manage/list'));
+            }
+            await put(key, ...args);
+        };
+        const response = await route.onRequest(ctx);
+        assert.equal(response.status, 200);
+        const stats = await response.json();
+        assert.equal(stats.totalFiles, 1);
+        assert.equal(stats.channelStats.S3, 1);
     });
 
     it('counts all matching files while KV merges at most three batches in the background', async function () {

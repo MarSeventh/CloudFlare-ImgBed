@@ -308,9 +308,16 @@ export async function pruneSnapshot(db, meta) {
 // 只清理从已发布清单读到的记录，未成功发布的操作始终可重试。
 async function collectRetired(db, meta, budget) {
     const cutoff = Date.now() - RETENTION_MS;
-    const expired = Object.keys(meta.retired || {}).filter(key =>
-        key.startsWith(CHUNK_PREFIX) && meta.retired[key] < cutoff && !meta.keys.includes(key)
-    ).slice(0, 40);
+    const expired = [];
+    for (const [key, timestamp] of Object.entries(meta.retired || {})) {
+        if (timestamp >= cutoff) continue;
+        if (key.startsWith(OPERATION_PREFIX)) {
+            // 日志已经删除，只需在下次写清单时移除过期的键名。
+            delete meta.retired[key];
+        } else if (key.startsWith(CHUNK_PREFIX) && expired.length < 40 && !meta.keys.includes(key)) {
+            expired.push(key);
+        }
+    }
     const ids = Object.keys(meta.applied || {}).filter(id => meta.applied[id] < cutoff).slice(0, MERGE_LIMIT * 2);
     if ((!expired.length && !ids.length) || expired.length + ids.length + 1 > budget) return;
     if (await getIndexVersion(db) !== versionOf(meta)) return;
@@ -318,8 +325,12 @@ async function collectRetired(db, meta, budget) {
         await db.delete(key);
         delete meta.retired[key];
     });
+    // KV.list 可能仍返回刚删除的日志，而 get 已经读不到值。保留键名一个同步窗口，避免重复合并。
+    meta.retired ??= {};
     await mapLimited(ids, async id => {
-        await db.delete(OPERATION_PREFIX + id);
+        const key = OPERATION_PREFIX + id;
+        await db.delete(key);
+        meta.retired[key] = Date.now();
         delete meta.applied[id];
     });
     return true;
@@ -333,7 +344,7 @@ export async function pendingOperationIds(db, meta, since) {
         const page = await db.list({ prefix: OPERATION_PREFIX, limit: 1000, cursor });
         for (const { name } of page.keys) {
             const id = name.slice(OPERATION_PREFIX.length);
-            if (meta?.applied?.[id]) continue;
+            if (meta?.applied?.[id] || meta?.retired?.[name]) continue;
             // 重建前的日志仍留给常规合并核对，不能仅凭时间戳将迟到的操作标记为已处理。
             if (since && Number(id.split('_', 1)[0]) < since) continue;
             ids.push(id);
