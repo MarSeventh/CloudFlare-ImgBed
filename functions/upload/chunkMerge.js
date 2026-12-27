@@ -1,7 +1,7 @@
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ========== 分块合并处理 ========== */
 import { bindChunkChannel, multipartS3Channel, createResponse, createUploadResponse, checkUploadFormat, getUploadIpMetadata, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
-import { retryFailedChunks, cleanupFailedMultipartUploads, checkChunkUploadStatuses, cleanupChunkData, cleanupUploadSession } from './chunkUpload';
+import { listUploadChunks, retryFailedChunks, cleanupUpload } from './chunkUpload';
 import { CompleteMultipartUploadCommand } from "@aws-sdk/client-s3";
 import { getDatabase } from '../utils/databaseAdapter.js';
 import { fetchPageConfig } from '../utils/sysConfig.js';
@@ -10,19 +10,19 @@ import { resolveUploadExpiry } from '../utils/fileExpiryService.js';
 
 // 处理分块合并
 export async function handleChunkMerge(context) {
-    const { request, env, url, waitUntil } = context;
+    const { request, env } = context;
     const db = getDatabase(env);
 
     // 解析表单数据
     const formdata = await request.formData();
     context.formdata = formdata;
 
-    let uploadId, totalChunks, originalFileName, originalFileType, uploadChannel;
+    let chunks, uploadChannel, files;
+    const uploadId = formdata.get('uploadId');
     try {
-        uploadId = formdata.get('uploadId');
-        totalChunks = parseInt(formdata.get('totalChunks'));
-        originalFileName = formdata.get('originalFileName');
-        originalFileType = formdata.get('originalFileType');
+        const totalChunks = parseInt(formdata.get('totalChunks'));
+        const originalFileName = formdata.get('originalFileName');
+        let originalFileType = formdata.get('originalFileType');
 
         if (!uploadId || !totalChunks || !originalFileName) {
             return createResponse('Error: Missing merge parameters', { status: 400 });
@@ -66,187 +66,70 @@ export async function handleChunkMerge(context) {
         }
         context.fileExpiresAt = expiry.expiresAt;
 
-        // 检查分块上传状态
-        const chunkStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-
-        // 输出初始状态摘要
-        const initialStatusSummary = chunkStatuses.reduce((acc, chunk) => {
-            acc[chunk.status] = (acc[chunk.status] || 0) + 1;
-            return acc;
-        }, {});
-        console.log(`Initial chunk status summary: ${JSON.stringify(initialStatusSummary)}`);
-
-        // 开始合并处理
-        return await startMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
-
-    } catch (error) {
-        // 清理失败的multipart uploads
-        if (uploadChannel === 'cfr2' || uploadChannel === 's3') {
-            waitUntil(cleanupFailedMultipartUploads(context, uploadId, uploadChannel));
+        chunks = await listUploadChunks(db, uploadId, totalChunks);
+        await retryFailedChunks(context, db, chunks, uploadId, totalChunks);
+        // 超过 999 片时，键名的字典序和分块顺序不同。
+        const completed = chunks.filter(chunk => chunk.status === 'completed' && chunk.uploadResult)
+            .sort((a, b) => a.index - b.index);
+        if (completed.length !== totalChunks) {
+            throw new Error(`Only ${completed.length}/${totalChunks} chunks completed successfully`);
         }
 
-        // 清理临时分块数据
-        waitUntil(cleanupChunkData(env, uploadId, totalChunks));
+        files = await handleChannelBasedMerge(context, uploadId, completed, originalFileName, originalFileType, uploadChannel);
 
-        // 清理上传会话
-        waitUntil(cleanupUploadSession(env, uploadId));
-
-        return createResponse(`Error: Failed to merge chunks - ${error.message}`, { status: 500 });
-    }
-}
-
-// 开始合并处理
-async function startMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel) {
-    const { env } = context;
-
-    try {
-        // 合并任务状态输出
-        const mergeStatus = {
-            uploadId,
-            status: 'processing',
-            progress: 0,
-            totalChunks,
-            originalFileName,
-            originalFileType,
-            uploadChannel,
-            createdAt: Date.now(),
-            message: 'Starting merge process...'
-        };
-        console.log(`Merge status: ${JSON.stringify(mergeStatus)}`);
-
-        // 同步执行合并
-        const result = await handleChannelBasedMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel);
-
-        if (result.success) {
-            // 清理临时分块数据
-            await cleanupChunkData(env, uploadId, totalChunks);
-
-            // 清理上传会话
-            await cleanupUploadSession(env, uploadId);
-
-            // 构建公开访问链接（使用 urlPrefix 配置）
-            if (result.result && result.result.length > 0) {
-                const src = result.result[0].src;
-                const fileName = src.startsWith('/file/') ? src.slice(6) : src.split('/file/').pop();
-                const pageConfig = await fetchPageConfig(env);
-                const urlPrefixConfig = pageConfig.config?.find(c => c.id === 'urlPrefix');
-                const urlPrefix = urlPrefixConfig?.value || '';
-                if (urlPrefix) {
-                    result.result[0].publicUrl = `${urlPrefix.replace(/\/+$/, '')}/${fileName}`;
-                }
-                if (context.fileExpiresAt) {
-                    result.result[0].expiresAt = context.fileExpiresAt;
-                }
+        // 构建公开访问链接（使用 urlPrefix 配置）
+        if (files && files.length > 0) {
+            const src = files[0].src;
+            const fileName = src.startsWith('/file/') ? src.slice(6) : src.split('/file/').pop();
+            const pageConfig = await fetchPageConfig(env);
+            const urlPrefixConfig = pageConfig.config?.find(c => c.id === 'urlPrefix');
+            const urlPrefix = urlPrefixConfig?.value || '';
+            if (urlPrefix) {
+                files[0].publicUrl = `${urlPrefix.replace(/\/+$/, '')}/${fileName}`;
             }
-
-            return createUploadResponse(context, result.result);
-        } else {
-            throw new Error(result.error || 'Merge failed');
+            if (context.fileExpiresAt) {
+                files[0].expiresAt = context.fileExpiresAt;
+            }
         }
 
+        return createUploadResponse(context, files);
     } catch (error) {
-        // 清理失败的multipart uploads
-        if (uploadChannel === 'cfr2' || uploadChannel === 's3') {
-            await cleanupFailedMultipartUploads(context, uploadId, uploadChannel);
-        }
-
-        // 清理分块数据
-        await cleanupChunkData(env, uploadId, totalChunks);
-
-        // 清理上传会话
-        await cleanupUploadSession(env, uploadId);
-
         return createResponse(`Error: Failed to merge chunks - ${error.message}`, { status: 500 });
+    } finally {
+        if (chunks) {
+            await cleanupUpload(context, uploadId, chunks, files ? null : uploadChannel)
+                .catch(error => console.warn('Upload cleanup failed:', error));
+        }
     }
 }
 
-// 基于渠道的合并处理
-async function handleChannelBasedMerge(context, uploadId, totalChunks, originalFileName, originalFileType, uploadChannel) {
-    const { env, url } = context;
+async function handleChannelBasedMerge(context, uploadId, completedChunks, originalFileName, originalFileType, uploadChannel) {
+    const { url } = context;
+    const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
 
-    try {
-        const normalizedFolder = sanitizeUploadFolder(url.searchParams.get('uploadFolder') || '');
+    const totalSize = completedChunks.reduce((sum, chunk) => sum + chunk.uploadResult.size, 0);
+    const metadata = {
+        FileName: originalFileName,
+        FileType: originalFileType,
+        FileSize: (totalSize / 1048576).toFixed(2),
+        FileSizeBytes: totalSize,
+        ...await getUploadIpMetadata(context.uploadIp, context.securityConfig),
+        ListType: "None",
+        TimeStamp: Date.now(),
+        Label: "None",
+        Directory: normalizedFolder === '' ? '' : normalizedFolder + '/',
+        Tags: []
+    };
+    if (context.fileExpiresAt) {
+        metadata.ExpiresAt = context.fileExpiresAt;
+    }
 
-        // 构建基础metadata
-        const metadata = {
-            FileName: originalFileName,
-            FileType: originalFileType,
-            FileSize: '0', // 会在最终合并后更新
-            ...await getUploadIpMetadata(context.uploadIp, context.securityConfig),
-            ListType: "None",
-            TimeStamp: Date.now(),
-            Label: "None",
-            Directory: normalizedFolder === '' ? '' : normalizedFolder + '/',
-            Tags: []
-        };
-        if (context.fileExpiresAt) {
-            metadata.ExpiresAt = context.fileExpiresAt;
-        }
-
-        // 收集所有已上传的分块信息
-        const chunkStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-        let completedChunks = chunkStatuses.filter(chunk => chunk.status === 'completed');
-        let uploadingChunks = chunkStatuses.filter(chunk =>
-            chunk.status === 'uploading' ||
-            chunk.status === 'retrying'
-        );
-        let failedChunks = chunkStatuses.filter(chunk =>
-            chunk.status === 'failed' ||
-            chunk.status === 'timeout'
-        );
-
-        // 统计不同状态的分块
-        const statusSummary = chunkStatuses.reduce((acc, chunk) => {
-            acc[chunk.status] = (acc[chunk.status] || 0) + 1;
-            return acc;
-        }, {});
-
-        console.log(`Chunk status summary: ${JSON.stringify(statusSummary)}`);
-
-        // 如果有失败的分块，尝试重试
-        if (failedChunks.length > 0) {
-            console.log(`Retrying ${failedChunks.length} failed chunks...`);
-            // 同步重试（await）
-            await retryFailedChunks(context, failedChunks, uploadChannel);
-        }
-
-        // 重新检查状态
-        const updatedStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-        completedChunks = updatedStatuses.filter(chunk => chunk.status === 'completed');
-
-        // 最终检查是否所有分块都完成
-        if (completedChunks.length !== totalChunks) {
-            // 获取最新的状态信息
-            const finalStatuses = await checkChunkUploadStatuses(env, uploadId, totalChunks);
-            const finalStatusSummary = finalStatuses.reduce((acc, chunk) => {
-                acc[chunk.status] = (acc[chunk.status] || 0) + 1;
-                return acc;
-            }, {});
-
-            throw new Error(`Only ${completedChunks.length}/${totalChunks} chunks completed successfully. Final status: ${JSON.stringify(finalStatusSummary)}`);
-        }
-
-        // 根据渠道合并分块信息
-        let result;
-        if (uploadChannel === 'cfr2') {
-            result = await mergeR2ChunksInfo(context, uploadId, completedChunks, metadata);
-        } else if (uploadChannel === 's3') {
-            result = await mergeS3ChunksInfo(context, uploadId, completedChunks, metadata);
-        } else if (uploadChannel === 'telegram') {
-            result = await mergeTelegramChunksInfo(context, uploadId, completedChunks, metadata);
-        } else if (uploadChannel === 'discord') {
-            result = await mergeDiscordChunksInfo(context, uploadId, completedChunks, metadata);
-        } else {
-            throw new Error(`Unsupported upload channel: ${uploadChannel}`);
-        }
-
-        return result;
-
-    } catch (error) {
-        return {
-            success: false,
-            error: error.message
-        };
+    switch (uploadChannel) {
+        case 'cfr2': return mergeR2ChunksInfo(context, uploadId, completedChunks, metadata);
+        case 's3': return mergeS3ChunksInfo(context, uploadId, completedChunks, metadata);
+        case 'telegram': return mergeTelegramChunksInfo(context, uploadId, completedChunks, metadata);
+        case 'discord': return mergeDiscordChunksInfo(context, uploadId, completedChunks, metadata);
+        default: throw new Error(`Unsupported upload channel: ${uploadChannel}`);
     }
 }
 
@@ -267,24 +150,14 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
 
         const multipartInfo = JSON.parse(multipartInfoData);
 
-        // 组织所有分块
-        const sortedChunks = completedChunks.sort((a, b) => a.index - b.index);
-        const parts = [];
-
-        for (const chunk of sortedChunks) {
-            const part = {
-                etag: chunk.uploadResult.etag,
-                partNumber: chunk.uploadResult.partNumber,
-            };
-            parts.push(part);
-        }
+        const parts = completedChunks.map(({ uploadResult }) => ({
+            etag: uploadResult.etag,
+            partNumber: uploadResult.partNumber,
+        }));
 
         // 完成multipart upload
         const multipartUpload = R2DataBase.resumeMultipartUpload(multipartInfo.key, multipartInfo.uploadId);
         await multipartUpload.complete(parts);
-
-        // 计算总大小
-        const totalSize = completedChunks.reduce((sum, chunk) => sum + chunk.uploadResult.size, 0);
 
         // 使用multipart info中的finalFileId更新metadata
         const finalFileId = multipartInfo.key;
@@ -301,11 +174,6 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
             r2ChannelName = r2Settings.channels[0].name;
         }
         metadata.ChannelName = r2ChannelName;
-        metadata.FileSize = (totalSize / 1024 / 1024).toFixed(2);
-        metadata.FileSizeBytes = totalSize;
-
-        // 清理multipart info
-        await db.delete(multipartKey);
 
         // 写入数据库
         await db.put(finalFileId, "", { metadata });
@@ -322,10 +190,7 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
             updatedReturnLink = `/file/${finalFileId}`;
         }
 
-        return {
-            success: true,
-            result: [{ 'src': updatedReturnLink }]
-        };
+        return [{ 'src': updatedReturnLink }];
 
     } catch (error) {
         throw new Error(`R2 merge failed: ${error.message}`);
@@ -353,17 +218,10 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
 
         const multipartInfo = JSON.parse(multipartInfoData);
 
-        // 组织所有分块
-        const sortedChunks = completedChunks.sort((a, b) => a.index - b.index);
-        const parts = [];
-
-        for (const chunk of sortedChunks) {
-            const part = {
-                ETag: chunk.uploadResult.etag,
-                PartNumber: chunk.uploadResult.partNumber
-            };
-            parts.push(part);
-        }
+        const parts = completedChunks.map(({ uploadResult }) => ({
+            ETag: uploadResult.etag,
+            PartNumber: uploadResult.partNumber,
+        }));
 
         // 完成multipart upload
         await s3Client.send(new CompleteMultipartUploadCommand({
@@ -373,19 +231,11 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
             MultipartUpload: { Parts: parts }
         }));
 
-        // 计算总大小
-        const totalSize = completedChunks.reduce((sum, chunk) => sum + chunk.uploadResult.size, 0);
-
         // 使用multipart info中的finalFileId更新metadata
         const finalFileId = multipartInfo.key;
         metadata.Channel = context.hfBucket ? 'HuggingFace' : 'S3';
         metadata.ChannelName = s3Channel.name;
-        metadata.FileSize = (totalSize / 1024 / 1024).toFixed(2);
-        metadata.FileSizeBytes = totalSize;
         metadata.S3FileKey = finalFileId;
-
-        // 清理multipart info
-        await db.delete(multipartKey);
 
         // 写入数据库
         await db.put(finalFileId, "", { metadata });
@@ -402,10 +252,7 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
             updatedReturnLink = `/file/${finalFileId}`;
         }
 
-        return {
-            success: true,
-            result: [{ src: updatedReturnLink }]
-        };
+        return [{ src: updatedReturnLink }];
 
     } catch (error) {
         throw new Error(`S3 merge failed: ${error.message}`);
@@ -432,14 +279,8 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
 
         console.log(`Merging Telegram chunks for uploadId: ${uploadId}, selected channel: ${tgChannel.name || 'default'}`);
 
-        // 按顺序排列分块
-        const sortedChunks = completedChunks.sort((a, b) => a.index - b.index);
-
-        // 计算总大小
-        const totalSize = sortedChunks.reduce((sum, chunk) => sum + chunk.uploadResult.size, 0);
-
         // 构建分块信息数组
-        const chunks = sortedChunks.map(chunk => ({
+        const chunks = completedChunks.map(chunk => ({
             index: chunk.index,
             fileId: chunk.uploadResult.fileId,
             size: chunk.uploadResult.size,
@@ -454,8 +295,6 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
         metadata.ChannelName = tgChannel.name;
         metadata.IsChunked = true;
         metadata.TotalChunks = completedChunks.length;
-        metadata.FileSize = (totalSize / 1024 / 1024).toFixed(2);
-        metadata.FileSizeBytes = totalSize;
 
         // 将分片信息存储到value中
         const chunksData = JSON.stringify(chunks);
@@ -475,10 +314,7 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
             updatedReturnLink = `/file/${finalFileId}`;
         }
 
-        return {
-            success: true,
-            result: [{ 'src': updatedReturnLink }]
-        };
+        return [{ 'src': updatedReturnLink }];
 
     } catch (error) {
         throw new Error(`Telegram merge failed: ${error.message}`);
@@ -505,14 +341,8 @@ async function mergeDiscordChunksInfo(context, uploadId, completedChunks, metada
 
         console.log(`Merging Discord chunks for uploadId: ${uploadId}, selected channel: ${discordChannel.name || 'default'}`);
 
-        // 按顺序排列分块
-        const sortedChunks = completedChunks.sort((a, b) => a.index - b.index);
-
-        // 计算总大小
-        const totalSize = sortedChunks.reduce((sum, chunk) => sum + chunk.uploadResult.size, 0);
-
         // 构建分块信息数组（不存储 url 因为会过期，读取时通过 API 获取）
-        const chunks = sortedChunks.map(chunk => ({
+        const chunks = completedChunks.map(chunk => ({
             index: chunk.index,
             messageId: chunk.uploadResult.messageId,
             // 注意：不存储 attachmentId 和 url，它们会在约24小时后过期
@@ -528,8 +358,6 @@ async function mergeDiscordChunksInfo(context, uploadId, completedChunks, metada
         metadata.ChannelName = discordChannel.name;
         metadata.IsChunked = true;
         metadata.TotalChunks = completedChunks.length;
-        metadata.FileSize = (totalSize / 1024 / 1024).toFixed(2);
-        metadata.FileSizeBytes = totalSize;
 
         // 将分片信息存储到value中
         const chunksData = JSON.stringify(chunks);
@@ -549,10 +377,7 @@ async function mergeDiscordChunksInfo(context, uploadId, completedChunks, metada
             updatedReturnLink = `/file/${finalFileId}`;
         }
 
-        return {
-            success: true,
-            result: [{ 'src': updatedReturnLink }]
-        };
+        return [{ 'src': updatedReturnLink }];
 
     } catch (error) {
         throw new Error(`Discord merge failed: ${error.message}`);

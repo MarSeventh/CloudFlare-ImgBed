@@ -9,7 +9,7 @@ function rebuildPageKey(sessionId, chunkId) {
 function encodeRebuildPage(page, files) {
   files.sort(newestFirst);
   const rows = files.map(({ id, metadata }) => [
-    id, metadata.TimeStamp, metadata.Directory, metadata.Channel, metadata.ChannelName, metadata.FileSize
+    id, metadata.TimeStamp, metadata.Directory, metadata.Channel, metadata.ChannelName, metadata.FileSize, metadata.FileSizeBytes
   ]);
   const lines = [JSON.stringify({ ...page, rows })];
   for (const file of files) lines.push(JSON.stringify(file));
@@ -21,8 +21,8 @@ function decodeRebuildPage(value) {
   const lines = value.split('\n');
   const { rows, ...page } = JSON.parse(lines[0]);
   if (!rows || rows.length !== lines.length - 1) return null;
-  const files = rows.map(([id, TimeStamp, Directory, Channel, ChannelName, FileSize], i) => ({
-    id, metadata: { TimeStamp, Directory, Channel, ChannelName, FileSize }, encoded: lines[i + 1],
+  const files = rows.map(([id, TimeStamp, Directory, Channel, ChannelName, FileSize, FileSizeBytes], i) => ({
+    id, metadata: { TimeStamp, Directory, Channel, ChannelName, FileSize, FileSizeBytes }, encoded: lines[i + 1],
   }));
   return { ...page, files };
 }

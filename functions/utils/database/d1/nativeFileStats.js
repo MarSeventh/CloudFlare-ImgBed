@@ -100,7 +100,8 @@ export async function getNativeFileMeta(db, channels) {
     const query = db.prepare(`
         SELECT kind, name, COUNT(*) AS fileCount, SUM(size) AS usedMB FROM (
             SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
-                   CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL) AS size
+                   coalesce(CAST(json_extract(metadata, '$.FileSizeBytes') AS REAL) / 1048576,
+                            CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL)) AS size
             FROM files WHERE ${FILE_WHERE} ${channelFilter} LIMIT -1
         ) GROUP BY kind, name
     `);

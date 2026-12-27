@@ -5,6 +5,7 @@
   "dependencies": {
     "@hono/node-server": "^1.13.8",
     "better-sqlite3": "^11.9.1",
+    "croner": "^11.2.1",
     "hono": "^4.7.4",
     "sharp": "0.34.5"
   }

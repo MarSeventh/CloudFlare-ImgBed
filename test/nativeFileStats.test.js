@@ -25,7 +25,7 @@ describe('native file statistics', () => {
             Label: 'adult', TgBotToken: 'hidden',
         }));
         await db.put('chunk_real.png', '', { metadata: {
-            TimeStamp: 2, FileSize: '2.125', Channel: 'S3', ChannelName: 'same',
+            TimeStamp: 2, FileSize: '2.13', FileSizeBytes: 2228224, Channel: 'S3', ChannelName: 'same',
             Label: 'adult', ListType: 'White',
         } });
         await db.put('last', '', { metadata: { TimeStamp: 3, FileSize: '1', S3SecretAccessKey: 'hidden' } });

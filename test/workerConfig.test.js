@@ -17,7 +17,7 @@ describe('Worker deployment config', function () {
 
     function generate(config, extra = {}) {
         const env = { ...process.env };
-        for (const key of ['WRANGLER_CONFIG', 'WORKER_NAME', 'WORKER_VARS', 'D1_DATABASE_ID', 'KV_NAMESPACE_ID', 'R2_BUCKET_NAME', 'MAINTENANCE_CRON']) {
+        for (const key of ['WRANGLER_CONFIG', 'WORKER_NAME', 'WORKER_VARS', 'D1_DATABASE_ID', 'KV_NAMESPACE_ID', 'R2_BUCKET_NAME', 'MAINTENANCE_CRON', 'EXPIRY_CLEANUP_CRON']) {
             delete env[key];
         }
         Object.assign(env, { RUNNER_TEMP: directory, GITHUB_OUTPUT: join(directory, 'outputs'), ...extra });
@@ -53,12 +53,14 @@ describe('Worker deployment config', function () {
     });
 
     it('uses one maintenance trigger and leaves it optional', () => {
-        const result = generate(undefined, { MAINTENANCE_CRON: '*/15 * * * *' });
+        const legacy = { EXPIRY_CLEANUP_CRON: '0 * * * *' };
+        const result = generate(undefined, { ...legacy, MAINTENANCE_CRON: '*/15 * * * *' });
         assert.equal(result.status, 0, result.stderr);
         const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
         assert.deepEqual(config.triggers.crons, ['*/15 * * * *']);
         assert.doesNotMatch(generate().toml, /\[triggers\]/);
-        assert.doesNotMatch(generate(undefined, { MAINTENANCE_CRON: 'off' }).toml, /\[triggers\]/);
+        assert.ok(generate(undefined, legacy).toml.includes('crons = ["0 * * * *"]'));
+        assert.match(generate(undefined, { ...legacy, MAINTENANCE_CRON: 'off' }).toml, /\[triggers\]\s+crons = \[\]/);
         assert.notEqual(generate(undefined, { MAINTENANCE_CRON: 'bad' }).status, 0);
     });
 

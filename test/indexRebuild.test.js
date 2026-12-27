@@ -19,6 +19,21 @@ async function call(route, env, body) {
 }
 
 describe('KV index updates', () => {
+    it('keeps byte precision when rebuilding channel usage from small files and legacy records', async () => {
+        const db = memoryDatabase();
+        const env = { img_url: db };
+        const metadata = { TimeStamp: 1, Channel: 'S3', ChannelName: 'photos' };
+        await db.put('legacy', '', { metadata: { ...metadata, FileSize: '1.25' } });
+        for (let i = 0; i < 100; i++) {
+            await db.put(String(i), '', { metadata: { ...metadata, FileSize: '0.00', FileSizeBytes: 4096 } });
+        }
+        const { sessionId } = await call(config, env);
+        await call(chunk, env, { sessionId, chunkId: 0, cursor: null });
+        await call(finalize, env, { sessionId, totalChunks: 1, totalFiles: 101 });
+        const meta = JSON.parse(await db.get('manage@index@meta'));
+        assert.equal(meta.channelStats['S3:photos'].usedMB, 1.25 + 100 / 256);
+    });
+
     it('retries a failed publication without changing the old snapshot or losing a delayed update', async () => {
         const db = memoryDatabase();
         const ctx = createContext('https://test', { env: { img_url: db } });

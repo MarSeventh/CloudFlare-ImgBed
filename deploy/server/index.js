@@ -447,8 +447,6 @@ const { runMaintenanceJob } = await import(pathToFileURL(join(FUNCTIONS_DIR, 'ut
 startMaintenanceTimer({
     runMaintenanceJob,
     createEnv,
-    // 未设置时保持 Docker 默认每 10 分钟执行一次，设置为 off 可关闭维护任务。
-    cronExpression: process.env.MAINTENANCE_CRON === undefined
-        ? '*/10 * * * *'
-        : process.env.MAINTENANCE_CRON,
+    cronExpression: process.env.MAINTENANCE_CRON,
+    intervalMinutes: process.env.EXPIRY_CLEANUP_INTERVAL_MINUTES,
 });

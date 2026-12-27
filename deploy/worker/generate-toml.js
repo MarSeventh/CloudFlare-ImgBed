@@ -119,7 +119,7 @@ if (env.WORKER_VARS) {
     }
 }
 
-const maintenanceCron = env.MAINTENANCE_CRON?.trim();
+const maintenanceCron = env.MAINTENANCE_CRON?.trim() || env.EXPIRY_CLEANUP_CRON?.trim();
 const maintenanceDisabled = maintenanceCron?.toLowerCase() === 'off';
 if (maintenanceCron && !maintenanceDisabled && !/^[0-9A-Za-z*\/,#?-]+(\s+[0-9A-Za-z*\/,#?-]+){4}$/.test(maintenanceCron)) {
     console.error('Error: MAINTENANCE_CRON must be a 5-field cron expression, for example "*/30 * * * *".');
@@ -169,10 +169,12 @@ bucket_name = "${env.R2_BUCKET_NAME}"
 `;
 }
 
-if (maintenanceCron && !maintenanceDisabled) {
+// 省略 triggers 会保留线上已有的触发器，只有显式关闭时才清空。
+if (maintenanceCron) {
+    const crons = maintenanceDisabled ? [] : [maintenanceCron.replace(/\s+/g, ' ')];
     toml += `
 [triggers]
-crons = [${JSON.stringify(maintenanceCron.replace(/\s+/g, ' '))}]
+crons = ${JSON.stringify(crons)}
 `;
 }
 

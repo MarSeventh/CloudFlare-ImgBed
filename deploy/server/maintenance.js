@@ -1,117 +1,40 @@
-// Docker 使用本地计时器，按 MAINTENANCE_CRON 执行维护任务。
+import { Cron } from 'croner';
 
-const CRON_FIELD_RANGES = [
-    [0, 59],
-    [0, 23],
-    [1, 31],
-    [1, 12],
-    [0, 6],
-];
+// Cloudflare 按 UTC 调度，星期日到星期六对应 1 到 7。
+function maintenanceSchedule(cronExpression, intervalMinutes) {
+    const expression = cronExpression?.trim();
+    if (expression?.toLowerCase() === 'off') return null;
 
-function parseCronField(value, min, max) {
-    const values = new Set();
-    let wildcard = false;
-
-    for (const part of value.split(',')) {
-        const [range, stepText] = part.split('/');
-        if (!range || (stepText !== undefined && !/^\d+$/.test(stepText))) {
-            throw new Error(`Invalid cron field: ${value}`);
-        }
-
-        const step = stepText === undefined ? 1 : Number(stepText);
-        if (step < 1) {
-            throw new Error(`Invalid cron step: ${value}`);
-        }
-
-        let start;
-        let end;
-        if (range === '*') {
-            wildcard = true;
-            start = min;
-            end = max;
-        } else if (/^\d+-\d+$/.test(range)) {
-            [start, end] = range.split('-').map(Number);
-        } else if (/^\d+$/.test(range)) {
-            start = Number(range);
-            end = start;
-        } else {
-            throw new Error(`Invalid cron field: ${value}`);
-        }
-
-        if (start < min || end > max || start > end) {
-            throw new Error(`Cron value out of range: ${value}`);
-        }
-        for (let current = start; current <= end; current += step) {
-            values.add(current);
-        }
+    // 旧配置从服务启动时开始计时，90 分钟等间隔无法直接换成分钟字段。
+    if (!expression && intervalMinutes !== undefined) {
+        const delay = Number(intervalMinutes) * 60_000;
+        return Number.isFinite(delay) && delay > 0 ? () => delay : null;
     }
 
-    return { values, wildcard };
+    // Croner 还接受单个日期和 @hourly 等别名，Workers 只接受五段式计划。
+    const fields = (expression || '*/10 * * * *').split(/\s+/);
+    if (fields.length !== 5) throw new Error('Expected a five-field Cron expression');
+    const cron = new Cron(fields.join(' '), {
+        mode: '5-part',
+        timezone: 'UTC',
+        alternativeWeekdays: true,
+        domAndDow: true,
+    });
+    return now => cron.msToNext(now);
 }
 
-export function parseCronExpression(expression) {
-    const normalized = String(expression ?? '').trim().replace(/\s+/g, ' ');
-    if (!normalized || normalized.toLowerCase() === 'off') {
-        return null;
-    }
-
-    const parts = normalized.split(' ');
-    if (parts.length !== 5) {
-        throw new Error('MAINTENANCE_CRON must be a 5-field cron expression');
-    }
-
-    return parts.map((part, index) => parseCronField(part, ...CRON_FIELD_RANGES[index]));
-}
-
-function matchesCron(date, fields) {
-    const values = [
-        date.getUTCMinutes(),
-        date.getUTCHours(),
-        date.getUTCDate(),
-        date.getUTCMonth() + 1,
-        date.getUTCDay(),
-    ];
-    const [minute, hour, dayOfMonth, month, dayOfWeek] = fields;
-    if (!minute.values.has(values[0]) || !hour.values.has(values[1]) || !month.values.has(values[3])) {
-        return false;
-    }
-
-    const dayOfMonthMatches = dayOfMonth.values.has(values[2]);
-    const dayOfWeekMatches = dayOfWeek.values.has(values[4]);
-    if (!dayOfMonth.wildcard && !dayOfWeek.wildcard) {
-        return dayOfMonthMatches || dayOfWeekMatches;
-    }
-    return dayOfMonthMatches && dayOfWeekMatches;
-}
-
-export function getNextCronDelayMs(expression, now = new Date()) {
-    const fields = parseCronExpression(expression);
-    if (!fields) {
-        return null;
-    }
-
-    const candidate = new Date(now);
-    candidate.setUTCSeconds(0, 0);
-    candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
-    const maxMinutes = 366 * 24 * 60;
-    for (let index = 0; index < maxMinutes; index += 1) {
-        if (matchesCron(candidate, fields)) {
-            return Math.max(0, candidate.getTime() - now.getTime());
-        }
-        candidate.setUTCMinutes(candidate.getUTCMinutes() + 1);
-    }
-    throw new Error('MAINTENANCE_CRON has no scheduled time in the next year');
-}
-
-export function startMaintenanceTimer({ runMaintenanceJob, createEnv, cronExpression, schedule = setTimeout, now = () => new Date() }) {
+export function startMaintenanceTimer({
+    runMaintenanceJob, createEnv, cronExpression, intervalMinutes,
+    schedule = setTimeout, now = () => new Date(),
+}) {
+    let nextDelay;
     try {
-        if (!parseCronExpression(cronExpression)) {
-            return null;
-        }
+        nextDelay = maintenanceSchedule(cronExpression, intervalMinutes);
     } catch (error) {
         console.error(`Invalid MAINTENANCE_CRON: ${error.message}`);
         return null;
     }
+    if (!nextDelay) return null;
 
     let running = false;
     async function runOnce() {
@@ -129,15 +52,22 @@ export function startMaintenanceTimer({ runMaintenanceJob, createEnv, cronExpres
         }
     }
 
-    function scheduleNext() {
-        const delay = getNextCronDelayMs(cronExpression, now());
-        const timer = schedule(async () => {
-            await runOnce();
-            scheduleNext();
-        }, delay);
+    function scheduleNext(delay = nextDelay(now())) {
+        if (delay === null) {
+            console.error('MAINTENANCE_CRON has no future run');
+            return null;
+        }
+        // Node 会把超过 32 位有符号整数的延时缩短到 1 毫秒。
+        const maxDelay = 2_147_483_647;
+        const timer = delay > maxDelay
+            ? schedule(() => scheduleNext(delay - maxDelay), maxDelay)
+            : schedule(() => {
+                scheduleNext();
+                return runOnce();
+            }, delay);
         timer?.unref?.();
+        return runOnce;
     }
 
-    scheduleNext();
-    return runOnce;
+    return scheduleNext();
 }

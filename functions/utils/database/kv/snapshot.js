@@ -104,8 +104,8 @@ function summarizeFiles(files) {
     const channelStats = Object.create(null);
     let totalSizeMB = 0;
     for (const { metadata } of files) {
-        const { Channel, ChannelName, FileSize } = metadata;
-        const size = parseFloat(FileSize) || 0;
+        const { Channel, ChannelName, FileSize, FileSizeBytes } = metadata;
+        const size = FileSizeBytes == null ? parseFloat(FileSize) || 0 : FileSizeBytes / 1048576;
         totalSizeMB += size;
         if (!Channel || !ChannelName) continue;
         const key = Channel + ':' + ChannelName;
