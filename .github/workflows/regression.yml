@@ -45,6 +45,9 @@ jobs:
       - name: Check server module imports
         run: npm run test:server
 
+      - name: Check EdgeOne deployment
+        run: npm run test:edgeone
+
       - name: Build Pages Functions
         run: npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build
 

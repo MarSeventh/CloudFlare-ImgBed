@@ -1,6 +1,6 @@
 {
   "name": "cloudflare-imgbed",
-  "version": "2.8.0",
+  "version": "2.8.1",
   "private": true,
   "type": "module",
   "workspaces": [
@@ -15,6 +15,8 @@
     "test:server": "node --import ./deploy/server/register.mjs test/smoke/serverImports.mjs && node --import ./deploy/server/register.mjs test/smoke/workerEntry.mjs && node --import ./deploy/server/register.mjs test/smoke/serverHeaders.mjs",
     "start": "npx wrangler pages dev ./frontend-dist --kv \"img_url\" --r2 \"img_r2\" --ip 0.0.0.0 --port 8080 --persist-to ./data",
     "start:docker": "node --import ./deploy/server/register.mjs deploy/server/index.js",
+    "build:edgeone": "node deploy/edgeone/build.js",
+    "test:edgeone": "node --import ./deploy/server/register.mjs test/smoke/edgeone.mjs",
     "deploy:worker": "node deploy/worker/generate-routes.js && npx wrangler deploy --config deploy/worker/wrangler.toml"
   },
   "overrides": {

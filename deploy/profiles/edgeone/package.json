@@ -1,0 +1,9 @@
+{
+  "name": "@cloudflare-imgbed/edgeone",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@libsql/client": "0.18.0",
+    "esbuild": "0.28.1"
+  }
+}

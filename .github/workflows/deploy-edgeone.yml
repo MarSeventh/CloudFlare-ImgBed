@@ -1,0 +1,39 @@
+name: Deploy to EdgeOne Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-edgeone
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Install build dependencies
+        run: npm ci --workspace=@cloudflare-imgbed/common --workspace=@cloudflare-imgbed/edgeone --omit=dev
+      - name: Build EdgeOne project
+        run: npm run build:edgeone
+      - name: Deploy to the existing Direct Upload project
+        working-directory: data/edgeone
+        env:
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+          EDGEONE_PROJECT_NAME: ${{ vars.EDGEONE_PROJECT_NAME }}
+          EDGEONE_CLS_DISABLE: '1'
+        run: |
+          : "${EDGEONE_PROJECT_NAME:?Set EDGEONE_PROJECT_NAME in repository variables}"
+          : "${EDGEONE_API_TOKEN:?Set EDGEONE_API_TOKEN in repository secrets}"
+          npx --yes edgeone@1.7.15 makers link --mode link_existing --skip-env-sync --name "$EDGEONE_PROJECT_NAME" --token "$EDGEONE_API_TOKEN"
+          npx --yes edgeone@1.7.15 makers deploy --env production --name "$EDGEONE_PROJECT_NAME" --token "$EDGEONE_API_TOKEN" --skip-ai-gateway-sync

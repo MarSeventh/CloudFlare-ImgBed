@@ -5,7 +5,7 @@ import { withProjectHeaders } from './utils/projectHeaders.js';
 // 覆盖同名环境变量，避免用户配置将 Pages/Workers 误判为 Node。
 export async function onRequest(context) {
     const runtime = context.data.serverRuntime;
-    context.env.SERVER_RUNTIME = runtime === 'node' || runtime === 'worker' ? runtime : 'pages';
+    context.env.SERVER_RUNTIME = ['node', 'worker', 'edgeone'].includes(runtime) ? runtime : 'pages';
     const response = await context.next();
     const injected = !runtime ? await injectAssetCdnHtml(context, response) : response;
     return withProjectHeaders(injected);

@@ -4,8 +4,9 @@
  */
 export default function sentryPlugin(config) {
     return function(context) {
-        // 提供一个空的 sentry 对象以兼容 telemetryData 中的调用
         if (!context.data) context.data = {};
+        // 自定义运行时没有 Cloudflare request.cf，跳过 telemetryData。
+        if (!context.request.cf) context.data.telemetry = false;
         context.data.sentry = {
             setTag: () => {},
             setContext: () => {},

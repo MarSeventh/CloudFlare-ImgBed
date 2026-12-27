@@ -124,6 +124,14 @@ export async function transformImageRequestViaUrl(context) {
         return null;
     }
 
+    if (context.data?.imageResizing === false) {
+        if (imageTransform.fallback === 'original') {
+            context.imageTransform = { requested: false };
+            return null;
+        }
+        return imageTransformError('Image resizing is unavailable on this platform', 501);
+    }
+
     // Image Resizing fetches the source through this same file route. Never
     // start another transformation for that internal source request.
     if (/image-resizing/i.test(request.headers.get('Via') || '')) {

@@ -30,6 +30,7 @@ export async function onRequest(context) {
     }
 
     userConfig.serverRuntime = env.SERVER_RUNTIME;
+    if (context.data?.uploadLimits) userConfig.uploadLimits = context.data.uploadLimits;
     userConfig.supportsIndexRebuild = checkDatabaseConfig(env).capabilities.indexRebuild;
 
     // 文件有效期：上传页和 API 用户据此展示可选项，最终仍由上传接口按设置校验

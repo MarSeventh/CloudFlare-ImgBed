@@ -9,6 +9,7 @@ From the repository root, use Node.js 22 and the locked dependencies (`npm ci`).
 | Command | What it checks |
 | --- | --- |
 | `npm test` | Backend routes and shared rules, database adapters, and Worker deployment configuration |
+| `npm run test:edgeone` | Build both EdgeOne bundles, exercise routes, D1 over HTTP, multipart uploads, file access, and maintenance in isolation |
 | `npm run test:server` | Production module imports, the generated Worker entry, and requests to the Node server over loopback HTTP |
 | `npm run test:registry` | Build identity, contents of the frontend npm package, and publication decisions |
 | `npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build` | Whether Pages Functions bundle successfully |
@@ -31,6 +32,7 @@ For one module, run `npx --no-install mocha test/delete.test.js`. Use `--grep` t
 | [WebDAV](webdav.test.js), [D1](database.test.js) | Browser clients can preflight, authenticate and check files. Moves respect overwrite rules and preserve the destination across pages. Directory operations report partial failures. Literal prefix listing and pagination must not omit or mix records. Check file queries, upload IPs, chunk storage and settings backups on Miniflare D1. The file index migration preserves files and settings and can run repeatedly |
 | [Frontend asset CDN](assetCdn.test.js) | Verify builds before enabling, recover after upgrades, preserve the switch and provider across older clients' saves, check availability without blocking page settings, and serve original HTML when disabled or using `?local=1` |
 | [Deployment behavior](runtime.test.js), [Worker configuration](workerConfig.test.js) | The frontend sees the deployment platform; common headers preserve the original response. Wrangler can read the generated configuration with its bindings, variables and Cron, while secrets stay out of the deployed TOML and logs |
+| [EdgeOne](smoke/edgeone.mjs) | Generated Cloud and Edge Functions, remote provider selection, authentication and IP forwarding, S3 multipart upload and scheduled cleanup. D1 HTTP calls execute against SQLite. The libSQL HTTP response and S3 endpoint are mocked. No live account is required. |
 | [Server imports](smoke/serverImports.mjs), [Worker entry](smoke/workerEntry.mjs), [Node server](smoke/serverHeaders.mjs) | Load the production route modules, exercise Worker caching and scheduled cleanup, and check HTTP responses including authenticated WebDAV HEAD/GET and full homepage delivery (CDN on/off) on SQLite and local R2 |
 | [Build identity](registry/build-info.test.mjs), [staging](registry/prepare-registry-package.test.mjs), [archive](registry/archive.test.mjs), [version checks](registry/check-registry-version.test.mjs), [assets tag](registry/assets-tag.test.mjs) | Package the intended frontend bytes, detect conflicting versions, and keep `assets` on the newest published build from `main` when releases finish out of order or registry metadata is delayed |
 
