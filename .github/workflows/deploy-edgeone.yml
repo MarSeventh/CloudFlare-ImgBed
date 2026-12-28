@@ -19,14 +19,13 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.repository.fork
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      # 未启用 Makers 的 Fork 跳过自动部署。手动运行时仍提示缺少的配置。
+      # 未配置令牌时跳过自动部署，手动运行时报告缺少的配置。
       SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' || secrets.EDGEONE_API_TOKEN != '' }}
     steps:
-      - name: Skip unconfigured fork
+      - name: Skip unconfigured deployment
         if: env.SHOULD_DEPLOY != 'true'
         run: echo "EDGEONE_API_TOKEN not configured, skipping Makers deployment"
       - uses: actions/checkout@v6

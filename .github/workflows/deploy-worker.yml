@@ -39,49 +39,40 @@ concurrency:
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    # 仅在 fork 仓库且配置了 Cloudflare secrets 时运行
-    # 原仓库 push 和未配置 secrets 的 fork 不会触发部署
-    if: ${{ github.event.repository.fork }}
     env:
+      # 未配置令牌时跳过自动部署，手动运行时报告缺少的配置。
+      SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' || secrets.CLOUDFLARE_API_TOKEN != '' }}
       WORKER_NAME: ${{ inputs.worker_name || secrets.WORKER_NAME || 'cloudflare-imgbed' }}
     steps:
-      - name: Check deployment config
-        id: check
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-        run: |
-          if [ -z "$CLOUDFLARE_API_TOKEN" ]; then
-            echo "CLOUDFLARE_API_TOKEN not configured, skipping Worker deployment"
-            echo "skip=true" >> $GITHUB_OUTPUT
-          else
-            echo "skip=false" >> $GITHUB_OUTPUT
-          fi
+      - name: Skip unconfigured deployment
+        if: env.SHOULD_DEPLOY != 'true'
+        run: echo "CLOUDFLARE_API_TOKEN not configured, skipping Worker deployment"
 
       - name: Checkout
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         uses: actions/checkout@v6
 
       - name: Setup Node.js
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         uses: actions/setup-node@v5
         with:
           node-version: '22'
 
       - name: Install dependencies
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         run: npm ci --workspace=@cloudflare-imgbed/common --workspace=@cloudflare-imgbed/worker --omit=dev
 
       - name: Generate frontend build manifest
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         run: node .github/workflows/scripts/build-info.mjs --write-manifest
 
       - name: Generate worker routes
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         run: node deploy/worker/generate-routes.js
 
       - name: Prepare database and generate Wrangler config
         id: config
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -90,10 +81,13 @@ jobs:
           R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
           WORKER_VARS: ${{ secrets.WORKER_VARS }}
           WRANGLER_CONFIG: ${{ secrets.WRANGLER_CONFIG }}
-        run: node deploy/worker/generate-toml.js --prepare-database
+        run: |
+          : "${CLOUDFLARE_API_TOKEN:?Set CLOUDFLARE_API_TOKEN in repository secrets}"
+          : "${CLOUDFLARE_ACCOUNT_ID:?Set CLOUDFLARE_ACCOUNT_ID in repository secrets}"
+          node deploy/worker/generate-toml.js --prepare-database
 
       - name: Deploy to Cloudflare Workers
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -102,7 +96,7 @@ jobs:
           command: deploy --config deploy/worker/wrangler.toml
 
       - name: Upload Worker secrets
-        if: steps.check.outputs.skip != 'true' && steps.config.outputs.has_secrets == 'true'
+        if: steps.config.outputs.has_secrets == 'true'
         uses: cloudflare/wrangler-action@v3
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -118,7 +112,7 @@ jobs:
 
       # 定时维护是可选功能，触发器额度不足时仍应完成部署和密钥上传。
       - name: Configure maintenance schedule
-        if: steps.check.outputs.skip != 'true'
+        if: env.SHOULD_DEPLOY == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
