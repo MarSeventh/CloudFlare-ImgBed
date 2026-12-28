@@ -15,7 +15,7 @@ env:
 
 # The maintainer bootstraps the package with interactive 2FA, then authorizes this
 # workflow as an npm Trusted Publisher with both publish and dist-tag permissions.
-# No NPM_TOKEN is used. Node >=22.14 and npm >=11.21 are required for OIDC dist-tags.
+# Use Node.js 24 LTS and npm >=11.21 for OIDC dist-tags without an NPM_TOKEN.
 jobs:
   publish-package:
     if: github.repository == 'MarSeventh/CloudFlare-ImgBed' && github.ref == 'refs/heads/main'
@@ -39,7 +39,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: '^22.14.0'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Install OIDC-capable npm CLI
@@ -97,7 +97,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v5
         with:
-          node-version: '^22.14.0'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Install OIDC-capable npm CLI

@@ -62,7 +62,7 @@ jobs:
 
       - uses: actions/setup-node@v5
         with:
-          node-version: '^22.14.0'
+          node-version: '24'
           package-manager-cache: false
 
       - name: Install the same npm CLI as publication
