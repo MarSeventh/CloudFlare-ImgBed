@@ -1,4 +1,4 @@
-FROM node:22-slim AS dependencies
+FROM node:24-slim AS dependencies
 
 WORKDIR /app
 
@@ -10,7 +10,7 @@ RUN apt-get update && \
     npm ci --workspace=@cloudflare-imgbed/common --workspace=@cloudflare-imgbed/server --omit=dev && \
     rm -rf /root/.npm /var/lib/apt/lists/* /tmp/*
 
-FROM node:22-slim AS runtime
+FROM node:24-slim AS runtime
 
 ARG APP_VERSION
 ARG APP_COMMIT_SHA

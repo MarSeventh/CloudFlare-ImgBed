@@ -4,7 +4,7 @@ The suite protects file operations, access controls and deployment behavior that
 
 ## Running the checks
 
-From the repository root, use Node.js 22 and the locked dependencies (`npm ci`).
+From the repository root, use the latest Node.js 24 LTS patch release and the locked dependencies (`npm ci`).
 
 | Command | What it checks |
 | --- | --- |

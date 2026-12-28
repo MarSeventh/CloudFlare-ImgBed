@@ -12,13 +12,10 @@ import { resolveFileType } from '../utils/mimeTypes.js';
 
 // 初始化分块上传
 export async function initializeChunkedUpload(context) {
-    const { request, env, url } = context;
+    const { formdata, env, url } = context;
     const db = getDatabase(env);
 
     try {
-        // 解析表单数据
-        const formdata = await request.formData();
-
         const originalFileName = formdata.get('originalFileName');
         const originalFileType = resolveFileType(originalFileName, formdata.get('originalFileType'));
         const totalChunks = parseInt(formdata.get('totalChunks'));
@@ -97,12 +94,8 @@ export async function initializeChunkedUpload(context) {
 
 // 处理客户端分块上传
 export async function handleChunkUpload(context) {
-    const { env, request, url, waitUntil } = context;
+    const { env, formdata, url, waitUntil } = context;
     const db = getDatabase(env);
-
-    // 解析表单数据
-    const formdata = await request.formData();
-    context.formdata = formdata;
 
     try {
         const chunk = formdata.get('file');

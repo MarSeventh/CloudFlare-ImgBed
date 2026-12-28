@@ -125,12 +125,18 @@ try {
     }
 
     const payload = Buffer.from([0, 255, 128, 13, 10, 45, 45, 0, 1]);
-    const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', powerShellForm(payload));
-    assert.equal(upload.status, 200);
-    const [{ src }] = await upload.json();
-    const download = await fetch(origin + src);
-    assert.equal(download.status, 200);
-    assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+    const browser = new FormData();
+    browser.append('file', new Blob([payload]), 'image.png');
+    // 反向代理已设置 X-Real-IP 时，服务端会保留 Hono 的只读请求方法（#826）。
+    const proxied = { method: 'POST', headers: { 'X-Real-IP': '192.0.2.7' }, body: browser };
+    for (const init of [powerShellForm(payload), proxied]) {
+        const upload = await fetch(origin + '/upload?uploadChannel=cfr2&autoRetry=false', init);
+        assert.equal(upload.status, 200);
+        const [{ src }] = await upload.json();
+        const download = await fetch(origin + src);
+        assert.equal(download.status, 200);
+        assert.deepEqual(Buffer.from(await download.arrayBuffer()), payload);
+    }
 
     // 开启 CDN 后验证 /、/index.html、/dashboard 均能收到完整 HTML（含 #app，无 Content-Length 截断），以及 ?local=1 绕过。
     const enableSqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));

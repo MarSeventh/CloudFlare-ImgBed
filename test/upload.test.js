@@ -68,6 +68,11 @@ describe('upload', () => {
         };
     }
 
+    // 分块处理函数直接接收上传入口已解析的表单。
+    function chunkContext(url, formdata) {
+        return { ...context(url), formdata };
+    }
+
     it('requires upload permission before parsing a file or writing to storage', async () => {
         const route = await loadFunction('functions/upload/index.js', {
             ...mocks,
@@ -76,7 +81,9 @@ describe('upload', () => {
                 return false;
             },
         });
-        const response = await route.onRequest(context('https://test/upload?uploadChannel=cfr2'));
+        const ctx = context('https://test/upload?uploadChannel=cfr2');
+        ctx.data = { parseUploadForm: () => assert.fail('Read the body before authentication') };
+        const response = await route.onRequest(ctx);
         assert.equal(response.status, 401);
         assert.equal(response.headers.get('Cache-Control'), 'no-store');
         assert.equal(db.records.size, 0);
@@ -269,22 +276,19 @@ describe('upload', () => {
         const form = new FormData();
         form.set('originalFileName', 'file.exe');
         form.set('totalChunks', '1');
-        const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+        const ctx = chunkContext('https://test/upload?uploadChannel=cfr2', form);
         const restricted = { fileFormat: { enabled: true, mode: 'whitelist', extensions: ['png'] } };
         ctx.uploadConfig = restricted;
         assert.equal((await chunk.initializeChunkedUpload(ctx)).status, 400);
         assert.equal(db.records.size, 0);
         ctx.uploadConfig = await mocks.fetchUploadConfig();
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         const { uploadId } = await (await chunk.initializeChunkedUpload(ctx)).json();
         const saved = structuredClone([...db.records]);
         ctx.uploadConfig = restricted;
         form.set('uploadId', uploadId);
         form.set('chunkIndex', '0');
         form.set('file', new File([png()], 'part.png', { type: 'image/png' }));
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         assert.equal((await (await chunk.handleChunkUpload(ctx)).json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
-        ctx.request = new Request(ctx.url, { method: 'POST', body: form });
         assert.equal((await (await merge.handleChunkMerge(ctx)).json()).code, 'UPLOAD_FORMAT_NOT_ALLOWED');
         assert.deepEqual([...db.records], saved);
         assert.deepEqual(storage, {});
@@ -337,7 +341,7 @@ describe('upload', () => {
             form.set('originalFileName', 'photo.png');
             form.set('originalFileType', fileType);
             form.set('totalChunks', '1');
-            const uploadContext = context(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
+            const uploadContext = chunkContext(`https://test/upload?uploadChannel=${channel}${responseFormat === 'object' ? '&responseFormat=object' : ''}`, form);
             uploadContext.uploadConfig = await mocks.fetchUploadConfig();
             if (channel === 'huggingface') {
                 const hf = uploadContext.uploadConfig.huggingface;
@@ -365,7 +369,7 @@ describe('upload', () => {
             partForm.set('uploadId', uploadId);
             partForm.set('chunkIndex', '0');
             partForm.set('file', new File([png()], 'part'));
-            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: partForm });
+            uploadContext.formdata = partForm;
             const uploaded = await chunk.handleChunkUpload(uploadContext);
             assert.equal(uploaded.status, 200);
             assert.equal(storage.contentType, expected);
@@ -379,7 +383,7 @@ describe('upload', () => {
             mergeForm.set('totalChunks', '1');
             mergeForm.set('autoTagPreview', 'data:image/jpeg;base64,/9j/2Q==');
             // No MIME in merge request: reuse the type stored in the session.
-            uploadContext.request = new Request(uploadContext.url, { method: 'POST', body: mergeForm });
+            uploadContext.formdata = mergeForm;
             uploadContext.securityConfig.upload.recordUploadIp = false;
             const merged = await merge.handleChunkMerge(uploadContext);
             assert.equal(merged.status, 200, await merged.clone().text());
@@ -449,7 +453,7 @@ describe('upload', () => {
             form.set('originalFileName', session.originalFileName);
             form.set('uploadId', uploadId);
             form.set('totalChunks', String(session.totalChunks));
-            const ctx = context('https://test/upload?uploadChannel=huggingface', form);
+            const ctx = chunkContext('https://test/upload?uploadChannel=huggingface', form);
             ctx.uploadConfig = { huggingface: { channels: [{ name: 'bucket', storageType: 'bucket', repo: 'owner/photos' }] } };
             const prepare = sqlite.prepare.bind(sqlite);
             let queries = 0;
@@ -475,12 +479,12 @@ describe('upload', () => {
         const form = new FormData();
         form.set('originalFileName', 'photo.png');
         form.set('totalChunks', '1');
-        const ctx = context('https://test/upload?uploadChannel=cfr2', form);
+        const ctx = chunkContext('https://test/upload?uploadChannel=cfr2', form);
         const initialized = await chunk.initializeChunkedUpload(ctx);
         const { uploadId } = await initialized.json();
         assert.equal(JSON.parse(await db.get(`upload_session_${uploadId}`)).originalFileType, 'image/png');
         form.delete('originalFileName');
-        assert.equal((await chunk.initializeChunkedUpload(context('https://test/upload', form))).status, 400);
+        assert.equal((await chunk.initializeChunkedUpload(chunkContext('https://test/upload', form))).status, 400);
     });
 
     it('normalizes HuggingFace direct-upload naming and committed metadata', async () => {

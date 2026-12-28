@@ -5,14 +5,13 @@ import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 // 为 multipart 表单预留空间，同时满足 S3 非末分片至少 5 MiB 的要求。
 const uploadLimits = { singleFileSize: 5 * 1024 * 1024, chunkSize: 5 * 1024 * 1024 };
 
-function clientRequest({ request, clientIp }, prepareUploadForm) {
+function clientRequest({ request, clientIp }) {
     // 上传 IP 和封禁判断只使用平台提供的客户端地址。
     const headers = new Headers(request.headers);
     headers.set('cf-connecting-ip', clientIp || request.eo?.clientIp || 'unknown');
     // EdgeOne 的 index 入口也会接收没有尾斜杠的 WebDAV 根路径。
     const normalized = new Request(request, { headers });
     const url = new URL(request.url);
-    prepareUploadForm?.(normalized, url.pathname);
     if (url.pathname !== '/dav') return normalized;
     url.pathname = '/dav/';
     return new Request(url.href, normalized);
@@ -28,7 +27,7 @@ export function bindings(platformEnv) {
     return env;
 }
 
-export async function handleRequest(event, routes, { dnsLookup, prepareUploadForm } = {}) {
+export async function handleRequest(event, routes, { dnsLookup, parseUploadForm } = {}) {
     const pending = [];
     function waitUntil(task) {
         if (typeof event.waitUntil === 'function') return event.waitUntil(task);
@@ -44,8 +43,8 @@ export async function handleRequest(event, routes, { dnsLookup, prepareUploadFor
     }
     if (dnsLookup) env.DNS_LOOKUP = dnsLookup;
     try {
-        const data = { serverRuntime: 'edgeone', uploadLimits, imageResizing: false };
-        const response = await dispatch(routes, clientRequest(event, prepareUploadForm), env, data, waitUntil);
+        const data = { serverRuntime: 'edgeone', uploadLimits, imageResizing: false, parseUploadForm };
+        const response = await dispatch(routes, clientRequest(event), env, data, waitUntil);
         return withProjectHeaders(response ?? new Response('Not Found', { status: 404 }));
     } catch (error) {
         const unavailable = error.message === 'Database unavailable';

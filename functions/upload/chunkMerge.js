@@ -10,12 +10,8 @@ import { resolveUploadExpiry } from '../utils/fileExpiryService.js';
 
 // 处理分块合并
 export async function handleChunkMerge(context) {
-    const { request, env } = context;
+    const { formdata, env } = context;
     const db = getDatabase(env);
-
-    // 解析表单数据
-    const formdata = await request.formData();
-    context.formdata = formdata;
 
     let chunks, uploadChannel, files;
     const uploadId = formdata.get('uploadId');

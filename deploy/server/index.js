@@ -17,7 +17,6 @@ import { SqliteD1 } from './sqliteD1.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
 import { startMaintenanceTimer } from './maintenance.js';
-import { prepareUploadForm } from './uploadForm.js';
 import { injectAssetCdnHtml } from '../../functions/utils/assetCdn.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 
@@ -379,7 +378,6 @@ app.all('*', async (c, next) => {
             } catch (e) {
                 // 获取 IP 失败不影响请求处理
             }
-            prepareUploadForm(request, pathname);
             const response = await handleFunctionRequest(request, pathname);
             if (response) {
                 return response;

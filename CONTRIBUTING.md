@@ -33,7 +33,7 @@ For security vulnerabilities, check the repository's Security page for reporting
 
 ## Local development and validation
 
-Use Node.js 22, npm and the repository's `package-lock.json`. Run each set of commands from the corresponding repository root.
+Use the latest Node.js 24 LTS patch release, npm and the repository's `package-lock.json`. Run each set of commands from the corresponding repository root.
 
 ### Main repository
 
