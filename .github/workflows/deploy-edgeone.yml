@@ -40,7 +40,7 @@ jobs:
       - name: Install build dependencies
         if: env.SHOULD_DEPLOY == 'true'
         run: npm ci --workspace=@cloudflare-imgbed/common --workspace=@cloudflare-imgbed/edgeone --omit=dev
-      - name: Prepare database and deploy to EdgeOne Makers
+      - name: Build, prepare database, sync production settings and deploy to EdgeOne Makers
         if: env.SHOULD_DEPLOY == 'true'
         env:
           EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}

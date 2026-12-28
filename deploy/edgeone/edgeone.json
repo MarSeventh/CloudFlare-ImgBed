@@ -1,0 +1,12 @@
+{
+  "outputDirectory": "public",
+  "rewrites": [{ "source": "/*", "destination": "/index.html" }],
+  "headers": [{
+    "source": "/*",
+    "headers": [
+      { "key": "X-Project", "value": "CloudFlare-ImgBed" },
+      { "key": "X-Powered-By", "value": "SanyueQi" }
+    ]
+  }],
+  "cloudFunctions": { "maxDuration": 120 }
+}

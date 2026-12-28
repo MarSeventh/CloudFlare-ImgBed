@@ -2,6 +2,7 @@ import { createRemoteD1 } from '../common/remoteD1.js';
 import { dispatch } from '../common/dispatch.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 import { limitFileResponse, parseUploadForm, readUploadFile, uploadLimits } from './limits.js';
+import { databaseKeys, readProductionSettings } from './config.js';
 
 function clientRequest({ request, clientIp }) {
     // 上传 IP 和封禁判断只使用平台提供的客户端地址。
@@ -15,13 +16,19 @@ function clientRequest({ request, clientIp }) {
     return new Request(url.href, normalized);
 }
 
+// 配置变更时同步切换数据库，避免复用旧连接及其迁移检查结果。
+let active;
 export function bindings(platformEnv) {
-    const source = DEPLOYMENT_ENV ?? platformEnv;
+    const value = platformEnv.IMGBED_CONFIG;
+    if (value && active?.value === value) return { ...active.env };
+    // 单独构建时仍可从 Makers 控制台逐项配置环境变量。
+    const source = value === undefined ? platformEnv : readProductionSettings(value);
     const img_d1 = createRemoteD1(source);
     const env = { ...source, STRICT_SECURITY_CONFIG: true, img_url: undefined, img_r2: undefined, img_d1 };
-    for (const key of ['TURSO_DATABASE_URL', 'TURSO_AUTH_TOKEN', 'CF_API_TOKEN', 'CF_D1_DATABASE_ID', 'CF_ACCOUNT_ID']) {
+    for (const key of Object.values(databaseKeys).flat()) {
         delete env[key];
     }
+    if (value) active = { value, env: { ...env } };
     return env;
 }
 

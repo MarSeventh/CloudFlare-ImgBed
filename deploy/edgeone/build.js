@@ -5,9 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { Cron } from 'croner';
 import { renderRoutes } from '../common/routes.js';
+import project from './edgeone.json' with { type: 'json' };
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../..');
+export const outputDirectory = join(here, 'dist');
 
 function maintenanceCron(value) {
     const expression = value?.trim() || '0 2 * * *';
@@ -36,7 +38,7 @@ function maintenanceCron(value) {
     return cron;
 }
 
-async function bundle(output, token, runtimeEnv, entries) {
+async function bundle(output, token, entries) {
     const directory = join(output, 'cloud-functions');
     const helper = join(directory, 'runtime.mjs');
     await build({
@@ -50,11 +52,8 @@ async function bundle(output, token, runtimeEnv, entries) {
         bundle: true,
         minify: true,
         inject: [join(here, 'cache.js')],
-        // 仅注入服务端函数。独立 build:edgeone 不读取或持久化部署密钥。
-        define: {
-            DEPLOYMENT_ENV: JSON.stringify(runtimeEnv) ?? 'undefined',
-            MAINTENANCE_TOKEN: JSON.stringify(token),
-        },
+        // 定时请求凭据每次构建重新生成，站点配置由云函数在运行时读取。
+        define: { MAINTENANCE_TOKEN: JSON.stringify(token) },
         alias: {
             '@cloudflare/pages-plugin-sentry': './deploy/server/mocks/sentry-plugin.js',
             '@sentry/tracing': './deploy/server/mocks/sentry-tracing.js',
@@ -83,10 +82,10 @@ export function onRequest(context) { return ${handler}(context); }
     }
 }
 
-export async function buildEdgeOne(output, frontend, runtimeEnv, cronExpression) {
+export async function buildEdgeOne(output, frontend, cronExpression) {
     const cron = maintenanceCron(cronExpression);
     const token = cron ? randomBytes(32).toString('hex') : null;
-    // 只替换生成的目录，保留 CLI 的项目关联和本地环境配置。
+    // 保留当前部署刚刚生成的 CLI 项目关联。
     for (const dir of ['public', 'cloud-functions', 'edge-functions']) {
         await rm(join(output, dir), { recursive: true, force: true });
     }
@@ -97,7 +96,7 @@ export async function buildEdgeOne(output, frontend, runtimeEnv, cronExpression)
             return !name.startsWith('.') && name !== '_headers' && !name.endsWith('.gz') && !name.endsWith('.map');
         },
     });
-    await bundle(output, token, runtimeEnv, {
+    await bundle(output, token, {
         'api/[[path]]': 'cloud',
         'file/[[path]]': 'cloud',
         'random/index': 'cloud',
@@ -110,13 +109,7 @@ export async function buildEdgeOne(output, frontend, runtimeEnv, cronExpression)
 
     // 定时请求不接受外部任意调用，令牌仅保存在本次部署的私有配置和云函数中。
     const config = {
-        outputDirectory: 'public',
-        rewrites: [{ source: '/*', destination: '/index.html' }],
-        headers: [{ source: '/*', headers: [
-            { key: 'X-Project', value: 'CloudFlare-ImgBed' },
-            { key: 'X-Powered-By', value: 'SanyueQi' },
-        ] }],
-        cloudFunctions: { maxDuration: 120 },
+        ...project,
         schedules: cron ? [{
             name: 'imgbed-maintenance', cron, timezone: 'UTC',
             path: '/maintenance', method: 'POST', payload: { token },
@@ -126,6 +119,6 @@ export async function buildEdgeOne(output, frontend, runtimeEnv, cronExpression)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-    await buildEdgeOne(join(root, 'data/edgeone'), join(root, 'frontend-dist'), undefined, process.env.MAINTENANCE_CRON);
-    console.log('EdgeOne deployment ready in data/edgeone');
+    await buildEdgeOne(outputDirectory, join(root, 'frontend-dist'), process.env.MAINTENANCE_CRON);
+    console.log('EdgeOne deployment ready in deploy/edgeone/dist');
 }

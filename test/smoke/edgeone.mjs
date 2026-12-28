@@ -7,7 +7,8 @@ import { getDatabase } from '../../functions/utils/databaseAdapter.js';
 import { d1Response } from '../helpers/database.js';
 import { powerShellForm } from '../helpers/powerShellForm.mjs';
 import { createRemoteD1 } from '../../deploy/common/remoteD1.js';
-import { deploymentConfig, projectConfig } from '../../deploy/edgeone/config.js';
+import { deploymentConfig, productionSettings, projectConfig, readProductionSettings } from '../../deploy/edgeone/config.js';
+import { cliSettings, getProductionVariable, syncProductionVariable } from '../../deploy/edgeone/deploy.js';
 import { prepareDatabase } from '../../deploy/common/schema.js';
 import { SqliteD1 } from '../../deploy/server/sqliteD1.js';
 import { buildEdgeOne } from '../../deploy/edgeone/build.js';
@@ -33,7 +34,7 @@ assert.deepEqual(projectConfig({ EDGEONE_PROJECT_NAME: 'my-images', EDGEONE_AREA
 assert.throws(() => projectConfig({ EDGEONE_PROJECT_NAME: '--help' }), /EDGEONE_PROJECT_NAME/);
 assert.throws(() => projectConfig({ EDGEONE_AREA: 'china' }), /EDGEONE_AREA/);
 
-// Only explicitly selected GitHub secrets may reach the cloud function bundle.
+// Only the selected database and site variables belong in the production environment.
 assert.deepEqual(deploymentConfig({ ...turso, EDGEONE_VARS: '', CF_D1_DATABASE_ID: '' }),
     { ...turso, DB_PROVIDER: 'turso' });
 assert.deepEqual(deploymentConfig({ CF_ACCOUNT_ID: 'account', CF_D1_DATABASE_ID: 'database', CF_API_TOKEN: 'token' }),
@@ -63,6 +64,41 @@ const secrets = {
 };
 const deployment = deploymentConfig(secrets);
 assert.deepEqual(deployment, { ...env, DB_PROVIDER: 'd1' });
+const value = productionSettings(secrets);
+const runtime = { IMGBED_CONFIG: value };
+assert.deepEqual(readProductionSettings(value), { ...deployment, MAINTENANCE_CRON: 'off' });
+assert.equal(productionSettings({ EDGEONE_VARS: '', TURSO_AUTH_TOKEN: '' }), null);
+assert.throws(() => readProductionSettings(undefined), /Missing IMGBED_CONFIG/);
+assert.throws(() => productionSettings({ TURSO_DATABASE_URL: 'libsql://db.test' }), /TURSO_AUTH_TOKEN/);
+assert.throws(() => readProductionSettings('{sensitive'), error => !error.message.includes('sensitive'));
+assert.equal(cliSettings(`OTHER=ignored (Environments: Production)\nIMGBED_CONFIG=${value} (Environments: Production)\r\n`), value);
+assert.equal(cliSettings(`IMGBED_CONFIG=${value} (Environments: Production, Preview)`), undefined);
+
+let savedVariable;
+let writes = 0;
+const projects = {
+    async DescribeProjectEnvs(input) {
+        assert.deepEqual(input, { projectId: 'test', env: 'Production' });
+        return savedVariable ? [savedVariable] : [];
+    },
+    async ModifyProjectEnvs({ projectId, envVars }) {
+        assert.equal(projectId, 'test');
+        assert.equal(envVars.length, 1);
+        assert.deepEqual(envVars[0].env, ['Production']);
+        assert.equal(envVars[0].id, savedVariable?.id);
+        savedVariable = { ...envVars[0], id: 17 };
+        writes++;
+    },
+};
+await syncProductionVariable(projects, 'test', undefined, value);
+await syncProductionVariable(projects, 'test', savedVariable, value);
+assert.equal(writes, 1);
+await syncProductionVariable(projects, 'test', savedVariable, productionSettings(turso));
+assert.ok(!savedVariable.value.includes('CF_API_TOKEN'));
+savedVariable.env.push('Preview');
+await assert.rejects(getProductionVariable(projects, 'test'), /Production only/);
+await assert.rejects(syncProductionVariable({ ...projects, DescribeProjectEnvs: async () => [] },
+    'test', savedVariable, value), /verification failed/);
 
 // Exercise the actual libSQL HTTP client, including the conversion of typed rows.
 const libsql = createRemoteD1({ ...env, ...turso, DB_PROVIDER: 'turso' }, async (input, init) => {
@@ -106,7 +142,7 @@ async function remoteFetch(input, init) {
     }
 
     if (url.hostname === 'img.test' && (url.pathname.startsWith('/file/') || url.pathname === '/upload')) {
-        return cloudHandler({ request, env: {}, clientIp: '192.0.2.1' });
+        return cloudHandler({ request, env: runtime, clientIp: '192.0.2.1' });
     }
     assert.equal(url.hostname, 'storage.test');
     if (request.method === 'PUT') {
@@ -128,20 +164,21 @@ async function verify() {
     const standalone = join(output, 'standalone');
     const manifest = join(standalone, 'edgeone.json');
     const readSchedules = async () => JSON.parse(await readFile(manifest, 'utf8')).schedules;
-    await buildEdgeOne(standalone, 'frontend-dist', undefined, '   ');
+    await buildEdgeOne(standalone, 'frontend-dist', '   ');
     const [initial] = await readSchedules();
     assert.equal(initial.cron, '0 2 * * *');
     assert.equal(initial.timezone, 'UTC');
     assert.equal(initial.path, '/maintenance');
     assert.equal(initial.method, 'POST');
     const standaloneApi = await import(pathToFileURL(join(standalone, 'cloud-functions/api/[[path]].js')));
-    assert.equal((await call(standaloneApi.onRequest, '/api/userConfig')).status, 503);
+    assert.equal((await call(standaloneApi.onRequest, '/api/userConfig', {}, {})).status, 503);
+    assert.equal((await call(standaloneApi.onRequest, '/api/userConfig', {}, deployment)).status, 200);
 
     for (const invalid of ['bad', '0 2 * * * *', '65 2 * * *', '0 2 31 2 *', '*/30 * * * *', '0 1,2 * * *']) {
-        await assert.rejects(buildEdgeOne(standalone, 'frontend-dist', deployment, invalid), /MAINTENANCE_CRON/);
+        await assert.rejects(buildEdgeOne(standalone, 'frontend-dist', invalid), /MAINTENANCE_CRON/);
         assert.deepEqual(await readSchedules(), [initial]);
     }
-    await buildEdgeOne(standalone, 'frontend-dist', deployment, ' OFF ');
+    await buildEdgeOne(standalone, 'frontend-dist', ' OFF ');
     assert.deepEqual(await readSchedules(), []);
     const cloud = join(standalone, 'cloud-functions');
     assert.ok(!(await readdir(cloud)).includes('maintenance.js'));
@@ -153,27 +190,22 @@ async function verify() {
     });
     assert.equal(blocked.status, 404);
     assert.equal((await call(disabled.cloud, '/api/userConfig')).status, 200);
-    await buildEdgeOne(standalone, 'frontend-dist', undefined, '  15  5 * * 1  ');
+    await buildEdgeOne(standalone, 'frontend-dist', '  15  5 * * 1  ');
     const [custom] = await readSchedules();
     assert.equal(custom.cron, '15 5 * * 1');
     assert.equal(custom.timezone, 'UTC');
     assert.notEqual(custom.payload.token, initial.payload.token);
     assert.ok((await readdir(cloud)).includes('maintenance.js'));
 
-    await buildEdgeOne(output, 'frontend-dist', deployment);
+    await buildEdgeOne(output, 'frontend-dist');
     assert.ok(!(await readdir(output)).includes('edge-functions'));
     for (const file of await readdir(output, { recursive: true, withFileTypes: true })) {
         if (!file.isFile()) continue;
         const path = join(file.parentPath, file.name);
         const bytes = await readFile(path);
         for (const secret of [secrets.EDGEONE_API_TOKEN, secrets.EDGEONE_PROJECT_NAME,
-            secrets.TURSO_AUTH_TOKEN, secrets.OTHER_SECRET]) {
+            secrets.TURSO_AUTH_TOKEN, secrets.OTHER_SECRET, env.CF_API_TOKEN, env.S3_SECRET_ACCESS_KEY, env.AUTH_CODE]) {
             assert.ok(!bytes.includes(secret), path);
-        }
-        if (path !== join(output, 'cloud-functions', 'runtime.mjs')) {
-            for (const secret of [env.CF_API_TOKEN, env.S3_SECRET_ACCESS_KEY, env.AUTH_CODE]) {
-                assert.ok(!bytes.includes(secret), path);
-            }
         }
     }
     const load = async route => (await import(pathToFileURL(join(output, route + '.js')))).onRequest;
@@ -184,14 +216,15 @@ async function verify() {
     const random = await load('cloud-functions/random/index');
     const maintenance = await load('cloud-functions/maintenance');
     const dav = await load('cloud-functions/dav/index');
-    function call(handler, path, init = {}, config = {}) {
+    function call(handler, path, init = {}, config = runtime) {
         const request = new Request('https://img.test' + path, init);
         return handler({ env: config, request, clientIp: '192.0.2.1' });
     }
 
-    // An empty Makers environment works. Conflicting console values cannot switch databases.
-    assert.equal((await call(api, '/api/userConfig', {}, turso)).status, 200);
-    assert.equal((await call(api, '/api/manage/list', {}, { BASIC_USER: '', BASIC_PASS: '' })).status, 401);
+    // Reuse the same bundle with runtime settings. Invalid replacements must not reuse a cached connection.
+    assert.equal((await call(api, '/api/userConfig', {}, { ...runtime, ...turso })).status, 200);
+    assert.equal((await call(api, '/api/userConfig', {}, { IMGBED_CONFIG: '{}' })).status, 503);
+    assert.equal((await call(api, '/api/manage/list', {}, { ...runtime, BASIC_USER: '', BASIC_PASS: '' })).status, 401);
     assert.equal((await call(api, '/api/manage/list')).status, 401);
     assert.equal((await call(upload, '/upload', { method: 'POST' })).status, 401);
     assert.equal((await call(dav, '/dav', { method: 'OPTIONS' })).status, 204);

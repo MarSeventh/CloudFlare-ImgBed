@@ -21,6 +21,12 @@
     "deploy:worker": "node deploy/worker/generate-routes.js && npx wrangler deploy --config deploy/worker/wrangler.toml"
   },
   "overrides": {
+    "@edgeone/makers-sdk": {
+      "minimatch": "11.0.28"
+    },
+    "@libsql/isomorphic-ws": {
+      "ws": "8.23.4"
+    },
     "fast-xml-parser": "^5.3.6"
   },
   "devDependencies": {
