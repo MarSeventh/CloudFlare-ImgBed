@@ -1,3 +1,6 @@
+import { XMLParser } from 'fast-xml-parser';
+import { deleteFailed, storageFailure, takeExtraRequest } from './deletion.js';
+
 /**
  * WebDAV API helper
  *
@@ -133,22 +136,62 @@ export class WebDAVAPI {
         return true;
     }
 
-    async deleteFile(path) {
-        const response = await davFetch(this.buildObjectUrl(path), {
+    async deleteFile(path, options = {}) {
+        const url = this.buildObjectUrl(path);
+        const response = await davFetch(url, {
             method: 'DELETE',
             headers: this.getRequestHeaders(),
-        });
-
-        // DELETE is idempotent for app semantics; a missing remote object should not block DB cleanup.
-        if (response.status === 404) return true;
-
-        if (!isSuccessStatus(response.status)) {
-            const detail = await safeReadResponseText(response);
-            throw new Error(`WebDAV DELETE failed: ${response.status} ${response.statusText}${detail ? ` - ${detail}` : ''}`);
+        }, 0, options);
+        let status = response.status;
+        if (status === 207) {
+            // 单文件 DELETE 只接受对应资源的明确结果，不能把整个 Multi-Status 视作成功。
+            const entry = await readDavEntry(response, url);
+            status = davStatus(entry?.status);
+        } else {
+            await response.body?.cancel();
         }
 
-        return true;
+        if (options.failureCode) return false;
+        if (status === 204 || (status === 200 && !/text\/html/i.test(response.headers.get('Content-Type')))) return true;
+        if (status !== 404 && status !== 410) return deleteFailed(options, storageFailure(status));
+
+        // 代理、登录页和错误的挂载地址也可能返回 404。只查父目录本身，不枚举目录内容。
+        if (!takeExtraRequest(options)) return false;
+        const parent = new URL('.', url).href;
+        const check = await davFetch(parent, {
+            method: 'PROPFIND',
+            headers: this.getRequestHeaders({ Depth: '0', 'Content-Type': 'application/xml' }),
+            body: '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>',
+        }, 0, options);
+        if (options.failureCode) return false;
+        if (check.status !== 207) {
+            await check.body?.cancel();
+            return deleteFailed(options, storageFailure(check.status));
+        }
+        const entry = await readDavEntry(check, parent);
+        const props = [entry?.propstat].flat();
+        return props.some(item => davStatus(item?.status) === 200 && item.prop?.resourcetype?.collection != null)
+            || deleteFailed(options, 'STORAGE_UNCONFIRMED');
     }
+}
+
+function davStatus(value) {
+    return Number(/^HTTP\/\S+\s+(\d{3})\b/i.exec(value)?.[1] || 207);
+}
+
+async function readDavEntry(response, url) {
+    const xml = await response.text();
+    const parser = new XMLParser({ removeNSPrefix: true, processEntities: false, parseTagValue: false });
+    try {
+        const entry = parser.parse(xml, true).multistatus?.response;
+        if (typeof entry?.href !== 'string') return null;
+        const target = new URL(url);
+        const actual = new URL(entry.href, target);
+        if (actual.origin === target.origin && decodeURI(actual.pathname) === decodeURI(target.pathname)) return entry;
+    } catch {
+        // 无效的响应不能证明文件已删除。
+    }
+    return null;
 }
 
 export function normalizeBaseUrl(baseUrl) {
@@ -238,7 +281,7 @@ const SENSITIVE_HEADERS = ['authorization', 'proxy-authorization', 'cookie'];
  * 不使用 fetch 的自动跟随，是为了在每一跳都重新校验目标主机，
  * 避免被服务端重定向带到任意第三方地址并泄露 Basic 凭据。
  */
-async function davFetch(url, init, depth = 0) {
+async function davFetch(url, init, depth = 0, deleteOptions) {
     const response = await fetch(url, { ...init, redirect: 'manual' });
 
     if (!REDIRECT_STATUS.has(response.status) || depth >= MAX_REDIRECTS) {
@@ -257,6 +300,14 @@ async function davFetch(url, init, depth = 0) {
 
     if (nextUrl.protocol !== 'http:' && nextUrl.protocol !== 'https:') {
         return response;
+    }
+
+    // 删除和复核不能变成 GET 登录页，也不能换到其他主机后继续判断文件是否存在。
+    if (deleteOptions) {
+        const previous = new URL(url);
+        if (response.status === 303 || nextUrl.host !== previous.host
+            || (previous.protocol === 'https:' && nextUrl.protocol !== 'https:')
+            || !takeExtraRequest(deleteOptions)) return response;
     }
 
     const body = init.body;
@@ -280,7 +331,7 @@ async function davFetch(url, init, depth = 0) {
         }
     }
 
-    return davFetch(nextUrl, { ...init, method: nextMethod, headers, body: nextBody }, depth + 1);
+    return davFetch(nextUrl, { ...init, method: nextMethod, headers, body: nextBody }, depth + 1, deleteOptions);
 }
 
 function isSuccessStatus(status) {

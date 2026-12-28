@@ -122,6 +122,13 @@ export class D1Database {
         return this.#db.prepare('DELETE FROM files WHERE id = ?').bind(fileId).run();
     }
 
+    async deleteFileIfUnchanged(fileId, record) {
+        const result = await this.#db.prepare(
+            'DELETE FROM files WHERE id = ? AND value IS ? AND json(metadata) = json(?)'
+        ).bind(fileId, record.value, JSON.stringify(record.metadata)).run();
+        return result.meta.changes > 0;
+    }
+
     // 一次更新路径和元数据，目标主键已存在时保留两边的记录。
     async moveFile(fileId, newFileId, value, metadata) {
         const result = await this.#db.prepare(

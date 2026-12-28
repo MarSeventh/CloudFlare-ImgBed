@@ -1,3 +1,5 @@
+import { deleteFailed, storageFailure, takeExtraRequest } from './deletion.js';
+
 // How many times a rate-limited message delete is retried and the longest acceptable wait (seconds);
 // chunked files delete several messages in a row
 const DELETE_RATE_LIMIT_RETRIES = 2;
@@ -170,20 +172,17 @@ export class DiscordAPI {
      * 删除消息（用于删除文件）
      * @param {string} channelId - 频道 ID
      * @param {string} messageId - 消息 ID
-     * @param {{remaining: number}} [requestBudget] - optional allowance for rate-limit retries: the caller counts the
-     *   first request, each retry takes one, and when it runs out there are no more retries and it counts as a failure
+     * @param {object} [options] - 当前文件的删除结果和批次请求额度
      * @returns {Promise<boolean>} 是否删除成功
      */
-    async deleteMessage(channelId, messageId, requestBudget) {
+    async deleteMessage(channelId, messageId, options = {}) {
         try {
             let response;
             for (let attempt = 0; ; attempt++) {
-                if (requestBudget && attempt > 0) {
-                    if (requestBudget.remaining <= 0) return false;
-                    requestBudget.remaining--;
-                }
+                if (attempt > 0 && !takeExtraRequest(options)) return false;
                 response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
                     method: 'DELETE',
+                    redirect: 'manual',
                     headers: this.defaultHeaders
                 });
                 // When rate-limited, wait Discord's retry_after (seconds) and retry; with no valid wait, too long a wait,
@@ -202,7 +201,7 @@ export class DiscordAPI {
             }
 
             // Discord 删除成功返回 204 No Content
-            if (response.status === 204 || response.ok) {
+            if (response.status === 204) {
                 return true;
             }
 
@@ -213,13 +212,12 @@ export class DiscordAPI {
                 if (error?.code === 10008) {
                     return true;
                 }
+                if (error?.code === 10003) return deleteFailed(options, 'STORAGE_CONFIG');
             }
 
-            console.error('Discord deleteMessage error:', response.status, response.statusText);
-            return false;
-        } catch (error) {
-            console.error('Error deleting Discord message:', error.message);
-            return false;
+            return deleteFailed(options, storageFailure(response.status));
+        } catch {
+            return deleteFailed(options, 'STORAGE_UNAVAILABLE');
         }
     }
 }

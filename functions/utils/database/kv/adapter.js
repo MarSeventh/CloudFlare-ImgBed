@@ -192,6 +192,14 @@ export class KVAdapter {
         if (expiresAt !== null) await this.expiry.removeMarker(buildExpiryMarkerKey(expiresAt, fileId));
     }
 
+    async deleteFileIfUnchanged(fileId, record) {
+        // KV 不支持条件删除，写入前再次核对，尽量避免删除同路径的新文件。
+        const current = await this.getWithMetadata(fileId);
+        if (current?.value !== record.value || JSON.stringify(current.metadata) !== JSON.stringify(record.metadata)) return false;
+        await this.deleteFile(fileId, current.metadata);
+        return true;
+    }
+
     async moveFile(fileId, newFileId, value, metadata) {
         await this.put(newFileId, value, { metadata });
         try {

@@ -1,4 +1,5 @@
 import { APIError } from '../apiResponse.js';
+import { deleteFailed, storageFailure, takeExtraRequest } from './deletion.js';
 
 // Bucket 的管理操作和 Dataset 共用 Hub API，文件内容分别经 S3 和 LFS 传输。
 export class HuggingFaceAPI {
@@ -489,9 +490,9 @@ export class HuggingFaceAPI {
     /**
      * 删除文件
      */
-    async deleteFile(filePath, commitMessage = 'Delete file') {
+    async deleteFile(filePath, commitMessage = 'Delete file', options = {}) {
         const url = `${this.baseURL}/api/datasets/${this.repo}/commit/main`;
-        
+
         const body = [
             JSON.stringify({
                 key: 'header',
@@ -504,10 +505,12 @@ export class HuggingFaceAPI {
         ].join('\n');
 
         for (let attempt = 0; ; attempt++) {
+            if (attempt > 0 && !takeExtraRequest(options)) return false;
             let response;
             try {
                 response = await fetch(url, {
                     method: 'POST',
+                    redirect: 'manual',
                     headers: {
                         'Authorization': `Bearer ${this.token}`,
                         'Content-Type': 'application/x-ndjson'
@@ -522,22 +525,33 @@ export class HuggingFaceAPI {
 
             const status = response.status;
             const errorCode = response.headers.get('X-Error-Code');
-            // 已经删除的对象可安全重试；仓库或分支不存在仍视为失败。
-            if (response.ok || (status === 404 && errorCode === 'EntryNotFound')) {
-                await response.body?.cancel();
-                return true;
+            await response.body?.cancel();
+            if (status === 404 && errorCode === 'EntryNotFound') return true;
+            if (response.ok && status !== 202 && !/text\/html/i.test(response.headers.get('Content-Type'))) return true;
+            if (errorCode === 'RepoNotFound' || errorCode === 'RevisionNotFound') return deleteFailed(options, 'STORAGE_CONFIG');
+
+            // commit 拒绝删除时不一定给出 EntryNotFound。只有同一仓库和分支明确返回空列表，才能清理残留记录。
+            if ([400, 404, 422].includes(status)) {
+                if (!takeExtraRequest(options)) return false;
+                try {
+                    const entries = await this.repositoryRequest(`datasets/${this.repo}/paths-info/main`, 'POST', {
+                        paths: [filePath],
+                    });
+                    if (!Array.isArray(entries)) return deleteFailed(options, 'STORAGE_UNCONFIRMED');
+                    return !entries.length || deleteFailed(options, 'STORAGE');
+                } catch (error) {
+                    return deleteFailed(options, error.code === 'HF_ACCESS' ? 'STORAGE_ACCESS' : storageFailure(error.details?.status));
+                }
             }
             const retryAfter = response.headers.get('Retry-After');
             const reset = response.headers.get('RateLimit')?.match(/\bt=(\d+)/)?.[1];
-            await response.body?.cancel();
             if (attempt === 3 || (status !== 409 && status !== 429 && status < 500)) {
-                console.warn('HuggingFace delete rejected:', status, errorCode || 'unknown');
-                return false;
+                return deleteFailed(options, storageFailure(status));
             }
             const wait = retryAfter === null ? Number(reset) * 1000
                 : /^\d+(?:\.\d+)?$/.test(retryAfter) ? Number(retryAfter) * 1000
                     : Date.parse(retryAfter) - Date.now();
-            if (wait > 30000) return false;
+            if (wait > 30000) return deleteFailed(options, storageFailure(status));
             const delay = Number.isFinite(wait) ? Math.max(1000, wait) : 1000 * 2 ** attempt;
             await new Promise(resolve => setTimeout(resolve, delay));
         }
