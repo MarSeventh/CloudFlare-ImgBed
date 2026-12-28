@@ -73,7 +73,7 @@ The layered architecture separates business logic from runtime environments and 
 
 # 2. 🖥️ Demo
 
-**Demo Address**: [CloudFlare ImgBed](https://cfbed.1314883.xyz/) · **Access Password**: `cfbed`
+**Demo Address**: [CloudFlare ImgBed](https://cfbed.de5.net/) · **Access Password**: `cfbed`
 
 ![CloudFlare ImgBed project poster](readme/海报.png)
 

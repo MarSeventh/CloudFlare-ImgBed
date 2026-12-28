@@ -75,7 +75,7 @@ https://github.com/user-attachments/assets/5de3b74c-7d55-44f0-834e-0728e4c3e873
 
 # 2. 🖥️ 在线演示
 
-**演示站点**：[CloudFlare ImgBed](https://cfbed.1314883.xyz/) · **访问密码**：`cfbed`
+**演示站点**：[CloudFlare ImgBed](https://cfbed.de5.net/) · **访问密码**：`cfbed`
 
 ![CloudFlare ImgBed 项目海报](readme/海报.png)
 
