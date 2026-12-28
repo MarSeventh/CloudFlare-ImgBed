@@ -4,6 +4,7 @@
  */
 import { usesS3Storage } from '../storage/storageRouting.js';
 import { getUploadConfig } from '../../api/manage/sysConfig/upload.js';
+import { FileDatabaseError } from '../database/errors.js';
 
 // 旧 metadata 中可能保存过渠道身份字段，按强匹配到弱匹配依次尝试
 const CHANNEL_IDENTITY_RULES = {
@@ -71,11 +72,12 @@ const BOOLEAN_IDENTITY_FIELDS = new Set([
 
 /* ========== 主要函数 ========== */
 
-// 加载上传渠道配置，失败时返回 null 并记录上下文
-export async function loadChannelConfig(db, env, logContext = 'channel config') {
+// 删除时必须区分配置读取失败与渠道确实不存在，避免误开放强制删除。
+export async function loadChannelConfig(db, env, logContext = 'channel config', strict = false) {
   try {
     return await getUploadConfig(db, env);
   } catch (error) {
+    if (strict) throw new FileDatabaseError(error, 'DATABASE_READ');
     console.warn(`Failed to load upload config for ${logContext}:`, error.message);
     return null;
   }

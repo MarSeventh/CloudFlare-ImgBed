@@ -94,7 +94,9 @@ export function createRemoteD1(env, request = fetch) {
             const code = error.code ?? error.message;
             console.error('Remote database request failed', provider,
                 /^(D1 HTTP \d{3}|[A-Z0-9_]+)$/.test(code) ? code : 'QUERY_ERROR');
-            throw new Error('Database unavailable');
+            const failure = new Error('Database unavailable');
+            if (code === 'D1 HTTP 429') failure.status = 429;
+            throw failure;
         }
     }
     return {

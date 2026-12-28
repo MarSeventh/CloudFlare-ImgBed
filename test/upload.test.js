@@ -189,6 +189,60 @@ describe('upload', () => {
         assert.equal(finished, true);
     });
 
+    for (const stage of ['initial', 'review', 'unchanged', 'updated']) {
+        it('does not repeat a private HF upload when saving metadata: ' + stage, async () => {
+            const { db: adapter, sqlite } = await sqliteDatabase();
+            let uploads = 0;
+            let inserts = 0;
+            let updates = 0;
+            const prepare = sqlite.prepare.bind(sqlite);
+            sqlite.prepare = sql => {
+                if (sql.includes('INSERT OR REPLACE INTO files')) {
+                    inserts++;
+                    if (stage === 'initial') throw new Error('D1_ERROR: database unavailable');
+                }
+                if (sql.includes('UPDATE files SET label')) {
+                    updates++;
+                    if (stage === 'review') throw new Error('D1_ERROR: exceeded daily rows written limit');
+                }
+                return prepare(sql);
+            };
+            const route = await loadFunction('functions/upload/index.js', {
+                ...mocks,
+                getDatabase: () => adapter,
+                fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: true } } }),
+                purgeCDNCache: async () => {},
+                moderateContent: async () => stage === 'unchanged' ? 'None' : 'everyone',
+                HuggingFaceAPI: class {
+                    async uploadFile() { uploads++; return { success: true }; }
+                },
+            });
+            try {
+                const form = new FormData();
+                form.append('file', new File([png()], 'test.png'));
+                const response = await route.onRequest(context('https://test/upload?uploadChannel=huggingface&uploadNameType=origin&autoRetry=true', form));
+                const body = await response.json();
+                assert.equal(uploads, 1);
+                assert.equal(inserts, 1);
+                assert.equal(updates, ['initial', 'unchanged'].includes(stage) ? 0 : 1);
+                const record = await adapter.getWithMetadata('test.png');
+                if (stage === 'initial' || stage === 'review') {
+                    assert.equal(response.status, 500);
+                    assert.equal(body.operation, stage === 'initial' ? 'DATABASE_WRITE' : 'DATABASE_LABEL');
+                    assert.equal(body.code, stage === 'initial' ? 'DATABASE_WRITE' : 'D1_WRITE_LIMIT');
+                    assert.equal(body.retryable, false);
+                    assert.equal(record?.metadata.Label, stage === 'initial' ? undefined : 'None');
+                } else {
+                    assert.equal(body[0].src, '/file/test.png');
+                    assert.equal(record.metadata.Label, stage === 'updated' ? 'everyone' : 'None');
+                    assert.equal(sqlite.db.prepare('SELECT label FROM files').get().label, record.metadata.Label);
+                }
+            } finally {
+                sqlite.db.close();
+            }
+        });
+    }
+
     for (const channel of ['cfr2', 's3', 'webdav']) {
         for (const [type, expected] of [['application/octet-stream; charset=binary', 'image/png'], ['application/pdf; name=Test', 'application/pdf; name=test']]) {
             it(`stores consistent metadata and upstream headers for ${channel}: ${type}`, async () => {

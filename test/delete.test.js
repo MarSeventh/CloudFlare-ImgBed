@@ -541,6 +541,40 @@ describe('delete files', () => {
         assert.deepEqual(fixture.purges, []);
     });
 
+    it('keeps database failures distinct from HF rate limits and never offers force deletion for either', async () => {
+        const id = 'test.png';
+        await fixture.seed([{ id, metadata: { Channel: 'HuggingFace', ChannelName: 'photos', HfFilePath: id } }]);
+        const db = fixture.mocks.getDatabase();
+        let requests = 0;
+        const { HuggingFaceAPI } = await loadFunction('functions/utils/storage/huggingfaceAPI.js', { APIError }, {
+            fetch: async () => {
+                requests++;
+                return new Response(null, { status: 429, headers: { 'Retry-After': '60' } });
+            },
+        });
+        const route = await loadFunction('functions/api/manage/delete/[[path]].js', {
+            ...fixture.mocks, HuggingFaceAPI, resolveHuggingFaceCredentials,
+        });
+        const remove = async () => (await route.deleteBatch(context('batch'), { fileIds: [id], paged: true })).details[0];
+        db.get = async () => { throw Object.assign(new Error('D1 HTTP 429'), { status: 429 }); };
+        const configFailed = await remove();
+        assert.equal(configFailed.code, 'DATABASE_RATE_LIMIT');
+        assert.equal(configFailed.sourceIdentity, undefined);
+        assert.equal(requests, 0);
+        db.get = async () => JSON.stringify({ huggingface: { channels: [{ name: 'photos', repo: 'owner/photos', token: 'test' }] } });
+        const limited = await remove();
+        assert.equal(limited.code, 'STORAGE_RATE_LIMIT');
+        assert.equal(limited.channel, 'HuggingFace');
+        assert.equal(limited.sourceIdentity, undefined);
+        assert.equal(requests, 1);
+        db.getWithMetadata = async () => { throw new Error('D1_ERROR: daily rows read limit exceeded'); };
+        const readFailed = await remove();
+        assert.equal(readFailed.code, 'D1_READ_LIMIT');
+        assert.equal(readFailed.sourceIdentity, undefined);
+        assert.equal(readFailed.retryable, false);
+        assert.equal(requests, 1);
+    });
+
     it('removes only confirmed missing Hugging Face files from a batch and its index', async () => {
         const files = ['missing', 'present', 'unknown'].map(name => ({
             id: name + '.ts',

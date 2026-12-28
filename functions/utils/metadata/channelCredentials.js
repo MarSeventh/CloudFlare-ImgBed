@@ -138,7 +138,7 @@ export async function resolveWebDAVCredentials(db, env, metadata = {}, batch) {
 // 统一加载上传配置并定位 metadata 对应渠道
 async function loadConfiguredChannel(db, env, groupName, metadata = {}, batch = {}) {
   // 同一批文件共享一次配置读取，各自按渠道名称和历史信息匹配凭据。
-  batch.uploadConfig ??= loadChannelConfig(db, env, `${groupName} credentials`);
+  batch.uploadConfig ??= loadChannelConfig(db, env, `${groupName} credentials`, batch.strict);
   const uploadConfig = await batch.uploadConfig;
   return findConfiguredChannel(uploadConfig, groupName, metadata);
 }

@@ -1,3 +1,4 @@
+import { FileDatabaseError, fileDatabaseOperation } from '../../utils/database/errors.js';
 /**
  * HuggingFace 大文件直传 API
  *
@@ -14,7 +15,7 @@ import { HuggingFaceAPI } from '../../utils/storage/huggingfaceAPI.js';
 import { resolveFileType } from '../../utils/mimeTypes.js';
 import { fetchUploadConfig } from '../../utils/sysConfig.js';
 import { userAuthCheck, UnauthorizedResponse } from '../../utils/auth/userAuth.js';
-import { buildUniqueFileId, getUploadIp, isBlockedUploadIp, createResponse, checkUploadFormat } from '../uploadTools.js';
+import { uploadDatabaseError, buildUniqueFileId, getUploadIp, isBlockedUploadIp, createResponse, checkUploadFormat } from '../uploadTools.js';
 import { resolveUploadExpiry } from '../../utils/fileExpiryService.js';
 
 export async function onRequestPost(context) {
@@ -61,7 +62,7 @@ export async function onRequestPost(context) {
         }
 
         // 获取 HuggingFace 配置
-        const uploadConfig = await fetchUploadConfig(env);
+        const uploadConfig = await fileDatabaseOperation('DATABASE_READ', () => fetchUploadConfig(env, null, { throwOnError: true }));
         const formatError = checkUploadFormat(fileName, uploadConfig);
         if (formatError) return formatError;
         // LFS 请求只允许绑定 Dataset，避免同组的存储桶被当作同名数据集。
@@ -101,7 +102,7 @@ export async function onRequestPost(context) {
         }
 
         // 使用统一的文件命名函数生成文件ID
-        const fullId = await buildUniqueFileId(context, fileName, normalizedFileType);
+        const fullId = await fileDatabaseOperation('DATABASE_READ', () => buildUniqueFileId(context, fileName, normalizedFileType));
 
         // 生成唯一标识符前缀（UUID格式），加在文件名前面
         const uniquePrefix = crypto.randomUUID();
@@ -130,6 +131,7 @@ export async function onRequestPost(context) {
         });
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
         console.error('getUploadUrl error:', error.message);
         return createResponse(JSON.stringify({ error: error.message }), {
             status: 500,

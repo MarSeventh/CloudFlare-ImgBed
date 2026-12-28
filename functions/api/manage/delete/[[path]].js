@@ -1,3 +1,4 @@
+import { FileDatabaseError, fileDatabaseOperation } from '../../../utils/database/errors.js';
 import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
 import { createS3Client } from '../../../utils/storage/s3Client.js';
 import { deleteFailed, storageFailure, takeExtraRequest } from '../../../utils/storage/deletion.js';
@@ -63,7 +64,7 @@ export async function onRequest(context) {
         });
         if (!result.deleted) {
             return Response.json({
-                success: false, error: 'Delete file failed', code: result.code, sourceIdentity: result.sourceIdentity,
+                success: false, error: 'Delete file failed', code: result.code, channel: result.channel, sourceIdentity: result.sourceIdentity,
             }, {
                 status: 400, headers: corsHeaders,
             });
@@ -124,7 +125,7 @@ async function deletePage(context, payload, budget, identities) {
     const url = new URL(request.url);
     const db = getDatabase(env);
     const { fileIds, nextCursor, hasMore = false } = await resolveBatch(db, env, 'delete', payload);
-    const batch = { db };
+    const batch = { db, strict: true };
     const requestBudget = createDeleteRequestBudget(env, fileIds.length);
     const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
         const result = await deleteFile(env, fileId, null, url, {
@@ -136,8 +137,9 @@ async function deletePage(context, payload, budget, identities) {
             existed: result.existed,
             error: result.deleted ? '' : 'Delete file failed',
             code: result.code,
+            channel: result.channel,
             sourceIdentity: result.sourceIdentity,
-            retryable: !identities && !result.deleted && result.existed && !['FILE_CHANGED', 'TOO_MANY_PARTS'].includes(result.code),
+            retryable: !identities && !result.deleted && result.existed && !['FILE_CHANGED', 'TOO_MANY_PARTS', 'D1_DAILY_LIMIT', 'D1_WRITE_LIMIT', 'D1_READ_LIMIT'].includes(result.code),
         };
     });
     if (budget && requestBudget) budget.remaining = Math.min(budget.remaining, requestBudget.remaining);
@@ -179,6 +181,7 @@ export async function deleteStoredFile(env, fileId, img, options = {}) {
         }
         return true;
     } catch (error) {
+        if (error instanceof FileDatabaseError) return deleteFailed(options, error.code);
         return deleteFailed(options, storageFailure(error.$metadata?.httpStatusCode ?? error.status));
     }
 }
@@ -197,7 +200,7 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
     try {
         // 读取图片信息
         const db = options.batch?.db ?? getDatabase(env);
-        const img = await db.getWithMetadata(fileId);
+        const img = await fileDatabaseOperation('DATABASE_READ', () => db.getWithMetadata(fileId));
 
         // 如果文件记录不存在，直接返回成功（幂等删除），标记 existed=false 供调用方区分
         if (isMissingRecord(img)) {
@@ -206,13 +209,15 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
         }
 
         if (options.force) {
-            if (await recordIdentity(fileId, img) !== options.sourceIdentity || !await db.deleteFileIfUnchanged(fileId, img)) {
+            const unchanged = await recordIdentity(fileId, img) === options.sourceIdentity;
+            if (!unchanged || !await fileDatabaseOperation('DATABASE_DELETE', () => db.deleteFileIfUnchanged(fileId, img))) {
                 return { deleted: false, existed: true, code: 'FILE_CHANGED' };
             }
         } else {
             if (!await deleteStoredFile(env, fileId, img, options)) {
                 const code = options.failureCode || 'STORAGE';
                 const result = { deleted: false, existed: true, code };
+                if (code === 'STORAGE_RATE_LIMIT') result.channel = img.metadata.Channel;
                 if (['STORAGE_UNCONFIRMED', 'STORAGE_CONFIG', 'STORAGE_ACCESS', 'STORAGE_UNAVAILABLE'].includes(code)) {
                     result.sourceIdentity = await recordIdentity(fileId, img);
                 }
@@ -221,12 +226,12 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
 
             // Discord 分块删除耗时较长，清理记录前检查是否已被同名上传替换。
             if (img.metadata?.Channel === 'Discord' && img.metadata?.IsChunked === true) {
-                const current = await db.getWithMetadata(fileId);
+                const current = await fileDatabaseOperation('DATABASE_READ', () => db.getWithMetadata(fileId));
                 if (!isMissingRecord(current) && current.value !== img.value) {
                     return { deleted: false, existed: true, code: 'FILE_CHANGED' };
                 }
             }
-            await db.deleteFile(fileId, img.metadata);
+            await fileDatabaseOperation('DATABASE_DELETE', () => db.deleteFile(fileId, img.metadata));
         }
 
         if (!options.batch) {
@@ -239,7 +244,7 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
         return { deleted: true, existed: true };
     } catch (e) {
         console.error('Delete file failed:', e);
-        return { deleted: false, existed: true };
+        return { deleted: false, existed: true, code: e instanceof FileDatabaseError ? e.code : undefined };
     }
 }
 
@@ -247,7 +252,7 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
 async function deleteS3File(env, img, options) {
     const { batch } = options;
     const db = batch?.db ?? getDatabase(env);
-    const credentials = await resolveS3Credentials(db, env, img.metadata, batch);
+    const credentials = await resolveS3Credentials(db, env, img.metadata, batch ?? { strict: true });
     const { bucketName: Bucket, key: Key } = credentials;
     if (!Bucket || !Key || (img.metadata.S3BucketName && img.metadata.S3BucketName !== Bucket)) {
         return deleteFailed(options, 'STORAGE_CONFIG');
@@ -277,7 +282,7 @@ async function deleteS3File(env, img, options) {
 async function deleteDiscordFile(env, img, options) {
     const { batch, requestBudget } = options;
     const db = batch?.db ?? getDatabase(env);
-    const discordCredentials = await resolveDiscordCredentials(db, env, img.metadata, batch);
+    const discordCredentials = await resolveDiscordCredentials(db, env, img.metadata, batch ?? { strict: true });
     const botToken = discordCredentials.botToken;
     const channelId = discordCredentials.channelId;
     // Chunked files have no DiscordMessageId; each chunk's message ID is in the chunk list in the record value
@@ -353,7 +358,7 @@ function parseDiscordChunkMessageIds(img) {
 async function deleteHuggingFaceFile(env, img, options) {
     const { batch } = options;
     const db = batch?.db ?? getDatabase(env);
-    const { token, repo, filePath, isPrivate } = await resolveHuggingFaceCredentials(db, env, img.metadata, batch);
+    const { token, repo, filePath, isPrivate } = await resolveHuggingFaceCredentials(db, env, img.metadata, batch ?? { strict: true });
     if (!token || !repo || !filePath || (img.metadata.HfRepo && img.metadata.HfRepo !== repo)) {
         return deleteFailed(options, 'STORAGE_CONFIG');
     }
@@ -363,7 +368,7 @@ async function deleteHuggingFaceFile(env, img, options) {
 async function deleteWebDAVFile(env, img, options) {
     const { batch } = options;
     const db = batch?.db ?? getDatabase(env);
-    const credentials = await resolveWebDAVCredentials(db, env, img.metadata, batch);
+    const credentials = await resolveWebDAVCredentials(db, env, img.metadata, batch ?? { strict: true });
     const filePath = img.metadata.WebDAVFilePath;
     if (!credentials.baseUrl || typeof filePath !== 'string' || !isFileId(filePath.replace(/^\/+/, ''))) {
         return deleteFailed(options, 'STORAGE_CONFIG');

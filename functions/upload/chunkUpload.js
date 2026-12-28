@@ -1,7 +1,8 @@
+import { FileDatabaseError } from '../utils/database/errors.js';
 import { HuggingFaceAPI } from '../utils/storage/huggingfaceAPI.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ======= 客户端分块上传处理 ======= */
-import { createResponse, selectUploadChannel, bindChunkChannel, multipartS3Channel, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
+import { saveUploadRecord, uploadDatabaseError, createResponse, selectUploadChannel, bindChunkChannel, multipartS3Channel, checkUploadFormat, selectConsistentChannel, buildUniqueFileId, endUpload } from './uploadTools';
 import { TelegramAPI } from '../utils/storage/telegramAPI';
 import { DiscordAPI } from '../utils/storage/discordAPI';
 import { CreateMultipartUploadCommand, UploadPartCommand, AbortMultipartUploadCommand } from "@aws-sdk/client-s3";
@@ -735,7 +736,7 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         }
 
         // 写入最终的数据库记录，分片信息作为value
-        await db.put(fullId, chunksData, { metadata });
+        await saveUploadRecord(db, fullId, metadata, chunksData);
 
         // 异步结束上传
         waitUntil(endUpload(context, fullId, metadata));
@@ -763,6 +764,7 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         );
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
         return createResponse(`Telegram Channel Error: Large file upload failed - ${error.message}`, { status: 500 });
     }
 }

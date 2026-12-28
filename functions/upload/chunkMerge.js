@@ -1,6 +1,7 @@
+import { FileDatabaseError } from '../utils/database/errors.js';
 import { createS3Client } from '../utils/storage/s3Client.js';
 /* ========== 分块合并处理 ========== */
-import { bindChunkChannel, multipartS3Channel, createResponse, createUploadResponse, checkUploadFormat, getUploadIpMetadata, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
+import { bindChunkChannel, multipartS3Channel, saveUploadRecord, uploadDatabaseError, createResponse, createUploadResponse, checkUploadFormat, getUploadIpMetadata, selectConsistentChannel, buildUniqueFileId, endUpload, sanitizeUploadFolder } from './uploadTools';
 import { listUploadChunks, retryFailedChunks, cleanupUpload } from './chunkUpload';
 import { CompleteMultipartUploadCommand } from "@aws-sdk/client-s3";
 import { getDatabase } from '../utils/databaseAdapter.js';
@@ -90,6 +91,7 @@ export async function handleChunkMerge(context) {
 
         return createUploadResponse(context, files);
     } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
         return createResponse(`Error: Failed to merge chunks - ${error.message}`, { status: 500 });
     } finally {
         if (chunks) {
@@ -172,7 +174,7 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
         metadata.ChannelName = r2ChannelName;
 
         // 写入数据库
-        await db.put(finalFileId, "", { metadata });
+        await saveUploadRecord(db, finalFileId, metadata);
 
         // 结束上传
         waitUntil(endUpload(context, finalFileId, metadata));
@@ -189,6 +191,7 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
         return [{ 'src': updatedReturnLink }];
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) throw error;
         throw new Error(`R2 merge failed: ${error.message}`);
     }
 }
@@ -234,7 +237,7 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
         metadata.S3FileKey = finalFileId;
 
         // 写入数据库
-        await db.put(finalFileId, "", { metadata });
+        await saveUploadRecord(db, finalFileId, metadata);
 
         // 异步结束上传
         waitUntil(endUpload(context, finalFileId, metadata));
@@ -251,6 +254,7 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
         return [{ src: updatedReturnLink }];
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) throw error;
         throw new Error(`S3 merge failed: ${error.message}`);
     }
 }
@@ -296,7 +300,7 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
         const chunksData = JSON.stringify(chunks);
 
         // 写入数据库
-        await db.put(finalFileId, chunksData, { metadata });
+        await saveUploadRecord(db, finalFileId, metadata, chunksData);
 
         // 异步结束上传
         waitUntil(endUpload(context, finalFileId, metadata));
@@ -313,6 +317,7 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
         return [{ 'src': updatedReturnLink }];
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) throw error;
         throw new Error(`Telegram merge failed: ${error.message}`);
     }
 }
@@ -359,7 +364,7 @@ async function mergeDiscordChunksInfo(context, uploadId, completedChunks, metada
         const chunksData = JSON.stringify(chunks);
 
         // 写入数据库
-        await db.put(finalFileId, chunksData, { metadata });
+        await saveUploadRecord(db, finalFileId, metadata, chunksData);
 
         // 异步结束上传
         waitUntil(endUpload(context, finalFileId, metadata));
@@ -376,6 +381,7 @@ async function mergeDiscordChunksInfo(context, uploadId, completedChunks, metada
         return [{ 'src': updatedReturnLink }];
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) throw error;
         throw new Error(`Discord merge failed: ${error.message}`);
     }
 }

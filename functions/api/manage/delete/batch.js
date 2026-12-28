@@ -1,3 +1,4 @@
+import { FileDatabaseError } from '../../../utils/database/errors.js';
 import { deleteBatch } from './[[path]].js';
 
 const corsHeaders = {
@@ -16,6 +17,9 @@ export async function onRequest(context) {
         const payload = await context.request.json();
         return jsonResponse(await deleteBatch(context, payload));
     } catch (error) {
+        if (error instanceof FileDatabaseError) {
+            return jsonResponse({ success: false, code: error.code, error: error.message }, 503);
+        }
         return jsonResponse({ success: false, error: error.message }, 400);
     }
 }

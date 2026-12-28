@@ -113,6 +113,15 @@ export class D1Database {
         ).run();
     }
 
+    // 审核期间文件可能被替换或编辑。只写回当前上传的审核结果，避免重建整行及其他索引。
+    async updateUploadLabel(fileId, metadata, label) {
+        const result = await this.#db.prepare(`
+            UPDATE files SET label = ?, metadata = json_set(metadata, '$.Label', ?)
+            WHERE id = ? AND timestamp = ? AND label = ?
+        `).bind(label, label, fileId, metadata.TimeStamp, metadata.Label).run();
+        return result.meta.changes > 0;
+    }
+
     async getFile(fileId) {
         const row = await this.#db.prepare('SELECT value, metadata FROM files WHERE id = ?').bind(fileId).first();
         return row ? { value: row.value, metadata: JSON.parse(row.metadata || '{}') } : null;

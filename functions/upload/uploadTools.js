@@ -3,6 +3,7 @@ import { fetchSecurityConfig } from "../utils/sysConfig";
 import { purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../utils/purgeCache";
 import { addFileToIndex } from "../utils/indexManager.js";
 import { getDatabase } from '../utils/databaseAdapter.js';
+import { fileDatabaseOperation } from '../utils/database/errors.js';
 import { resolveFileExt } from '../utils/mimeTypes.js';
 import { isUploadFormatAllowed } from '../utils/uploadFormat.js';
 import { analyzeUploadedImage } from '../utils/ai/uploadAnalysis.js';
@@ -23,6 +24,24 @@ export function createResponse(body, options = {}) {
             ...defaultHeaders,
             ...options.headers
         }
+    });
+}
+
+export function saveUploadRecord(db, fileId, metadata, value = '') {
+    return fileDatabaseOperation('DATABASE_WRITE', () => db.put(fileId, value, { metadata }));
+}
+
+export function uploadDatabaseError(error) {
+    const { operation, code } = error;
+    console.error('Upload database error:', operation, code, error.cause?.message);
+    const messages = {
+        DATABASE_READ: 'Failed to read upload settings or file records.',
+        DATABASE_WRITE: 'Could not confirm that the file record was saved.',
+        DATABASE_LABEL: 'File record saved, but the moderation result could not be saved.',
+        FILE_CHANGED: 'File changed during moderation.',
+    };
+    return createResponse(JSON.stringify({ error: messages[operation], code, operation, retryable: false }), {
+        status: 500, headers: { 'Content-Type': 'application/json' }
     });
 }
 

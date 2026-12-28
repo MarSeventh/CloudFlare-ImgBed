@@ -1,3 +1,4 @@
+import { FileDatabaseError, fileDatabaseOperation } from '../../utils/database/errors.js';
 /**
  * HuggingFace 大文件提交 API
  * 
@@ -8,7 +9,7 @@ import { HuggingFaceAPI } from '../../utils/storage/huggingfaceAPI.js';
 import { resolveFileType } from '../../utils/mimeTypes.js';
 import { fetchPageConfig, fetchSecurityConfig, fetchUploadConfig } from '../../utils/sysConfig.js';
 import { getDatabase } from '../../utils/databaseAdapter.js';
-import { moderateContent, endUpload, getUploadIp, getUploadIpMetadata, isBlockedUploadIp, sanitizeUploadFolder, createResponse, checkUploadFormat } from '../uploadTools.js';
+import { saveUploadRecord, uploadDatabaseError, moderateContent, endUpload, getUploadIp, getUploadIpMetadata, isBlockedUploadIp, sanitizeUploadFolder, createResponse, checkUploadFormat } from '../uploadTools.js';
 import { userAuthCheck, UnauthorizedResponse } from '../../utils/auth/userAuth.js';
 import { resolveUploadExpiry } from '../../utils/fileExpiryService.js';
 
@@ -55,7 +56,7 @@ export async function onRequestPost(context) {
         }
 
         // 获取 HuggingFace 配置
-        const uploadConfig = await fetchUploadConfig(env);
+        const uploadConfig = await fileDatabaseOperation('DATABASE_READ', () => fetchUploadConfig(env, null, { throwOnError: true }));
         const formatError = checkUploadFormat(fileName || fullId, uploadConfig);
         if (formatError) return formatError;
         // LFS 请求只允许绑定 Dataset，避免同组的存储桶被当作同名数据集。
@@ -146,7 +147,7 @@ export async function onRequestPost(context) {
 
         // 写入数据库
         const db = getDatabase(env);
-        await db.put(fullId, "", { metadata });
+        await saveUploadRecord(db, fullId, metadata);
 
         // 结束上传（更新索引等）
         const uploadContext = {
@@ -184,6 +185,7 @@ export async function onRequestPost(context) {
         });
 
     } catch (error) {
+        if (error instanceof FileDatabaseError) return uploadDatabaseError(error);
         console.error('commitUpload error:', error.message);
         return createResponse(JSON.stringify({ error: error.message }), {
             status: 500,
