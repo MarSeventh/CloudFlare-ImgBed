@@ -310,7 +310,7 @@ async function deleteDiscordFile(env, img, options) {
     }
 
     try {
-        const discordAPI = new DiscordAPI(botToken);
+        const discordAPI = new DiscordAPI(botToken, discordCredentials.proxyUrl);
         // Delete one by one; any failure keeps the record. Messages already deleted count as success on retry (Unknown Message)
         for (const [index, messageId] of messageIds.entries()) {
             // Each message after the first uses one reservation; deleteMessage takes rate-limit retries from the allowance

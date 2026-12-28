@@ -516,9 +516,7 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
     const metadata = imgRecord.metadata;
     const db = getDatabase(env);
     const discordCredentials = await resolveDiscordCredentials(db, env, metadata);
-    const botToken = discordCredentials.botToken;
-    const channelId = discordCredentials.channelId;
-    const proxyUrl = discordCredentials.proxyUrl;
+    const discordAPI = new DiscordAPI(discordCredentials.botToken, discordCredentials.proxyUrl);
 
     // 从KV的value中读取分片信息
     let chunks = [];
@@ -616,7 +614,7 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
                         }
 
                         // 获取分片数据（每次通过 API 获取新的附件 URL）
-                        const chunkData = await fetchDiscordChunkWithRetry(botToken, channelId, chunk, proxyUrl, 3);
+                        const chunkData = await fetchDiscordChunkWithRetry(discordAPI, discordCredentials.channelId, chunk);
                         if (!chunkData) {
                             throw new Error(`Failed to fetch Discord chunk ${chunk.index} after retries`);
                         }
@@ -666,23 +664,10 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
 }
 
 // 带重试机制的Discord分片获取函数（每次通过 API 获取新的附件 URL）
-async function fetchDiscordChunkWithRetry(botToken, channelId, chunk, proxyUrl, maxRetries = 3) {
+async function fetchDiscordChunkWithRetry(discordAPI, channelId, chunk, maxRetries = 3) {
     for (let attempt = 0; attempt < maxRetries; attempt++) {
         try {
-            // 通过 Discord API 获取新的附件 URL（因为 URL 会在约24小时后过期）
-            const discordAPI = new DiscordAPI(botToken);
-            let fileUrl = await discordAPI.getFileURL(channelId, chunk.messageId);
-
-            if (!fileUrl) {
-                throw new Error('Failed to get attachment URL from Discord API');
-            }
-
-            // 如果配置了代理 URL，替换 Discord CDN 域名
-            if (proxyUrl) {
-                fileUrl = fileUrl.replace('https://cdn.discordapp.com', `https://${proxyUrl}`);
-            }
-
-            const response = await fetch(fileUrl);
+            const response = await discordAPI.getFileContent(channelId, chunk.messageId);
 
             if (!response.ok) {
                 throw new Error(`HTTP ${response.status}: ${response.statusText}`);
@@ -869,17 +854,12 @@ async function handleDiscordFile(context, metadata, encodedFileName, fileType) {
         // 每次读取都通过 API 获取新的附件 URL（因为 Discord 附件 URL 会在约24小时后过期）
         let fileUrl = null;
         if (discordCredentials.messageId && discordCredentials.channelId && discordCredentials.botToken) {
-            const discordAPI = new DiscordAPI(discordCredentials.botToken);
+            const discordAPI = new DiscordAPI(discordCredentials.botToken, discordCredentials.proxyUrl);
             fileUrl = await discordAPI.getFileURL(discordCredentials.channelId, discordCredentials.messageId);
         }
 
         if (!fileUrl) {
             return new Response('Error: Discord file URL not found', { status: 500 });
-        }
-
-        // 如果配置了代理 URL，替换 Discord CDN 域名
-        if (discordCredentials.proxyUrl) {
-            fileUrl = fileUrl.replace('https://cdn.discordapp.com', `https://${discordCredentials.proxyUrl}`);
         }
 
         // 处理 HEAD 请求

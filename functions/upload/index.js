@@ -529,7 +529,7 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
         return createResponse(`Error: File size exceeds Discord limit (${limitMB}MB), please use another channel`, { status: 413 });
     }
 
-    const discordAPI = new DiscordAPI(discordChannel.botToken);
+    const discordAPI = new DiscordAPI(discordChannel.botToken, discordChannel.proxyUrl);
 
     try {
         // 上传文件到 Discord
@@ -549,12 +549,7 @@ async function uploadFileToDiscord(context, fullId, metadata, returnLink) {
         // 注意：不存储 DiscordAttachmentUrl，因为 Discord 附件 URL 会在约24小时后过期
         // 读取时会通过 API 获取新的 URL
 
-        // 图像审查（使用 Discord CDN URL 或代理 URL）
-        let moderateUrl = fileInfo.url;
-        if (discordChannel.proxyUrl) {
-            moderateUrl = fileInfo.url.replace('https://cdn.discordapp.com', `https://${discordChannel.proxyUrl}`);
-        }
-        metadata.Label = await moderateContent(env, moderateUrl);
+        metadata.Label = await moderateContent(env, fileInfo.url);
 
         return finishUpload(context, fullId, metadata, returnLink);
     } catch (error) {

@@ -241,7 +241,7 @@ async function uploadChunkToStorage(context, chunkData, chunkMetadata, maxRetrie
         } else if (uploadChannel === 'telegram') {
             uploadResult = await uploadSingleChunkToTelegram(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
         } else if (uploadChannel === 'discord') {
-            uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType);
+            uploadResult = await uploadSingleChunkToDiscord(context, chunkData, chunkIndex, uploadId, originalFileName);
         }
         if (uploadResult?.success) return uploadResult;
         if (retry === maxRetries - 1) throw new Error(uploadResult?.error || 'Chunk upload failed');
@@ -432,7 +432,7 @@ async function uploadSingleChunkToTelegram(context, chunkData, chunkIndex, total
 }
 
 // 上传单个分块到Discord
-async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalChunks, uploadId, originalFileName, originalFileType) {
+async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, uploadId, originalFileName) {
     const { uploadConfig, specifiedChannelName } = context;
 
     try {
@@ -448,29 +448,17 @@ async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalC
             discordChannel = selectConsistentChannel(discordChannels, uploadId, discordSettings.loadBalance?.enabled);
         }
 
-        console.log(`Uploading Discord chunk ${chunkIndex} for uploadId: ${uploadId}, selected channel: ${discordChannel.name || 'default'}`);
-
         if (!discordChannel) {
             return { success: false, error: 'No Discord channel provided' };
         }
-
-        const botToken = discordChannel.botToken;
-        const channelId = discordChannel.channelId;
+        console.log(`Uploading Discord chunk ${chunkIndex} for uploadId: ${uploadId}, selected channel: ${discordChannel.name || 'default'}`);
 
         // 创建分块文件名
         const chunkFileName = `${originalFileName}.part${chunkIndex.toString().padStart(3, '0')}`;
         const chunkBlob = new Blob([chunkData], { type: 'application/octet-stream' });
 
         // 上传分块到Discord（带重试）
-        const chunkInfo = await uploadChunkToDiscordWithRetry(
-            botToken,
-            channelId,
-            chunkBlob,
-            chunkFileName,
-            chunkIndex,
-            totalChunks,
-            2 // maxRetries
-        );
+        const chunkInfo = await uploadChunkToDiscordWithRetry(discordChannel, chunkBlob, chunkFileName, chunkIndex);
 
         if (!chunkInfo) {
             return { success: false, error: 'Failed to upload chunk to Discord' };
@@ -496,12 +484,11 @@ async function uploadSingleChunkToDiscord(context, chunkData, chunkIndex, totalC
 }
 
 // 将每个分块上传至Discord，支持失败重试和 rate limit 处理
-async function uploadChunkToDiscordWithRetry(botToken, channelId, chunkBlob, chunkFileName, chunkIndex, totalChunks, maxRetries = 2) {
+async function uploadChunkToDiscordWithRetry(channel, chunkBlob, chunkFileName, chunkIndex, maxRetries = 2) {
+    const discordAPI = new DiscordAPI(channel.botToken, channel.proxyUrl);
     for (let attempt = 0; attempt < maxRetries; attempt++) {
         try {
-            const discordAPI = new DiscordAPI(botToken);
-
-            const response = await discordAPI.sendFile(chunkBlob, channelId, chunkFileName);
+            const response = await discordAPI.sendFile(chunkBlob, channel.channelId, chunkFileName);
 
             if (!response || !response.id) {
                 throw new Error('Invalid Discord response');

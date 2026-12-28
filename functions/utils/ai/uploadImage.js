@@ -140,7 +140,9 @@ export async function readUploadImage(context, fileId, record, signal) {
             await consumeResponse(new WebDAVAPI(credentials).getFile(credentials.filePath, { signal }));
         } else {
             const telegram = metadata.Channel !== 'Discord';
-            const api = telegram ? new TelegramAPI(credentials.botToken, credentials.proxyUrl) : new DiscordAPI(credentials.botToken);
+            const api = telegram
+                ? new TelegramAPI(credentials.botToken, credentials.proxyUrl)
+                : new DiscordAPI(credentials.botToken, credentials.proxyUrl);
             const readPart = async part => {
                 signal.throwIfAborted();
                 if (telegram) {
@@ -150,10 +152,7 @@ export async function readUploadImage(context, fileId, record, signal) {
                 if (!part.messageId) throw new Error('IMAGE_NOT_FOUND');
                 const url = await waitForImageOperation(api.getFileURL(credentials.channelId, part.messageId, { signal, maxRetries: 0 }), signal);
                 if (!url) throw new Error('IMAGE_NOT_FOUND');
-                const target = new URL(url);
-                if (target.protocol !== 'https:' || !['cdn.discordapp.com', 'media.discordapp.net'].includes(target.hostname)) throw new Error('INVALID_ATTACHMENT_URL');
-                const downloadUrl = credentials.proxyUrl ? url.replace('https://cdn.discordapp.com', `https://${credentials.proxyUrl}`) : url;
-                return consumeResponse(fetch(downloadUrl, { signal }));
+                return consumeResponse(fetch(url, { signal }));
             };
             if (metadata.IsChunked) {
                 const parts = JSON.parse(record.value);

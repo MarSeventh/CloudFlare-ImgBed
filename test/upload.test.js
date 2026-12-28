@@ -361,6 +361,42 @@ describe('upload', () => {
         }
     });
 
+    it('routes Discord API calls and signed attachments through the same proxy without sending the token to attachments', async () => {
+        const channel = { name: 'photos', channelId: '42', botToken: 'token', proxyUrl: 'proxy.test' };
+        const path = '/attachments/42/2/image.png?ex=123&hm=a%2Bb';
+        const requests = [];
+        const { DiscordAPI } = await loadFunction('functions/utils/storage/discordAPI.js', {}, {
+            async fetch(url, init) {
+                const request = new Request(url, init);
+                requests.push([request.method, url, request.headers.get('Authorization')]);
+                if (request.method === 'DELETE') return new Response(null, { status: 204 });
+                if (url.endsWith(path)) return new Response(png());
+                return Response.json({ id: '1', attachments: [{ url: 'https://cdn.discordapp.com' + path }] });
+            }
+        });
+        const route = await loadFunction('functions/upload/index.js', {
+            ...mocks, DiscordAPI,
+            fetchUploadConfig: async () => ({ discord: { channels: [channel] } }),
+            moderateContent: async (env, url) => { storage.url = url; return 'None'; }
+        });
+        const form = new FormData();
+        form.append('file', new File([png()], 'image.png', { type: 'image/png' }));
+        const response = await route.onRequest(context('https://test/upload?uploadChannel=discord&autoRetry=false', form));
+        assert.equal(response.status, 200);
+        assert.equal(storage.url, 'https://proxy.test' + path);
+        const api = new DiscordAPI(channel.botToken, channel.proxyUrl);
+        await api.getFileContent('42', '1');
+        assert.equal(await api.deleteMessage('42', '1'), true);
+        const messages = 'https://proxy.test/api/v10/channels/42/messages';
+        assert.deepEqual(requests, [
+            ['POST', messages, 'Bot token'],
+            ['GET', messages + '/1', 'Bot token'],
+            ['GET', 'https://proxy.test' + path, null],
+            ['DELETE', messages + '/1', 'Bot token'],
+        ]);
+        assert.throws(() => api.attachmentURL('https://unexpected.test/file'), /INVALID_ATTACHMENT_URL/);
+    });
+
     it('retains Telegram special-format routing and serverCompress=false', async () => {
         const route = await loadFunction('functions/upload/index.js', mocks);
         for (const [name, type, query, method] of [
