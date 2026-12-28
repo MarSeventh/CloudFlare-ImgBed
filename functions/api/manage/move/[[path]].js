@@ -1,15 +1,8 @@
-import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
-import { DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
-import { copyS3Object, createS3Client } from '../../../utils/storage/s3Client.js';
-import { WebDAVAPI } from '../../../utils/storage/webdavAPI.js';
-import { resolveS3Credentials, resolveWebDAVCredentials } from '../../../utils/metadata/channelCredentials.js';
-import { cleanPersistedMetadata } from '../../../utils/metadata/metadataSecurity.js';
+import { createMoveBatch, moveFile } from '../../../utils/fileMove.js';
 import { purgeFileBatch } from '../../../utils/purgeCache.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
-import { batchMoveFilesInIndex } from '../../../utils/indexManager.js';
 import { mapConcurrent, resolveBatch, runBatch } from '../../../utils/fileBatch.js';
 import { isFileId } from '../../../utils/fileId.js';
-import { isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
 import { sanitizeUploadFolder } from '../../../upload/uploadTools.js';
 
 export async function onRequest(context) {
@@ -56,12 +49,8 @@ async function movePage(context, payload, budget = { remaining: 45 }) {
     }
 
     // 扁平多选可能包含来自不同目录的同名文件，按选择顺序保留第一个目标。
-    // 为每个文件预留目标检查、复制和删除，WebDAV 建目录使用剩余额度。
-    if (env.SERVER_RUNTIME === 'node') budget.remaining = Infinity;
-    budget.remaining -= 3 * fileIds.length;
-    const batch = { db, env, budget, directories: new Map() };
+    const batch = createMoveBatch(db, env, budget, fileIds.length);
     const targets = new Set();
-    const operations = [];
     const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
         const relative = folder ? fileId.slice(folder.length + 1) : fileId.split('/').pop();
         const newFileId = destination + relative;
@@ -73,7 +62,6 @@ async function movePage(context, payload, budget = { remaining: 45 }) {
         try {
             const result = await moveFile(batch, fileId, newFileId);
             if (result.error) return { ...item, error: result.error, retryable: result.retryable };
-            operations.push({ originalFileId: fileId, newFileId, metadata: result.metadata });
             return { ...item, success: true, cleanupPending: result.cleanupPending };
         } catch (error) {
             console.error('Move file failed:', error);
@@ -81,112 +69,19 @@ async function movePage(context, payload, budget = { remaining: 45 }) {
         }
     });
 
-    let indexPending = details.some(item => item.error === 'VERIFY_MOVE');
-    if (operations.length) {
-        const index = await batchMoveFilesInIndex(context, operations);
-        indexPending ||= !index.success;
-        const sources = operations.map(item => item.originalFileId);
-        const directories = operations.flatMap(item => [item.originalFileId, item.newFileId])
+    const processed = details.filter(item => item.success).map(({ fileId, newFileId }) => ({ fileId, newFileId }));
+    const indexPending = !await batch.moves.flush() || details.some(item => item.error === 'VERIFY_MOVE');
+    if (processed.length) {
+        const sources = processed.map(item => item.fileId);
+        const directories = processed.flatMap(item => [item.fileId, item.newFileId])
             .map(id => id.split('/').slice(0, -1).join('/'));
         context.waitUntil(purgeFileBatch(env, new URL(request.url).origin, sources, directories));
     }
 
-    const processed = details.filter(item => item.success).map(({ fileId, newFileId }) => ({ fileId, newFileId }));
     const failed = details.filter(item => !item.success).map(item => item.fileId);
     const cleanupPending = details.some(item => item.cleanupPending);
     return {
         success: !failed.length && !indexPending && !cleanupPending && !hasMore,
         processed, failed, details, indexPending, cleanupPending, nextCursor, hasMore,
     };
-}
-
-async function moveFile(batch, fileId, newFileId) {
-    const { db } = batch;
-    const source = await db.getWithMetadata(fileId);
-    if (isMissingRecord(source)) return { error: 'MISSING' };
-    const channel = source.metadata?.Channel;
-    if (!channel || channel === 'Telegram') return { error: 'UNSUPPORTED' };
-    if (!isMissingRecord(await db.getWithMetadata(newFileId))) return { error: 'CONFLICT' };
-
-    const metadata = cleanPersistedMetadata(source.metadata);
-    metadata.Directory = newFileId.slice(0, newFileId.lastIndexOf('/') + 1);
-    const storage = await prepareStorageMove(batch, fileId, newFileId, source.metadata, metadata);
-    if (storage.error) return storage;
-
-    // 先保存目标记录。写入失败时撤销本次复制，保留原文件。
-    try {
-        const confirmed = await db.moveFile(fileId, newFileId, source.value, metadata);
-        if (!confirmed) return { error: 'VERIFY_MOVE' };
-    } catch (error) {
-        await storage.rollback?.();
-        throw error;
-    }
-
-    let cleanupPending = false;
-    try {
-        await storage.removeSource?.();
-    } catch (error) {
-        console.warn('Failed to remove old storage object:', error);
-        cleanupPending = true;
-    }
-    return { metadata, cleanupPending };
-}
-
-async function prepareStorageMove(batch, fileId, newFileId, original, metadata) {
-    const { db, env } = batch;
-    if (original.Channel === 'CloudflareR2') {
-        const bucket = env.img_r2;
-        if (bucket.copyIfAbsent) {
-            if (!await bucket.copyIfAbsent(fileId, newFileId)) return { error: 'CONFLICT' };
-        } else {
-            const object = await bucket.get(fileId);
-            if (!object) return { error: 'MISSING' };
-            const copied = await bucket.put(newFileId, object.body, {
-                onlyIf: { etagDoesNotMatch: '*' },
-                httpMetadata: object.httpMetadata,
-                customMetadata: object.customMetadata,
-            });
-            if (copied === null) return { error: 'CONFLICT' };
-        }
-        return { rollback: () => bucket.delete(newFileId), removeSource: () => bucket.delete(fileId) };
-    }
-
-    if (usesS3Storage(original)) {
-        const credentials = await resolveS3Credentials(db, env, original, batch);
-        const { bucketName: Bucket, key } = credentials;
-        if (!Bucket || !key) return { error: 'MISSING' };
-        if (key === newFileId) return {};
-        const client = createS3Client(credentials, { maxAttempts: 1 });
-        try {
-            await client.send(new HeadObjectCommand({ Bucket, Key: newFileId }));
-            return { error: 'CONFLICT' };
-        } catch (error) {
-            if (error.$metadata?.httpStatusCode !== 404) throw error;
-        }
-        await copyS3Object(client, Bucket, key, newFileId);
-        metadata.S3FileKey = newFileId;
-        return {
-            rollback: () => client.send(new DeleteObjectCommand({ Bucket, Key: newFileId })),
-            removeSource: () => client.send(new DeleteObjectCommand({ Bucket, Key: key })),
-        };
-    }
-
-    if (original.Channel === 'WebDAV') {
-        const oldPath = original.WebDAVFilePath;
-        if (!oldPath) return { error: 'MISSING' };
-        if (oldPath === newFileId) return {};
-        const config = await resolveWebDAVCredentials(db, env, original, batch);
-        if (!config.baseUrl) return { error: 'MISSING' };
-        const api = new WebDAVAPI(config);
-        try {
-            await api.moveFile(oldPath, newFileId, false, batch);
-        } catch (error) {
-            if (error.code === 'BATCH_LIMIT') return { error: 'BATCH_LIMIT', retryable: true };
-            if (error.status === 412) return { error: 'CONFLICT' };
-            throw error;
-        }
-        metadata.WebDAVFilePath = newFileId;
-        return { rollback: () => api.moveFile(newFileId, oldPath, false, batch) };
-    }
-    return {};
 }

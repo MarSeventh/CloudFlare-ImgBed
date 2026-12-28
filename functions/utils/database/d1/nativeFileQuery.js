@@ -1,4 +1,5 @@
 import { createFileFilter, queryIndexFiles, FILE_PROJECTIONS } from '../queryIndexFiles.js';
+import { getDirectoryRows, hasFileSummaries, LEGACY_FILE_WHERE } from './fileSummaries.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME, FILE_LABEL, FILE_LIST_TYPE
 } from './nativeFileFields.js';
@@ -131,6 +132,40 @@ export async function summarize(db, query, prefix, withDirectoryCounts) {
         )
         GROUP BY child ORDER BY max(uploaded) DESC, min(id)
     `).bind(...query.params, prefix, prefix).all();
+    return parseSummary(results, prefix, withDirectoryCounts);
+}
+
+// SQLite 的 UTF-8 BINARY 排序按码点比较。直接比较 JS 字符串会把部分 emoji 排在全角字符之前。
+function comparePaths(left, right) {
+    const length = Math.min(left.length, right.length);
+    for (let i = 0; i < length; i++) {
+        const difference = left.codePointAt(i) - right.codePointAt(i);
+        if (difference) return difference;
+    }
+    return left.length - right.length;
+}
+
+// 无筛选时只合并目录行，子目录按最近上传时间展示，保持与实时查询相同的序列。
+function summarizeDirectories(rows, prefix, withDirectoryCounts) {
+    const groups = new Map();
+    for (const row of rows) {
+        const end = row.directory.indexOf('/', prefix.length);
+        const child = row.directory === prefix ? '' : end < 0 ? null : row.directory.slice(prefix.length, end);
+        const group = groups.get(child) || { child, count: 0, latest: 0 };
+        group.count += row.count;
+        group.latest = Math.max(group.latest, row.latest);
+        if (row.legacy) group.legacy = true;
+        groups.set(child, group);
+    }
+    const sorted = [...groups.values()].sort((a, b) => {
+        if (a.latest !== b.latest) return b.latest - a.latest;
+        // 相同时间按文件路径比较，斜杠会影响 a-b/ 与 a/ 的相对顺序。
+        return comparePaths(a.child + '/', b.child + '/');
+    });
+    return parseSummary(sorted, prefix, withDirectoryCounts);
+}
+
+function parseSummary(results, prefix, withDirectoryCounts) {
     let totalCount = 0;
     let directFileCount = 0;
     let legacy = false;
@@ -180,23 +215,33 @@ function parseFile(row, fields) {
     return { id: row.id, metadata };
 }
 
-export async function fetchFiles(db, query, timestamp, offset, count, projection) {
+export async function fetchFiles(db, query, timestamp, offset, count, projection, from) {
     const fields = FILE_PROJECTIONS.get(projection);
     const pageSize = fields ? PROJECTION_PAGE_SIZE : PAGE_SIZE;
     const files = [];
-    let cursor;
+    const indexedLegacy = query.legacy && await hasFileSummaries(db);
+    let cursor = from;
+    if (cursor) offset = 0;
     while (files.length < count) {
         const limit = Math.min(pageSize, count - files.length);
-        const clauses = [...query.clauses];
-        const params = [...query.params];
-        // 不限定数量的 API 按时间和文件 ID 续取，避免多个同毫秒上传的文件跳页。
-        if (cursor) {
-            clauses.push(`${timestamp} <= ? AND (${timestamp} < ? OR id > ?)`);
-            params.push(cursor.uploaded, cursor.uploaded, cursor.id);
+        const params = [];
+        function select(source, time) {
+            const clauses = [...source.clauses];
+            params.push(...source.params);
+            // 客户端游标包含上一页末行用于校验。内部续取时跳过已返回的行。
+            if (cursor) {
+                clauses.push(`${time} <= ? AND (${time} < ? OR id ${cursor === from ? '>=' : '>'} ?)`);
+                params.push(cursor.uploaded, cursor.uploaded, cursor.id);
+            }
+            const index = indexedLegacy && source === query.legacy ? 'INDEXED BY idx_files_legacy' : '';
+            return `SELECT id, ${metadataColumn(fields)} AS metadata, ${time} AS uploaded FROM files ${index}
+                WHERE ${clauses.join(' AND ')}`;
         }
+        // 两个分支互斥，SQLite 可按时间归并，只有旧记录需要计算 JSON 时间并排序。
+        let sql = select(query, timestamp);
+        if (query.legacy) sql += ' UNION ALL ' + select(query.legacy, FILE_TIMESTAMP);
         const { results } = await db.prepare(`
-            SELECT id, ${metadataColumn(fields)} AS metadata, ${timestamp} AS uploaded FROM files
-            WHERE ${clauses.join(' AND ')}
+            ${sql}
             ORDER BY uploaded DESC, id LIMIT ? OFFSET ?
         `).bind(...params, limit, offset).all();
         for (const row of results) files.push(parseFile(row, fields));
@@ -245,6 +290,7 @@ export async function queryUnicode(db, options, prefix, publicQuery) {
         totalCount, files: candidates.slice(options.start, options.start + options.count)
     } : queryIndexFiles(candidates, {
         directory: options.directory, includeSubdirFiles: options.includeSubdirFiles, withDirectoryCounts: options.withDirectoryCounts,
+        filesOnly: options.filesOnly,
         start: options.start, count: options.count
     });
     const projection = FILE_PROJECTIONS.get(options.projection);
@@ -266,6 +312,23 @@ export function needsUnicodeMatching(text) {
     return nonAscii.toLowerCase() !== nonAscii.toUpperCase();
 }
 
+export function pageQuery(base, tree, prefix, recursive, legacy) {
+    const query = { clauses: [...base.clauses], params: [...base.params] };
+    if (!recursive) {
+        directFiles(query, prefix, false);
+    } else if (prefix) {
+        query.clauses.push('directory >= ? AND directory < ?');
+        query.params.push(prefix, prefix.slice(0, -1) + '0');
+    }
+    if (legacy) {
+        // 根目录的 directory 为 NULL，直接取反会把这类正常文件一起排除。
+        query.clauses.push(`(${LEGACY_FILE_WHERE}) IS NOT TRUE`);
+        const old = { clauses: [...tree.clauses, `(${LEGACY_FILE_WHERE})`], params: [...tree.params] };
+        query.legacy = recursive ? old : directFiles(old, prefix, true);
+    }
+    return query;
+}
+
 export async function readNativeFiles(db, options = {}) {
     const { directory = '', start = 0, count = 50, includeSubdirFiles = false } = options;
     const prefix = !directory || directory.endsWith('/') ? directory : directory + '/';
@@ -274,18 +337,32 @@ export async function readNativeFiles(db, options = {}) {
     const base = filters(options);
     const tree = subtree(base, directory, prefix);
     const indexLastUpdated = Date.now();
+    if (options.filesOnly) {
+        // 续页跳过目录统计，直接读取旧记录的部分索引，省去一次探测。
+        const query = pageQuery(base, tree, prefix, includeSubdirFiles, true);
+        const files = await fetchFiles(db, query, 'timestamp', Math.max(0, start), count, options.projection, options.from);
+        return { success: true, files, returnedCount: files.length, indexLastUpdated, isIndexedResponse: true };
+    }
+    const rows = base.clauses.length === 1
+        ? await getDirectoryRows(db, prefix, { includeLatest: !options.countOnly }) : null;
     if (options.countOnly) {
+        if (rows) {
+            const totalCount = rows.reduce((sum, row) => sum + row.count, 0);
+            return { success: true, totalCount, indexLastUpdated };
+        }
         const row = await db.prepare(`SELECT count(*) AS total FROM files WHERE ${tree.clauses.join(' AND ')}`)
             .bind(...tree.params).first();
         return { success: true, totalCount: row.total, indexLastUpdated };
     }
 
-    const { totalCount, directFileCount, directories, directoryCounts, legacy } = await summarize(db, tree, prefix, options.withDirectoryCounts);
-    const query = includeSubdirFiles ? tree : directFiles(legacy ? tree : base, prefix, legacy);
+    const { totalCount, directFileCount, directories, directoryCounts, legacy } = rows
+        ? summarizeDirectories(rows, prefix, options.withDirectoryCounts)
+        : await summarize(db, tree, prefix, options.withDirectoryCounts);
+    const query = pageQuery(base, tree, prefix, includeSubdirFiles, legacy);
     const available = includeSubdirFiles ? totalCount : directFileCount;
     const offset = count === -1 ? 0 : Math.max(0, start);
     const limit = count === -1 ? available : Math.min(available - offset, Math.max(1, count));
-    const files = await fetchFiles(db, query, legacy ? FILE_TIMESTAMP : 'timestamp', offset, limit, options.projection);
+    const files = await fetchFiles(db, query, 'timestamp', offset, limit, options.projection);
     return {
         success: true, files, directories, directoryCounts, totalCount, directFileCount, directFolderCount: directories.length,
         returnedCount: files.length, indexLastUpdated, isIndexedResponse: true
@@ -293,6 +370,21 @@ export async function readNativeFiles(db, options = {}) {
 }
 
 export async function listNativeUploadIPs(db, start, count) {
+    if (await hasFileSummaries(db)) {
+        // 一元 + 去掉右侧列的 TEXT 亲和性，才能按表达式索引定位每个 IP 的最新文件。
+        const { results } = await db.prepare(`
+            SELECT i.ip, i.count, coalesce(nullif(coalesce(upload_address,
+                   json_extract(metadata, '$.UploadAddress')), ''), '未知') AS address
+            FROM file_ips i JOIN files ON files.id = (
+                SELECT id FROM files WHERE ${FILE_WHERE}
+                  AND coalesce(upload_ip, json_extract(metadata, '$.UploadIP')) <> ''
+                  AND coalesce(upload_ip, json_extract(metadata, '$.UploadIP')) = +i.ip
+                ORDER BY ${FILE_TIMESTAMP} DESC, id LIMIT 1
+            )
+            ORDER BY i.count DESC, ${FILE_TIMESTAMP} DESC, files.id LIMIT ? OFFSET ?
+        `).bind(count, start).all();
+        return results;
+    }
     // 同一 IP 的地址采用最近一次上传的记录，上传数量相同时优先展示近期活跃的 IP。
     const { results } = await db.prepare(`
         WITH uploads AS MATERIALIZED (
@@ -313,6 +405,14 @@ export async function listNativeUploadIPs(db, start, count) {
 }
 
 export async function listNativeFilesByIP(db, ip, start, count) {
+    if (ip && await hasFileSummaries(db)) {
+        const row = await db.prepare('SELECT count FROM file_ips WHERE ip = ?').bind(ip).first();
+        const total = row?.count ?? 0;
+        const field = "coalesce(upload_ip, json_extract(metadata, '$.UploadIP'))";
+        const query = { clauses: [FILE_WHERE, `${field} <> '' AND ${field} = ?`], params: [ip] };
+        const files = await fetchFiles(db, query, FILE_TIMESTAMP, start, Math.min(count, total - start));
+        return { files, total };
+    }
     // 单独查询旧记录，让正常数据可以使用 upload_ip 索引。
     const query = {
         clauses: [FILE_WHERE, "(upload_ip = ? OR (upload_ip IS NULL AND json_extract(metadata, '$.UploadIP') = ?))"],

@@ -679,7 +679,7 @@ describe('file expiry', () => {
     describe('management', () => {
         async function metadataRoute(usingKV = false) {
             const fixture = await managementFixture();
-            const db = usingKV ? createDatabaseAdapter({ img_url: fixture.db }) : fixture.db;
+            const db = createDatabaseAdapter({ img_url: fixture.db });
             if (usingKV) {
                 const seed = fixture.seed;
                 fixture.seed = async files => {
@@ -833,7 +833,6 @@ describe('file expiry', () => {
                 ...helpers,
                 getDatabase: env => { seen.push(env.SERVER_RUNTIME); return { expiry: { requestsPerFile: 3, list: async () => [] } }; },
                 fetchUploadConfig: async () => ({ fileExpiry: enabledConfig() }),
-                batchRemoveFilesFromIndex: async () => ({ success: true }),
                 deleteStoredFile: async () => {},
                 ...overrides,
             });
@@ -848,6 +847,7 @@ describe('file expiry', () => {
                 const { onRequest: rootMiddleware } = await import('../functions/_middleware.js');
                 const tasks = [];
                 const context = {
+                    request: new Request('https://test/api/manage/list'),
                     env: { SERVER_RUNTIME: 'node' }, data,
                     waitUntil: promise => tasks.push(promise),
                     next: async () => { service.maybeCleanupExpiredFiles(context); return new Response('ok'); },

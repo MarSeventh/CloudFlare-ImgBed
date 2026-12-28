@@ -147,7 +147,7 @@ export async function onRequestPost(context) {
 
         // 写入数据库
         const db = getDatabase(env);
-        await saveUploadRecord(db, fullId, metadata);
+        const changes = await saveUploadRecord(db, fullId, metadata);
 
         // 结束上传（更新索引等）
         const uploadContext = {
@@ -157,7 +157,7 @@ export async function onRequestPost(context) {
             url,
             request
         };
-        waitUntil(endUpload(uploadContext, fullId, metadata));
+        waitUntil(endUpload(uploadContext, fullId, metadata, changes));
 
         // 返回成功响应
         const returnLink = `/file/${fullId}`;

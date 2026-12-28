@@ -50,6 +50,7 @@ async function bundle(output, token, entries) {
         target: 'es2022',
         external: ['node:dns/promises'],
         bundle: true,
+        loader: { '.sql': 'text' },
         minify: true,
         inject: [join(here, 'cache.js')],
         // 定时请求凭据每次构建重新生成，站点配置由云函数在运行时读取。

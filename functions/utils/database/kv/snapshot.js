@@ -204,7 +204,7 @@ export function readDirectorySummary(meta) {
 
 // 只有目录筛选时，可从摘要直接确定页码。组合筛选仍要计数，但可跳过整块无关目录。
 export async function readPage(db, meta, options) {
-    const { count = 50, start = 0, countOnly, includeSubdirFiles } = options;
+    const { count = 50, start = 0, countOnly, includeSubdirFiles, filesOnly } = options;
     const indexLastUpdated = meta.lastUpdated;
     const query = createIndexQuery(options, { indexLastUpdated });
     const { prefix } = query;
@@ -219,23 +219,24 @@ export async function readPage(db, meta, options) {
     let remaining = count === -1 ? Infinity : Math.max(count, 1);
     let totalCount = 0;
     let directFileCount = 0;
-    let expected = 0;
     const summary = readDirectorySummary(meta);
     const useSummary = summary && !query.matches;
     for (const [i, key] of keys.entries()) {
+        if (filesOnly && remaining <= 0) break;
         const entries = summary?.[i];
         if (entries && prefix && !entries.some(([dir]) => dir.startsWith(prefix))) continue;
         if (useSummary) {
             let matches = 0;
             for (const [dir, size] of entries) {
                 if (!dir.startsWith(prefix)) continue;
+                if (includeSubdirFiles || dir === prefix) matches += size;
+                if (filesOnly) continue;
                 totalCount += size;
                 if (dir === prefix) directFileCount += size;
                 else {
                     const child = dir.slice(0, dir.indexOf('/', prefix.length));
                     directories.set(child, (directories.get(child) || 0) + size);
                 }
-                if (includeSubdirFiles || dir === prefix) matches += size;
             }
             if (countOnly || !matches || remaining <= 0) continue;
             if (matches <= offset && !selected.length) {
@@ -244,8 +245,7 @@ export async function readPage(db, meta, options) {
             }
             remaining -= matches - (selected.length === 0 ? offset : 0);
         }
-        selected.push(key);
-        if (entries) expected += entries.reduce((sum, [, size]) => sum + size, 0);
+        selected.push({ key, expected: entries?.reduce((sum, [, size]) => sum + size, 0) });
     }
 
     // 依次消费小批量分块，避免筛选一页文件时在内存中保留整套索引。
@@ -253,15 +253,17 @@ export async function readPage(db, meta, options) {
         ? createIndexQuery({ ...options, start: offset }, { indexLastUpdated }) : query;
     let scanned = 0;
     for (let i = 0; i < selected.length; i += 2) {
-        const chunks = await Promise.all(selected.slice(i, i + 2).map(key => readChunk(db, key)));
-        for (const chunk of chunks) {
+        const chunks = await Promise.all(selected.slice(i, i + 2).map(({ key }) => readChunk(db, key)));
+        for (const [j, chunk] of chunks.entries()) {
+            if (summary && chunk.length !== selected[i + j].expected) throw new Error('Incomplete index chunk');
             scanned += chunk.length;
-            page.append(chunk);
+            // 目录摘要可逐块校验长度；没有摘要的旧索引仍需校验完整记录数。
+            if (page.append(chunk) && summary) return page.result();
         }
     }
-    if (scanned !== (summary ? expected : meta.totalCount)) throw new Error('Incomplete index chunks');
+    if (!summary && scanned !== meta.totalCount) throw new Error('Incomplete index chunks');
     const result = page.result();
-    if (!useSummary) return result;
+    if (!useSummary || filesOnly) return result;
     if (countOnly) return { ...result, totalCount };
     return {
         ...result, totalCount, directFileCount, directories: [...directories.keys()], directFolderCount: directories.size,

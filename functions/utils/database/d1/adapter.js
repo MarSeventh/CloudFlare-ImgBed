@@ -15,8 +15,19 @@ function getPrefixUpperBound(prefix) {
     return null;
 }
 
+// 合法的旧 JSON 可能使用 1.0、Unicode 转义等写法，重新序列化后文本会改变。
+// 随记录保留读取时的原文作为条件写入依据，不参与对象展开或接口序列化。
+const rawMetadata = Symbol('rawMetadata');
+
 function decodeFile(row) {
-    return row ? { value: row.value, metadata: JSON.parse(row.metadata || '{}') } : null;
+    if (!row) return null;
+    const record = { value: row.value, metadata: JSON.parse(row.metadata || '{}') };
+    Object.defineProperty(record, rawMetadata, { value: row.metadata });
+    return record;
+}
+
+function originalMetadata(record) {
+    return record[rawMetadata] ?? JSON.stringify(record.metadata);
 }
 
 // Cloudflare D1 和 Node 的 SQLite 共用文件表和查询逻辑。
@@ -101,12 +112,19 @@ export class D1Database {
         const metadata = options?.metadata || {};
         // 保留旧表的两个凭据列，写入时始终清空。
         return this.#db.prepare(`
-            INSERT OR REPLACE INTO files (
+            INSERT INTO files (
                 id, value, metadata, file_name, file_type, file_size,
                 upload_ip, upload_address, list_type, timestamp,
                 label, directory, channel, channel_name,
                 tg_file_id, tg_chat_id, tg_bot_token, is_chunked
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                value = excluded.value, metadata = excluded.metadata, file_name = excluded.file_name,
+                file_type = excluded.file_type, file_size = excluded.file_size, upload_ip = excluded.upload_ip,
+                upload_address = excluded.upload_address, list_type = excluded.list_type, timestamp = excluded.timestamp,
+                label = excluded.label, directory = excluded.directory, channel = excluded.channel,
+                channel_name = excluded.channel_name, tg_file_id = excluded.tg_file_id,
+                tg_chat_id = NULL, tg_bot_token = NULL, is_chunked = excluded.is_chunked
         `).bind(
             fileId, value || '', JSON.stringify(metadata),
             metadata.FileName || null, metadata.FileType || null, metadata.FileSize || null,
@@ -115,6 +133,24 @@ export class D1Database {
             metadata.Channel || null, metadata.ChannelName || null, metadata.TgFileId || null,
             metadata.IsChunked ? 1 : 0
         ).run();
+    }
+
+    // 标签和描述编辑只改元数据及相应列。避免覆盖同名新文件，或重写未变化的索引列。
+    async updateFileMetadata(fileId, record, metadata) {
+        const fields = ['metadata = ?', 'tg_chat_id = NULL', 'tg_bot_token = NULL'];
+        const values = [JSON.stringify(metadata)];
+        const columns = { FileName: 'file_name', FileType: 'file_type', ListType: 'list_type' };
+        for (const [key, column] of Object.entries(columns)) {
+            if (record.metadata[key] !== metadata[key]) {
+                fields.push(column + ' = ?');
+                values.push(metadata[key] || null);
+            }
+        }
+        const result = await this.#db.prepare(`
+            UPDATE files SET ${fields.join(', ')}
+            WHERE id = ? AND value IS ? AND metadata = ?
+        `).bind(...values, fileId, record.value, originalMetadata(record)).run();
+        return result.meta.changes > 0;
     }
 
     // 审核期间文件可能被替换或编辑。只写回当前上传的审核结果，避免重建整行及其他索引。
@@ -152,19 +188,22 @@ export class D1Database {
         return this.#db.prepare('DELETE FROM files WHERE id = ?').bind(fileId).run();
     }
 
-    async deleteFileIfUnchanged(fileId, record) {
+    // SQL 可在同一条 DELETE 中校验版本，普通删除也不能删掉并发上传的新记录。
+    async removeFileRecord(fileId, record) {
         const result = await this.#db.prepare(
-            'DELETE FROM files WHERE id = ? AND value IS ? AND json(metadata) = json(?)'
-        ).bind(fileId, record.value, JSON.stringify(record.metadata)).run();
+            'DELETE FROM files WHERE id = ? AND value IS ? AND metadata = ?'
+        ).bind(fileId, record.value, originalMetadata(record)).run();
         return result.meta.changes > 0;
     }
 
-    // 一次更新路径和元数据，目标主键已存在时保留两边的记录。
-    async moveFile(fileId, newFileId, value, metadata) {
+    // 文件内容常存放在外部，单看 value 无法区分同路径覆盖。校验源版本与目标路径后原子改名。
+    async moveFile(fileId, newFileId, record, metadata) {
         const result = await this.#db.prepare(
-            'UPDATE OR IGNORE files SET id = ?, metadata = ?, directory = ?, tg_bot_token = NULL WHERE id = ? AND value IS ?'
-        ).bind(newFileId, JSON.stringify(metadata), metadata.Directory, fileId, value).run();
-        if (!result.meta.changes) throw new Error('Source or destination changed');
+            `UPDATE files SET id = ?, metadata = ?, directory = ?, file_name = ?, tg_chat_id = NULL, tg_bot_token = NULL
+             WHERE id = ? AND value IS ? AND metadata = ? AND NOT EXISTS (SELECT 1 FROM files WHERE id = ?)`
+        ).bind(newFileId, JSON.stringify(metadata), metadata.Directory || null, metadata.FileName || null,
+            fileId, record.value, originalMetadata(record), newFileId).run();
+        if (!result.meta.changes) throw Object.assign(new Error('Source or destination changed'), { code: 'FILE_CHANGED' });
         return true;
     }
 

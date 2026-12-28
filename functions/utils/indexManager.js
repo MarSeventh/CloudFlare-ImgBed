@@ -1,48 +1,5 @@
 import { getDatabase } from './databaseAdapter.js';
 
-// 文件表在写入时自动更新索引。仅维护独立快照的适配器需要记录变更。
-async function recordOperation(context, type, data, count) {
-    const result = { success: true };
-    if (count !== undefined) result.totalProcessed = count;
-    try {
-        const { index } = getDatabase(context.env);
-        if (index) result.operationId = await index.record(type, data);
-        return result;
-    } catch (error) {
-        console.error('Failed to record index operation:', error);
-        return { success: false, error: error.message, totalProcessed: 0 };
-    }
-}
-
-export function addFileToIndex(context, fileId, metadata) {
-    return recordOperation(context, 'add', { fileId, metadata });
-}
-
-export function batchAddFilesToIndex(context, files, { skipExisting = false } = {}) {
-    return recordOperation(context, 'batch_add', {
-        files: files.map(({ fileId, metadata }) => ({ fileId, metadata })),
-        options: { skipExisting }
-    }, files.length);
-}
-
-export function removeFileFromIndex(context, fileId) {
-    return recordOperation(context, 'remove', { fileId });
-}
-
-export function batchRemoveFilesFromIndex(context, fileIds) {
-    return recordOperation(context, 'batch_remove', { fileIds }, fileIds.length);
-}
-
-export function moveFileInIndex(context, originalFileId, newFileId, metadata) {
-    return recordOperation(context, 'move', { originalFileId, newFileId, metadata });
-}
-
-export function batchMoveFilesInIndex(context, operations) {
-    return recordOperation(context, 'batch_move', {
-        operations: operations.map(({ originalFileId, newFileId, metadata }) => ({ originalFileId, newFileId, metadata }))
-    }, operations.length);
-}
-
 export async function readIndex(context, options = {}) {
     try {
         return await getDatabase(context.env, context).queryFiles(options);

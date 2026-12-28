@@ -137,7 +137,6 @@ describe('Worker database deployment', () => {
             const expected = { id: database.uuid, name: database.name };
             assert.deepEqual(await prepareWorkerDatabase(env, request), expected);
             await binding.prepare("INSERT INTO files (id, metadata) VALUES ('kept.jpg', '{}')").run();
-            await binding.prepare('DROP INDEX idx_files_tags').run();
             await binding.prepare('ALTER TABLE files DROP COLUMN tags').run();
             assert.deepEqual(await prepareWorkerDatabase(env, request), expected);
             assert.deepEqual(await binding.prepare('SELECT id, tags FROM files').first(), { id: 'kept.jpg', tags: null });
@@ -153,7 +152,7 @@ describe('Worker database deployment', () => {
                 return request(url, options);
             }), { id: 'photos-id' });
             const indexes = binding.db.pragma('index_list(files)').map(index => index.name);
-            assert.ok(indexes.includes('idx_files_tags') && indexes.includes('idx_files_expires'));
+            assert.ok(indexes.includes('idx_files_ip_recent') && indexes.includes('idx_files_expires'));
         } finally {
             binding.db.close();
         }

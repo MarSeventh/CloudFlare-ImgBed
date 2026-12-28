@@ -43,6 +43,7 @@ export async function onRequest(context) {
         const result = await readIndex(context, {
             start: 0,
             count: 1000,
+            filesOnly: true,
             projection: 'tags',
             includeSubdirFiles: true
         });

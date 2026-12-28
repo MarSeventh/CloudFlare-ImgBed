@@ -48,7 +48,57 @@ describe('native file queries', () => {
             const actual = await db.queryFiles(options);
             const expected = queryIndexFiles(files, options, { indexLastUpdated: actual.indexLastUpdated });
             assert.deepEqual(actual, expected, JSON.stringify(options));
+            if (!options.countOnly) {
+                const next = await db.queryFiles({ ...options, filesOnly: true });
+                assert.deepEqual(next.files, expected.files, JSON.stringify(options));
+                assert.equal(next.directories, undefined);
+                assert.equal(next.totalCount, undefined);
+            }
         }
+    });
+
+    it('groups direct children and sorts tied directories by path across nested writes and deletes', async () => {
+        for (const [id, TimeStamp] of [['a/f', 1], ['a-b/f', 1], ['a/nested/f', 2]]) {
+            const Directory = id.slice(0, id.lastIndexOf('/') + 1);
+            await db.put(id, '', { metadata: { Directory, TimeStamp } });
+        }
+        const page = await db.queryFiles({ withDirectoryCounts: true });
+        assert.deepEqual(page.directories, ['a', 'a-b']);
+        assert.deepEqual(page.directoryCounts, { a: 2, 'a-b': 1 });
+        await db.delete('a/nested/f');
+        assert.deepEqual((await db.queryFiles()).directories, ['a-b', 'a']);
+    });
+
+    it('keeps SQLite path order for tied full-width and emoji directories with and without filters', async () => {
+        for (const Directory of ['🙂/', 'Ａ/', '🙂🙂/', '🙂Ａ/']) {
+            await db.put(Directory + 'a.jpg', '', { metadata: { Directory, TimeStamp: 1 } });
+        }
+        const summary = await db.queryFiles();
+        const filtered = await db.queryFiles({ search: 'a.jpg' });
+        assert.deepEqual(summary.directories, ['Ａ', '🙂', '🙂Ａ', '🙂🙂']);
+        assert.deepEqual(summary.directories, filtered.directories);
+    });
+
+    it('continues from a stable file boundary after insertions and merges legacy timestamps in order', async () => {
+        for (const id of ['a', 'c', 'd']) {
+            await db.put(id, '', { metadata: { TimeStamp: 5 } });
+        }
+        sqlite.db.prepare('INSERT INTO files (id, metadata) VALUES (?, ?)').run('b', '{"TimeStamp":5}');
+        const page = await db.queryFiles({ count: 2 });
+        assert.deepEqual(page.files.map(file => file.id), ['a', 'b']);
+        await db.put('new', '', { metadata: { TimeStamp: 6 } });
+        const more = await db.queryFiles({ start: 1, count: 3, filesOnly: true, from: { id: 'b', uploaded: 5 } });
+        assert.deepEqual(more.files.map(file => file.id), ['b', 'c', 'd']);
+    });
+
+    it('supports first and subsequent pages before summary tables and indexes are installed', async () => {
+        await db.put('a', '', { metadata: { TimeStamp: 2 } });
+        sqlite.db.prepare('INSERT INTO files (id, metadata) VALUES (?, ?)').run('b', '{"TimeStamp":1}');
+        sqlite.exec('DROP TABLE file_summary_state; DROP INDEX idx_files_legacy');
+        const page = await db.queryFiles({ count: 1 });
+        assert.equal(page.totalCount, 2);
+        const more = await db.queryFiles({ start: 1, count: 1, filesOnly: true });
+        assert.deepEqual(more.files.map(file => file.id), ['b']);
     });
 
     it('groups uploaders by IP and returns only the requested files and public fields', async () => {

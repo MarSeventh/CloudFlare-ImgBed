@@ -1,21 +1,54 @@
 import assert from 'node:assert/strict';
-import { onRequest } from '../functions/_middleware.js';
 import { withProjectHeaders } from '../functions/utils/projectHeaders.js';
 import { checkDatabaseConfig } from '../functions/utils/databaseAdapter.js';
 import { readFile } from 'node:fs/promises';
 import { loadFunction } from './helpers/loadFunction.js';
 
 describe('deployment runtime', () => {
+    it('serves Pages assets during a D1 outage and returns a sanitized error for database requests', async () => {
+        let checks = 0;
+        const { onRequest } = await loadFunction('functions/_middleware.js', {
+            withProjectHeaders,
+            injectAssetCdnHtml: (_, response) => response,
+            prepareRuntimeDatabase() {
+                checks++;
+                throw new Error('D1_ERROR: exceeded daily rows read limit, private details');
+            },
+        });
+        const request = path => onRequest({
+            request: new Request('https://test' + path), data: {},
+            env: { img_d1: { prepare() {} } }, next: () => new Response('asset'),
+        });
+        for (const path of ['/', '/systemConfig', '/static/app.css']) {
+            assert.equal(await (await request(path)).text(), 'asset');
+        }
+        assert.equal(checks, 0);
+        for (const path of ['/api/manage/list?action=info', '/file/a', '/upload', '/dav/a', '/random']) {
+            const response = await request(path);
+            assert.equal(response.status, 503);
+            assert.equal(response.headers.get('Cache-Control'), 'no-store');
+            const body = await response.json();
+            assert.equal(body.code, 'D1_READ_LIMIT');
+            assert.doesNotMatch(JSON.stringify(body), /private details/);
+        }
+    });
+
     for (const [runtime, database] of [
         ['pages', 'kv'], ['pages', 'd1'], ['worker', 'kv'], ['worker', 'd1'], ['node', 'sqlite'],
     ]) {
         it(`exposes the ${runtime} runtime and ${database} rebuild capability independently`, async () => {
+            const { onRequest } = await loadFunction('functions/_middleware.js', {
+                withProjectHeaders,
+                injectAssetCdnHtml: (_, response) => response,
+                prepareRuntimeDatabase() {},
+            });
             const userConfig = await loadFunction('functions/api/userConfig.js', {
                 checkDatabaseConfig,
                 fetchPageConfig: async () => ({ config: [{ id: 'serverRuntime', value: 'incorrect' }] }),
                 fetchUploadConfig: async () => ({}),
             });
             const context = {
+                request: new Request('https://test/api/userConfig'),
                 env: database === 'kv' ? { img_url: { get() {} } } : { img_d1: { prepare() {} } },
                 data: runtime === 'pages' ? {} : { serverRuntime: runtime },
                 next: () => userConfig.onRequest(context),

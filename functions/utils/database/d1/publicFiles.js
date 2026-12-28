@@ -1,7 +1,6 @@
 import { FILE_TYPES_BY_EXTENSION, GENERIC_FILE_TYPES } from '../../mimeTypes.js';
 import { publicExtensions, publicPageRange } from '../publicFiles.js';
-import { FILE_TIMESTAMP } from './nativeFileFields.js';
-import { filters, subtree, summarize, directFiles, fetchFiles, needsUnicodeMatching, queryUnicode } from './nativeFileQuery.js';
+import { filters, subtree, summarize, directFiles, pageQuery, fetchFiles, needsUnicodeMatching, queryUnicode } from './nativeFileQuery.js';
 
 // 同长度的扩展名只比较一次后缀。候选值来自项目的格式表，用户输入不参与 SQL 拼接。
 function suffixMatch(column, extensions, params) {
@@ -46,32 +45,35 @@ async function directorySummary(db, tree, { directory, cache, cacheKey }) {
 export async function listPublicFiles(db, options) {
     const { directory, recursive, start, count, search, type } = options;
     const base = filters({ accessStatus: 'normal' });
-    const tree = subtree(base, directory, directory);
     // 目录栏不随搜索词和文件类型改变。非递归翻页只计算当前目录里的文件。
-    const { directories, totalCount, directFileCount, legacy } = await directorySummary(db, tree, options);
-    const query = recursive ? tree : directFiles(legacy ? tree : base, directory, legacy);
+    const summary = await directorySummary(db, subtree(base, directory, directory), options);
+    const { directories, totalCount, directFileCount, legacy } = summary;
     const extensions = publicExtensions.get(type);
     if (extensions) {
-        const matches = suffixMatch("'.' || id", extensions, query.params);
-        query.clauses.push(type === 'other' ? 'NOT ' + matches : matches);
+        const matches = suffixMatch("'.' || id", extensions, base.params);
+        base.clauses.push(type === 'other' ? 'NOT ' + matches : matches);
     }
-    if (needsUnicodeMatching(search)) {
-        const page = await queryUnicode(db, { search, start, count, projection: 'public' }, directory, query);
-        return { directories, totalCount: page.totalCount, fileCount: page.totalCount, files: page.files, fromCache: false };
-    }
-    if (search) {
-        query.clauses.push('instr(lower(id), ?)');
-        query.params.push(search);
+    const unicode = needsUnicodeMatching(search);
+    if (search && !unicode) {
+        base.clauses.push('instr(lower(id), ?)');
+        base.params.push(search);
     }
 
+    const tree = subtree(base, directory, directory);
+    const page = pageQuery(base, tree, directory, recursive, legacy);
     let fileCount = recursive ? totalCount : directFileCount;
     if (search || extensions) {
+        const query = recursive ? tree : directFiles(legacy ? tree : base, directory, legacy);
+        if (unicode) {
+            const result = await queryUnicode(db, { search, start, count, projection: 'public' }, directory, query);
+            return { directories, totalCount: result.totalCount, fileCount: result.totalCount, files: result.files, fromCache: false };
+        }
         const row = await db.prepare(`SELECT count(*) AS total FROM files WHERE ${query.clauses.join(' AND ')}`)
             .bind(...query.params).first();
         fileCount = row.total;
     }
     const { offset, limit } = publicPageRange(fileCount, start, count);
-    const files = await fetchFiles(db, query, legacy ? FILE_TIMESTAMP : 'timestamp', offset, limit, 'public');
+    const files = await fetchFiles(db, page, 'timestamp', offset, limit, 'public');
     return { files, directories, totalCount: search || type ? fileCount : totalCount, fileCount, fromCache: false };
 }
 

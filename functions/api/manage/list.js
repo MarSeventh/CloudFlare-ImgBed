@@ -3,11 +3,13 @@ import { getDatabase } from '../../utils/databaseAdapter.js';
 import { getListOperation } from '../../utils/auth/managePermissions.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
 import { maybeCleanupExpiredFiles } from '../../utils/fileExpiryService.js';
+import { databaseStatus, runDatabaseMigrations, scheduleDatabaseMigrations } from '../../../database/migrate.js';
+import { migrationUnavailable } from '../../utils/migrationResponse.js';
 
 // CORS 跨域响应头
 const corsHeaders = {
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '86400',
 };
@@ -42,13 +44,18 @@ function listOptions(params) {
     const start = parseInt(params.get('start'), 10) || 0;
     const count = parseInt(params.get('count'), 10) || 50;
     const fast = params.get('fast');
+    const filesOnly = count > 0 && params.get('filesOnly') === 'true';
+    const fromTime = Number(params.get('fromTime'));
+    const fromId = params.get('fromId');
     const values = name => (params.get(name) || '').split(',').map(value => value.trim()).filter(Boolean);
     let directory = (params.get('dir') || '').replace(/\.\./g, '_').replace(/\\/g, '/').replace(/\/{2,}/g, '/');
     if (directory.startsWith('/')) directory = directory.slice(1);
     if (directory && !directory.endsWith('/')) directory += '/';
 
     return {
-        start, count, directory,
+        start, count, directory, filesOnly,
+        from: filesOnly && fromId && Number.isSafeInteger(fromTime) && fromTime > 0
+            ? { id: fromId, uploaded: fromTime } : null,
         fast: start === 0 && count > 0 && (fast === 'true' || fast === 'sync') ? fast : null,
         search: (params.get('search') || '').trim(),
         channel: values('channel'),
@@ -73,20 +80,41 @@ export async function onRequest(context) {
         return new Response('Unknown list action', { status: 400, headers: corsHeaders });
     }
 
+    const { action } = operation;
+    const params = url.searchParams;
+    const blocking = context.data?.blockingMigration;
+    if (blocking && action === 'info') return migrationUnavailable(blocking, true);
     try {
-        const { action } = operation;
-        const params = url.searchParams;
+        if (action === 'database-status' || action === 'database-retry') {
+            const retry = action === 'database-retry';
+            const method = retry ? 'POST' : 'GET';
+            if (context.request.method !== method) {
+                return new Response('Method not allowed', { status: 405, headers: { ...corsHeaders, Allow: method } });
+            }
+            try {
+                const database = retry
+                    ? await runDatabaseMigrations(context.env, { retry: true, maxBatches: 1 })
+                    : blocking ?? await databaseStatus(context.env);
+                return Response.json({ success: true, database }, { headers: corsHeaders });
+            } catch {
+                return Response.json({ success: false, error: 'Database unavailable' }, { status: 503, headers: corsHeaders });
+            }
+        }
         if (action && action !== 'info') return await handleIndexAction(context, action);
 
         maybeCleanupExpiredFiles(context);
         if (action === 'info') {
             const info = await getIndexInfo(context, {
+                trendOnly: params.get('trendOnly') === 'true',
                 timezoneOffset: params.get('timezoneOffset'),
                 maxPoints: params.get('trendMaxPoints'),
                 seriesLimit: params.get('trendSeriesLimit'),
                 startDate: params.get('trendStartDate'),
                 endDate: params.get('trendEndDate')
             });
+            if (params.get('trendOnly') !== 'true') {
+                info.database = await databaseStatus(context.env);
+            }
             return Response.json(info, { status: info.success ? 200 : 503, headers: corsHeaders });
         }
 
@@ -131,5 +159,11 @@ export async function onRequest(context) {
             status: 500,
             headers: { "Content-Type": "application/json", ...corsHeaders }
         });
+    } finally {
+        // 管理端已完成鉴权。只在文件管理和系统状态的读取请求后继续迁移，跳过 API 令牌和手动重试。
+        if (!blocking && context.request.method === 'GET' && !context.request.headers.has('Authorization') &&
+            ['', 'info', 'database-status'].includes(action) && params.get('trendOnly') !== 'true') {
+            scheduleDatabaseMigrations(context);
+        }
     }
 }

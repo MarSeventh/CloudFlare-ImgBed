@@ -1,6 +1,8 @@
 const listPermissions = new Map([
     ['', 'list'],
     ['info', 'list'],
+    ['database-status', 'list'],
+    ['database-retry', 'manage'],
     ['index-storage-stats', 'list'],
     ['merge-operations', 'list'],
     ['rebuild', 'manage'],

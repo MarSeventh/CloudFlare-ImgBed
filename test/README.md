@@ -18,6 +18,10 @@ For one module, run `npx --no-install mocha test/delete.test.js`. Use `--grep` t
 
 ## What the suite covers
 
+[File summary tests](fileSummaries.test.js) compare incremental statistics with a rebuild, check rollback on libSQL, and measure D1 reads and writes through Miniflare. The budgets cover ordinary unfiltered requests with a small number of directories and IPs.
+
+[Blocking migration tests](blockingMigrations.test.js) check that business requests pause while administrators can still sign in, check progress, and retry. [SQL migration tests](migrations.test.js) cover concurrent workers, stale leases, quota errors, and manual retries. [KV migration tests](kvMigrations.test.js) cover cursor recovery, task ordering, write limits, and backup isolation. See the [migration guide](../database/README.md) when adding an upgrade.
+
 | Module | Regressions to protect |
 | --- | --- |
 | [Authentication and sessions](auth.test.js), [resource proxy](fetchRes.test.js) | Administrator and user permissions, token scopes for file queries and index maintenance, token expiry, login compatibility, session isolation and unavailable authentication storage. Refuse internal proxy targets and redirects while allowing public targets |

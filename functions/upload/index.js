@@ -255,7 +255,7 @@ async function processFileUpload(context) {
 async function finishUpload(context, fullId, metadata, returnLink, reviewViaSite = false) {
     const { env, url } = context;
     const db = getDatabase(env);
-    await saveUploadRecord(db, fullId, metadata);
+    const changes = await saveUploadRecord(db, fullId, metadata);
     if (reviewViaSite) {
         const savedAt = Date.now();
         const moderateUrl = `https://${url.hostname}/file/${fullId}`;
@@ -268,7 +268,7 @@ async function finishUpload(context, fullId, metadata, returnLink, reviewViaSite
             metadata.Label = label;
         }
     }
-    context.waitUntil(endUpload(context, fullId, metadata));
+    context.waitUntil(endUpload(context, fullId, metadata, changes));
     return buildUploadResponse(context, returnLink);
 }
 

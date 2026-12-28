@@ -174,10 +174,10 @@ async function mergeR2ChunksInfo(context, uploadId, completedChunks, metadata) {
         metadata.ChannelName = r2ChannelName;
 
         // 写入数据库
-        await saveUploadRecord(db, finalFileId, metadata);
+        const changes = await saveUploadRecord(db, finalFileId, metadata);
 
         // 结束上传
-        waitUntil(endUpload(context, finalFileId, metadata));
+        waitUntil(endUpload(context, finalFileId, metadata, changes));
 
         // 更新返回链接
         const returnFormat = url.searchParams.get('returnFormat') || 'default';
@@ -237,10 +237,10 @@ async function mergeS3ChunksInfo(context, uploadId, completedChunks, metadata) {
         metadata.S3FileKey = finalFileId;
 
         // 写入数据库
-        await saveUploadRecord(db, finalFileId, metadata);
+        const changes = await saveUploadRecord(db, finalFileId, metadata);
 
         // 异步结束上传
-        waitUntil(endUpload(context, finalFileId, metadata));
+        waitUntil(endUpload(context, finalFileId, metadata, changes));
 
         // 更新返回链接
         const returnFormat = url.searchParams.get('returnFormat') || 'default';
@@ -300,10 +300,10 @@ async function mergeTelegramChunksInfo(context, uploadId, completedChunks, metad
         const chunksData = JSON.stringify(chunks);
 
         // 写入数据库
-        await saveUploadRecord(db, finalFileId, metadata, chunksData);
+        const changes = await saveUploadRecord(db, finalFileId, metadata, chunksData);
 
         // 异步结束上传
-        waitUntil(endUpload(context, finalFileId, metadata));
+        waitUntil(endUpload(context, finalFileId, metadata, changes));
 
         // 生成返回链接
         const returnFormat = url.searchParams.get('returnFormat') || 'default';
@@ -364,10 +364,10 @@ async function mergeDiscordChunksInfo(context, uploadId, completedChunks, metada
         const chunksData = JSON.stringify(chunks);
 
         // 写入数据库
-        await saveUploadRecord(db, finalFileId, metadata, chunksData);
+        const changes = await saveUploadRecord(db, finalFileId, metadata, chunksData);
 
         // 异步结束上传
-        waitUntil(endUpload(context, finalFileId, metadata));
+        waitUntil(endUpload(context, finalFileId, metadata, changes));
 
         // 生成返回链接
         const returnFormat = url.searchParams.get('returnFormat') || 'default';

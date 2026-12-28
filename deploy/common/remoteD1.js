@@ -100,6 +100,7 @@ export function createRemoteD1(env, request = fetch) {
         }
     }
     return {
+        provider,
         prepare(sql) {
             return new RemoteStatement(query, sql);
         },

@@ -48,7 +48,7 @@ function formatTrendDay(dayNumber) {
     return new Date(dayNumber * DAY_MS).toISOString().slice(0, 10);
 }
 
-function parseTrendDate(value) {
+export function parseTrendDate(value) {
     if (typeof value !== 'string') {
         return null;
     }

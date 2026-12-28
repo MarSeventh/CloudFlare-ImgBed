@@ -195,7 +195,6 @@ describe('Image analysis', () => {
         await db.put('photo.png', '', { metadata: { FileName: 'photo.png', FileType: 'image/png', TimeStamp: 1, Tags: ['existing'] } });
         const updates = await loadFunction('functions/utils/metadata/fileUpdates.js', {
             getDatabase: () => db,
-            batchAddFilesToIndex: async () => ({ success: true }),
             cleanPersistedMetadata: value => value,
             purgePublicFileListCache: async () => {},
             purgeRandomFileListCache: async () => {},

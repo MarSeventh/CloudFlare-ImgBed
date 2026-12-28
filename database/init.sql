@@ -54,10 +54,6 @@ CREATE TABLE IF NOT EXISTS other_data (
 CREATE INDEX IF NOT EXISTS idx_files_timestamp_id ON files(timestamp DESC, id);
 CREATE INDEX IF NOT EXISTS idx_files_directory_timestamp_id ON files(directory, timestamp DESC, id);
 CREATE INDEX IF NOT EXISTS idx_files_channel ON files(channel);
-CREATE INDEX IF NOT EXISTS idx_files_file_type ON files(file_type);
-CREATE INDEX IF NOT EXISTS idx_files_upload_ip ON files(upload_ip);
-CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_files_tags ON files(tags);
 -- 文件有效期：只索引设置了 ExpiresAt 的文件
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files(json_extract(metadata, '$.ExpiresAt'))
     WHERE json_extract(metadata, '$.ExpiresAt') IS NOT NULL;
@@ -83,4 +79,140 @@ CREATE TRIGGER IF NOT EXISTS update_other_data_updated_at
     BEGIN
         UPDATE other_data SET updated_at = CURRENT_TIMESTAMP WHERE key = NEW.key;
     END;
+
+-- 文件统计可以从 files 重建。目录按直接所属目录计数，时间按 UTC 15 分钟聚合，
+-- 兼容半小时、45 分钟时区。渠道用量单独维护，上传时不需要遍历历史时间段。
+CREATE TABLE IF NOT EXISTS file_directories (
+    directory TEXT PRIMARY KEY, count INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_activity (
+    slot INTEGER, kind TEXT, name TEXT, type TEXT, count INTEGER NOT NULL,
+    PRIMARY KEY (slot, kind, name, type)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_usage (
+    kind TEXT, name TEXT, count INTEGER NOT NULL, usedMB REAL NOT NULL,
+    PRIMARY KEY (kind, name)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_ips (
+    ip TEXT PRIMARY KEY, count INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS file_summary_state (ready INTEGER PRIMARY KEY);
+-- 结构版本与后台数据任务独立记录。结构变更全部成功后才写入版本。
+CREATE TABLE IF NOT EXISTS database_schema (version TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS database_migrations (id TEXT PRIMARY KEY, state TEXT NOT NULL) WITHOUT ROWID;
+
+-- 单独定位缺少时间或目录列的旧记录。上传分片没有时间戳，不参与统计。
+CREATE INDEX IF NOT EXISTS idx_files_legacy ON files(id)
+    WHERE timestamp IS NULL OR directory = '' OR (directory IS NULL AND instr(id, '/') > 0);
+CREATE INDEX IF NOT EXISTS idx_files_ip_recent ON files(
+    coalesce(upload_ip, json_extract(metadata, '$.UploadIP')),
+    coalesce(timestamp, CAST(json_extract(metadata, '$.TimeStamp') AS INTEGER)) DESC, id
+) WHERE coalesce(upload_ip, json_extract(metadata, '$.UploadIP')) <> '';
+
+-- 回填和增量写入共用同一套字段规则。目录缺失的旧路径由读取端按 id 补全。
+CREATE VIEW IF NOT EXISTS file_facts AS
+SELECT id,
+       CASE WHEN timestamp IS NULL OR directory = '' OR (directory IS NULL AND instr(id, '/') > 0)
+            THEN NULL ELSE coalesce(directory, '') END AS folder,
+       CAST(uploaded / 900000 AS INTEGER) * 900000 AS slot,
+       kind, name, CASE WHEN listType <> 'White' AND rating = 'adult' THEN 'Block' ELSE listType END AS type,
+       sizeMB, ip
+FROM (
+    SELECT id, directory, timestamp,
+           coalesce(timestamp, CAST(json_extract(metadata, '$.TimeStamp') AS INTEGER)) AS uploaded,
+           coalesce(channel, json_extract(metadata, '$.Channel'), '') AS kind,
+           coalesce(channel_name, json_extract(metadata, '$.ChannelName'), '') AS name,
+           coalesce(list_type, json_extract(metadata, '$.ListType'), 'None') AS listType,
+           coalesce(label, json_extract(metadata, '$.Label'), '') AS rating,
+           coalesce(CAST(json_extract(metadata, '$.FileSizeBytes') AS REAL) / 1048576,
+                    CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL)) AS sizeMB,
+           coalesce(upload_ip, json_extract(metadata, '$.UploadIP'), '') AS ip
+    FROM files WHERE id NOT GLOB 'manage@*'
+) WHERE uploaded > 0;
+
+-- 通过视图复用增减逻辑，不落地变更日志。文件和统计在同一个 SQL 语句内生效。
+CREATE VIEW IF NOT EXISTS file_delta AS SELECT 1 AS delta, *, 1 AS all_changed, 0 AS path_changed, 0 AS channel_changed,
+       0 AS type_changed, 0 AS size_changed, 0 AS ip_changed FROM file_facts;
+CREATE TRIGGER IF NOT EXISTS apply_file_delta INSTEAD OF INSERT ON file_delta
+BEGIN
+    INSERT INTO file_directories SELECT NEW.folder, NEW.delta WHERE NEW.folder IS NOT NULL AND (NEW.all_changed OR NEW.path_changed)
+    ON CONFLICT(directory) DO UPDATE SET count = count + NEW.delta;
+    INSERT INTO file_usage SELECT NEW.kind, NEW.name, NEW.delta, NEW.sizeMB * NEW.delta
+    WHERE NEW.all_changed OR NEW.channel_changed OR NEW.size_changed
+    ON CONFLICT(kind, name) DO UPDATE SET count = count + NEW.delta, usedMB = usedMB + excluded.usedMB;
+    INSERT INTO file_activity SELECT NEW.slot, NEW.kind, NEW.name, NEW.type, NEW.delta
+    WHERE NEW.all_changed OR NEW.channel_changed OR NEW.type_changed
+    ON CONFLICT(slot, kind, name, type) DO UPDATE SET count = count + NEW.delta;
+    INSERT INTO file_ips SELECT NEW.ip, NEW.delta WHERE NEW.ip <> '' AND (NEW.all_changed OR NEW.ip_changed)
+    ON CONFLICT(ip) DO UPDATE SET count = count + NEW.delta;
+
+    DELETE FROM file_directories WHERE NEW.delta < 0 AND directory = NEW.folder AND count = 0;
+    DELETE FROM file_usage WHERE NEW.delta < 0 AND kind = NEW.kind AND name = NEW.name AND count = 0;
+    DELETE FROM file_activity WHERE NEW.delta < 0 AND slot = NEW.slot AND kind = NEW.kind
+        AND name = NEW.name AND type = NEW.type AND count = 0;
+    DELETE FROM file_ips WHERE NEW.delta < 0 AND ip = NEW.ip AND count = 0;
+END;
+
+-- 首次汇总前，查询仍读取 files。回填期间无需对尚未启用的统计表逐条增减。
+CREATE TRIGGER IF NOT EXISTS file_summary_insert AFTER INSERT ON files
+WHEN EXISTS (SELECT 1 FROM file_summary_state WHERE ready = 1)
+BEGIN
+    INSERT INTO file_delta SELECT 1, *, 1, 0, 0, 0, 0, 0 FROM file_facts WHERE id = NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS file_summary_delete BEFORE DELETE ON files
+WHEN EXISTS (SELECT 1 FROM file_summary_state WHERE ready = 1)
+BEGIN
+    INSERT INTO file_delta SELECT -1, *, 1, 0, 0, 0, 0, 0 FROM file_facts WHERE id = OLD.id;
+END;
+
+-- 更新前扣除旧分组，更新后计入新分组。两次使用相同的变化判断，标签和描述不改统计。
+CREATE TRIGGER IF NOT EXISTS file_summary_before_update
+BEFORE UPDATE OF id, directory, timestamp, channel, channel_name, list_type, label, file_size, upload_ip, metadata ON files
+WHEN EXISTS (SELECT 1 FROM file_summary_state WHERE ready = 1)
+BEGIN
+    INSERT INTO file_delta SELECT -1, *,
+        OLD.timestamp IS NULL OR OLD.timestamp IS NOT NEW.timestamp OR OLD.id GLOB 'manage@*' OR NEW.id GLOB 'manage@*',
+        OLD.directory IS NOT NEW.directory OR OLD.id <> NEW.id,
+        (OLD.channel, OLD.channel_name) IS NOT (NEW.channel, NEW.channel_name)
+            OR json_extract(OLD.metadata, '$.Channel', '$.ChannelName') IS NOT json_extract(NEW.metadata, '$.Channel', '$.ChannelName'),
+        (OLD.label, OLD.list_type) IS NOT (NEW.label, NEW.list_type)
+            OR json_extract(OLD.metadata, '$.Label', '$.ListType') IS NOT json_extract(NEW.metadata, '$.Label', '$.ListType'),
+        OLD.file_size IS NOT NEW.file_size
+            OR json_extract(OLD.metadata, '$.FileSizeBytes', '$.FileSize') IS NOT json_extract(NEW.metadata, '$.FileSizeBytes', '$.FileSize'),
+        coalesce(OLD.upload_ip, json_extract(OLD.metadata, '$.UploadIP')) IS NOT coalesce(NEW.upload_ip, json_extract(NEW.metadata, '$.UploadIP'))
+    FROM file_facts WHERE id = OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS file_summary_after_update
+AFTER UPDATE OF id, directory, timestamp, channel, channel_name, list_type, label, file_size, upload_ip, metadata ON files
+WHEN EXISTS (SELECT 1 FROM file_summary_state WHERE ready = 1)
+BEGIN
+    INSERT INTO file_delta SELECT 1, *,
+        OLD.timestamp IS NULL OR OLD.timestamp IS NOT NEW.timestamp OR OLD.id GLOB 'manage@*' OR NEW.id GLOB 'manage@*',
+        OLD.directory IS NOT NEW.directory OR OLD.id <> NEW.id,
+        (OLD.channel, OLD.channel_name) IS NOT (NEW.channel, NEW.channel_name)
+            OR json_extract(OLD.metadata, '$.Channel', '$.ChannelName') IS NOT json_extract(NEW.metadata, '$.Channel', '$.ChannelName'),
+        (OLD.label, OLD.list_type) IS NOT (NEW.label, NEW.list_type)
+            OR json_extract(OLD.metadata, '$.Label', '$.ListType') IS NOT json_extract(NEW.metadata, '$.Label', '$.ListType'),
+        OLD.file_size IS NOT NEW.file_size
+            OR json_extract(OLD.metadata, '$.FileSizeBytes', '$.FileSize') IS NOT json_extract(NEW.metadata, '$.FileSizeBytes', '$.FileSize'),
+        coalesce(OLD.upload_ip, json_extract(OLD.metadata, '$.UploadIP')) IS NOT coalesce(NEW.upload_ip, json_extract(NEW.metadata, '$.UploadIP'))
+    FROM file_facts WHERE id = NEW.id;
+END;
+
+-- 在一次原子写入中初始化汇总。重复部署只检查标记，失败时可重新执行。
+CREATE TRIGGER IF NOT EXISTS initialize_file_summaries AFTER INSERT ON file_summary_state
+BEGIN
+    DELETE FROM file_directories;
+    DELETE FROM file_activity;
+    DELETE FROM file_usage;
+    DELETE FROM file_ips;
+    INSERT INTO file_directories SELECT folder, count(*) FROM file_facts
+        WHERE folder IS NOT NULL GROUP BY folder;
+    INSERT INTO file_activity SELECT slot, kind, name, type, count(*) FROM file_facts
+        GROUP BY slot, kind, name, type;
+    INSERT INTO file_usage SELECT kind, name, count(*), sum(sizeMB) FROM file_facts GROUP BY kind, name;
+    INSERT INTO file_ips SELECT ip, count(*) FROM file_facts WHERE ip <> '' GROUP BY ip;
+END;
+-- 直接用本脚本初始化时生成统计。自动部署仅应用上面的结构，汇总由运行时任务触发。
+INSERT OR IGNORE INTO file_summary_state (ready) VALUES (1);
 

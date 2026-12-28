@@ -1,5 +1,5 @@
 import { getDatabase } from '../databaseAdapter.js';
-import { batchAddFilesToIndex } from '../indexManager.js';
+import { fileSaves } from '../database/fileChanges.js';
 import { cleanPersistedMetadata } from './metadataSecurity.js';
 import { purgePublicFileListCache, purgeRandomFileListCache } from '../purgeCache.js';
 import { APIError, errorResult } from '../apiResponse.js';
@@ -25,7 +25,7 @@ export function exceedsMetadataLimit(db, metadata) {
 
 export async function updateFileMetadataBatch(context, items, update) {
     const db = getDatabase(context.env);
-    const files = [];
+    const changes = fileSaves(db);
     const results = [];
     const dirs = new Set();
     for (const item of items) {
@@ -37,24 +37,24 @@ export async function updateFileMetadataBatch(context, items, update) {
             const { changed, result } = update(metadata, item);
             if (exceedsMetadataLimit(db, metadata)) throw new APIError('METADATA_TOO_LARGE', 'File metadata exceeds the KV 1 KB limit. Reduce the metadata size.', 413);
             if (changed) {
-                await db.put(item.fileId, record.value, { metadata });
+                if (!await changes.update(item.fileId, record, metadata)) {
+                    throw new APIError('FILE_CHANGED', 'File changed. Generate suggestions again.', 409);
+                }
                 const dir = metadata.Directory || item.fileId.slice(0, Math.max(0, item.fileId.lastIndexOf('/')));
                 dirs.add(dir);
                 dirs.add('');
                 const segments = dir.split('/').filter(Boolean);
                 while (segments.length > 1) { segments.pop(); dirs.add(segments.join('/')); }
+            } else if (item.repairIndex === true) {
+                changes.repair(item.fileId, metadata);
             }
-            // A retry after an index-log failure must also repair unchanged metadata.
-            if (changed || item.repairIndex === true) files.push({ fileId: item.fileId, metadata });
             results.push({ fileId: item.fileId, ...result, saved: true, changed, indexPending: false });
         } catch (error) { results.push({ fileId: item.fileId, saved: false, error: errorResult(error) }); }
     }
-    if (files.length) {
-        const indexed = await batchAddFilesToIndex(context, files, { skipExisting: false });
-        if (!indexed.success) {
-            const affected = new Set(files.map(file => file.fileId));
-            for (const result of results) if (affected.has(result.fileId)) result.indexPending = true;
-        }
+    if (!await changes.flush()) {
+        results.forEach((result, index) => {
+            if (result.saved && (result.changed || items[index].repairIndex === true)) result.indexPending = true;
+        });
     }
     if (dirs.size) {
         const origin = new URL(context.request.url).origin;

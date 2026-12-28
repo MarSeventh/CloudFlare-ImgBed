@@ -723,10 +723,10 @@ export async function uploadLargeFileToTelegram(context, file, fullId, metadata,
         }
 
         // 写入最终的数据库记录，分片信息作为value
-        await saveUploadRecord(db, fullId, metadata, chunksData);
+        const changes = await saveUploadRecord(db, fullId, metadata, chunksData);
 
         // 异步结束上传
-        waitUntil(endUpload(context, fullId, metadata));
+        waitUntil(endUpload(context, fullId, metadata, changes));
 
         // 构建公开访问链接（使用 urlPrefix 配置）
         const pageConfig = await fetchPageConfig(env);

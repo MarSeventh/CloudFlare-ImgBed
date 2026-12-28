@@ -39,7 +39,8 @@ export function getDatabase(env, execution) {
 function isTransientKey(key) {
     return key === 'manage@index' || key === 'manage@indexMeta' ||
         key.startsWith('manage@index_') || key.startsWith('manage@index@') ||
-        key.startsWith('manage@session@') || key.startsWith('manage@expiry@');
+        key.startsWith('manage@session@') || key.startsWith('manage@expiry@') ||
+        key.startsWith('manage@migration@');
 }
 
 export async function readBackupSettings(db) {

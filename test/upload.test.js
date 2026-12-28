@@ -173,7 +173,6 @@ describe('upload', () => {
         const gate = new Promise(resolve => { release = resolve; });
         const tail = await loadFunction('functions/upload/uploadTools.js', {
             purgeRandomFileListCache: async () => {}, purgePublicFileListCache: async () => {}, purgeCFCache: async () => {},
-            addFileToIndex: async () => ({ success: true }),
             analyzeUploadedImage: async () => { started = true; await gate; finished = true; },
         });
         const route = await loadFunction('functions/upload/index.js', { ...mocks, endUpload: tail.endUpload });
@@ -197,7 +196,7 @@ describe('upload', () => {
             let updates = 0;
             const prepare = sqlite.prepare.bind(sqlite);
             sqlite.prepare = sql => {
-                if (sql.includes('INSERT OR REPLACE INTO files')) {
+                if (sql.includes('INSERT INTO files')) {
                     inserts++;
                     if (stage === 'initial') throw new Error('D1_ERROR: database unavailable');
                 }
@@ -239,6 +238,56 @@ describe('upload', () => {
                 }
             } finally {
                 sqlite.db.close();
+            }
+        });
+    }
+
+    for (const outcome of ['rejected', 'written', 'replaced', 'unreadable']) {
+        it('only indexes the confirmed KV upload after a moderation write error: ' + outcome, async () => {
+            const adapter = getDatabase({ img_url: db });
+            const update = adapter.updateUploadLabel.bind(adapter);
+            adapter.updateUploadLabel = (id, metadata, label) => update(id, metadata, label, 0);
+            const put = db.put;
+            let uploads = 0, reviews = 0, completed = 0;
+            db.put = async (id, value, options) => {
+                if (id !== 'test.png' || options.metadata.Label !== 'everyone') return put(id, value, options);
+                reviews++;
+                if (outcome === 'written') await put(id, value, options);
+                if (outcome === 'replaced') db.records.get(id).metadata.HfFilePath = 'replacement.png';
+                if (outcome === 'unreadable') db.getWithMetadata = async () => { throw new Error('KV read failed'); };
+                throw new Error('KV rate limit');
+            };
+            const route = await loadFunction('functions/upload/index.js', {
+                ...mocks,
+                getDatabase: () => adapter,
+                fetchSecurityConfig: async () => ({ upload: { moderate: { enabled: true } } }),
+                purgeCDNCache: async () => {},
+                moderateContent: async () => 'everyone',
+                endUpload: async () => { completed++; },
+                HuggingFaceAPI: class {
+                    async uploadFile() { uploads++; return { success: true }; }
+                },
+            });
+            const form = new FormData();
+            form.append('file', new File([png()], 'test.png'));
+            const response = await route.onRequest(context('https://test/upload?uploadChannel=huggingface&uploadNameType=origin&autoRetry=true', form));
+            await Promise.all(waits);
+            const body = await response.json();
+            assert.equal(response.status, 500);
+            assert.equal(body.operation, 'DATABASE_LABEL');
+            assert.equal(body.code, 'DATABASE_RATE_LIMIT');
+            assert.equal(body.retryable, false);
+            assert.equal(uploads, 1);
+            assert.equal(reviews, 1);
+            assert.equal(completed, 0);
+            const operations = [...db.records].filter(([key]) => key.startsWith('manage@index@operation_'))
+                .map(([, record]) => JSON.parse(record.value));
+            if (outcome === 'replaced' || outcome === 'unreadable') {
+                assert.equal(operations.length, 0);
+            } else {
+                assert.equal(operations.length, 1);
+                assert.equal(operations[0].type, 'batch_add');
+                assert.deepEqual(operations[0].data.files, [{ fileId: 'test.png', metadata: db.records.get('test.png').metadata }]);
             }
         });
     }

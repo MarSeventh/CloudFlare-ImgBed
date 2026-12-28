@@ -70,9 +70,9 @@ export function createFileFilter(options) {
     };
 }
 
-// 按索引顺序逐块统计，分页查询只保留需要返回的文件。目录和总数仍覆盖所有匹配项。
+// 按索引顺序逐块统计。仅取文件时，凑齐一页即可结束筛选。
 export function createIndexQuery(options, { indexed = true, indexLastUpdated = Date.now() } = {}) {
-    const { directory = '', start = 0, count = 50, countOnly, includeSubdirFiles } = options;
+    const { directory = '', start = 0, count = 50, countOnly, includeSubdirFiles, filesOnly } = options;
     const prefix = directory && !directory.endsWith('/') ? directory + '/' : directory;
     const matches = createFileFilter(options);
     const fields = FILE_PROJECTIONS.get(options.projection);
@@ -93,7 +93,7 @@ export function createIndexQuery(options, { indexed = true, indexLastUpdated = D
             if (dir === prefix) {
                 directFileCount++;
             } else {
-                const separator = dir.indexOf('/', prefix.length);
+                const separator = filesOnly ? -1 : dir.indexOf('/', prefix.length);
                 if (separator !== -1) {
                     const child = dir.slice(0, separator);
                     directories.set(child, (directories.get(child) || 0) + 1);
@@ -103,12 +103,14 @@ export function createIndexQuery(options, { indexed = true, indexLastUpdated = D
             const position = includeSubdirFiles ? totalCount : directFileCount;
             if (position > offset && files.length < limit) {
                 files.push(fields ? projectFile(file, fields) : file);
+                if (filesOnly && files.length === limit) return true;
             }
         }
     }
 
     function result() {
         if (countOnly) return { success: true, totalCount, indexLastUpdated };
+        if (filesOnly) return { success: true, files, indexLastUpdated, isIndexedResponse: indexed, returnedCount: files.length };
         return {
             success: true, files, directories: [...directories.keys()], totalCount, directFileCount,
             directoryCounts: options.withDirectoryCounts ? Object.fromEntries(directories) : undefined,

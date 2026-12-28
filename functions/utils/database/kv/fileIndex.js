@@ -42,6 +42,16 @@ export class KVFileIndex {
         return operationId;
     }
 
+    async recordBatch(type, data) {
+        try {
+            await this.record(type, data);
+            return true;
+        } catch (error) {
+            console.error('Failed to synchronize file changes:', error);
+            return false;
+        }
+    }
+
     async rebuild(progressCallback) {
         const db = this.#store;
         const startedAt = Date.now();

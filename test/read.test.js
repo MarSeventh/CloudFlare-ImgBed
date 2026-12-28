@@ -45,6 +45,25 @@ describe('read and list files', () => {
         assert.equal((await index.readIndex(ctx, { count: -1, fileType: ['bogus'] })).files.length, 0);
     });
 
+    it('stops reading filtered KV chunks once an append-only page is complete', async () => {
+        const directories = Array.from({ length: 4 }, () => [['', 1]]);
+        await db.put('manage@index@meta', JSON.stringify({ chunkCount: 4, totalCount: 4, directories }));
+        for (let i = 0; i < 4; i++) {
+            await db.put('manage@index_' + i, JSON.stringify([{ id: i + '.jpg', metadata: { TimeStamp: 4 - i } }]));
+        }
+        const reads = [];
+        const get = db.get;
+        db.get = key => {
+            if (key.startsWith('manage@index_')) reads.push(key);
+            return get(key);
+        };
+        const store = getDatabase({ img_url: db });
+        const page = await store.queryFiles({ start: 1, count: 1, search: '.jpg', filesOnly: true });
+        assert.deepEqual(page.files.map(file => file.id), ['1.jpg']);
+        assert.deepEqual(reads, ['manage@index_0', 'manage@index_1']);
+        assert.equal(page.totalCount, undefined);
+    });
+
     it('keeps directory pagination, recursion and totals consistent through the management API', async () => {
         const fixture = await managementFixture();
         await fixture.seed([
@@ -67,6 +86,11 @@ describe('read and list files', () => {
         assert.equal(page.directoryCounts, undefined);
         const filtered = await list('dir=album&fileType=image&directoryCounts=true');
         assert.deepEqual(filtered.directoryCounts, { 'album/sub': 1 });
+        const more = await list('dir=album&fileType=image&start=1&count=1&filesOnly=true');
+        assert.deepEqual(more.files, page.files);
+        assert.equal(more.totalCount, undefined);
+        assert.equal(more.directories, undefined);
+        assert.equal(more.returnedCount, 1);
         const recursive = await list('dir=album&count=-1&recursive=true');
         assert.deepEqual(recursive.files.map(file => file.name), ['album/a.png', 'album/b.png', 'album/sub/c.png']);
         assert.equal((await list('dir=album&count=-1&sum=true')).sum, 3);
@@ -84,7 +108,10 @@ describe('read and list files', () => {
         const pending = info();
         const partial = await route.onRequest(pending);
         assert.equal(partial.status, 200);
-        assert.deepEqual(await partial.json(), { success: true, databaseType: 'kv', partial: true, totalFiles: 2, lastUpdated: 123 });
+        assert.deepEqual(await partial.json(), {
+            success: true, databaseType: 'kv', partial: true, totalFiles: 2, lastUpdated: 123,
+            database: { type: 'KV', version: null, status: 'ready', task: null, processed: 0, error: null, retryAt: null },
+        });
         assert.equal(pending.backgroundTasks.length, 0);
 
         // The new manifest can be visible before all its chunks. File records still provide full statistics.
@@ -121,7 +148,7 @@ describe('read and list files', () => {
         const ctx = context('https://test/api/manage/list?action=info');
         const metadata = { TimeStamp: 1, Channel: 'S3' };
         await fixture.db.put('new.jpg', '', { metadata });
-        await fixture.mocks.addFileToIndex(ctx, 'new.jpg', metadata);
+        await fixture.mocks.getDatabase().index.record('add', { fileId: 'new.jpg', metadata });
         const put = fixture.db.put;
         fixture.db.put = async (key, ...args) => {
             if (key.startsWith('manage@index_')) {
@@ -148,7 +175,7 @@ describe('read and list files', () => {
             const fileId = directory + i + (i === 1 ? '.txt' : '.png');
             const metadata = { TimeStamp: i + 1, Directory: directory, FileType: i === 1 ? 'text/plain' : 'image/png' };
             await fixture.db.put(fileId, 'record', { metadata });
-            await fixture.mocks.addFileToIndex(ctx, fileId, metadata);
+            await fixture.mocks.getDatabase().index.record('add', { fileId, metadata });
         }
 
         const indexedCount = async () => JSON.parse(await fixture.db.get('manage@index@meta')).totalCount;
@@ -169,7 +196,7 @@ describe('read and list files', () => {
         const url = 'https://test/api/manage/list?count=60&fast=';
         const ctx = context(url + 'true');
         for (let i = 0; i < 21; i++) {
-            await fixture.mocks.addFileToIndex(ctx, i + '.png', { TimeStamp: i + 2 });
+            await fixture.mocks.getDatabase().index.record('add', { fileId: i + '.png', metadata: { TimeStamp: i + 2 } });
         }
         const get = fixture.db.get;
         const gate = Promise.withResolvers();
@@ -284,6 +311,38 @@ describe('read and list files', () => {
             }));
             assert.equal(response.status, 503);
             assert.equal(response.headers.get('Cache-Control'), 'no-store');
+        }
+    });
+
+    it('applies public access rules, projections and filters to both legacy and indexed files', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            const metadata = { TimeStamp: 2, FileType: 'image/jpeg', UploadIP: 'private' };
+            const insert = sqlite.db.prepare('INSERT INTO files (id, metadata) VALUES (?, ?)');
+            insert.run('album/été.jpg', JSON.stringify(metadata));
+            insert.run('album/été-hidden.jpg', JSON.stringify({ ...metadata, ListType: 'Block' }));
+            insert.run('album/adult.jpg', JSON.stringify({ ...metadata, Label: 'adult' }));
+            insert.run('album/sub/old.jpg', JSON.stringify({ ...metadata, TimeStamp: 1 }));
+            insert.run('album2/outside.jpg', JSON.stringify(metadata));
+            await db.put('album/current.jpg', '', { metadata: { ...metadata, Directory: 'album/', TimeStamp: 3 } });
+            await db.put('album/blocked.jpg', '', { metadata: { ...metadata, Directory: 'album/', ListType: 'Block' } });
+            const { browse } = await listConsumers(readIndex, {});
+            const list = async params => {
+                const request = createContext('https://test/api/public/list?dir=album&' + params, { env: { img_d1: sqlite } });
+                const response = await browse.onRequest(request);
+                assert.equal(response.status, 200);
+                const data = await response.json();
+                assert.doesNotMatch(JSON.stringify(data), /private|outside|hidden|blocked|adult/);
+                return data;
+            };
+            const page = await list('type=image');
+            assert.equal(page.fileCount, 2);
+            assert.deepEqual(page.files.map(file => file.name), ['album/current.jpg', 'album/été.jpg']);
+            assert.deepEqual((await list('type=image&search=ÉTÉ')).files, [page.files[1]]);
+            assert.deepEqual((await list('recursive=true&search=jpg&start=2&count=1')).files.map(file => file.name), ['album/sub/old.jpg']);
+            assert.equal((await list('type=other')).fileCount, 0);
+        } finally {
+            sqlite.db.close();
         }
     });
 

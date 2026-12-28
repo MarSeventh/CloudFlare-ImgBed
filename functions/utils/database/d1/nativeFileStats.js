@@ -1,15 +1,16 @@
 import { stripSensitiveMetadata } from '../../metadata/metadataSecurity.js';
+import { getDirectoryRows, hasFileSummaries } from './fileSummaries.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME,
     FILE_LIST_TYPE, FILE_LABEL, directoryOf,
 } from './nativeFileFields.js';
 import {
-    DAY_MS, incrementStat, normalizeChannel, createUploadTrendAccumulator,
+    DAY_MS, incrementStat, normalizeChannel, parseTrendDate, createUploadTrendAccumulator,
     addUploadBucket, finalizeUploadTrend,
 } from '../uploadTrend.js';
 
 // LIMIT -1 保留子查询边界，SQLite 分组时只需排序选出的列，避免拷贝整条 metadata。
-async function directoryCounts(db) {
+async function scanDirectories(db) {
     // 只有缺少目录字段的旧记录才需要传回文件名来推算路径。
     const { results } = await db.prepare(`
         SELECT directory, id, COUNT(*) AS count FROM (
@@ -18,8 +19,13 @@ async function directoryCounts(db) {
             FROM files WHERE ${FILE_WHERE} LIMIT -1
         ) GROUP BY directory, id
     `).all();
+    return results;
+}
+
+async function directoryCounts(db) {
+    const rows = await getDirectoryRows(db, '', { includeLatest: false }) ?? await scanDirectories(db);
     const counts = Object.create(null);
-    for (const row of results) {
+    for (const row of rows) {
         incrementStat(counts, directoryOf(row) || '/', row.count);
     }
     return counts;
@@ -48,36 +54,61 @@ async function getTimeBounds(db) {
     }));
 }
 
+// 未迁移的数据库或非整 15 分钟时区需要按文件原始时间计算。只查趋势时按时间索引
+// 缩小范围，保留 timestamp 为 NULL 的旧记录，随后按 metadata 中的时间分组。
+function activitySource(summarized, trendOnly) {
+    if (summarized) {
+        return `SELECT kind, name, ${trendOnly ? 'NULL AS type' : 'type'}, slot, count
+                FROM file_activity ${trendOnly ? 'WHERE slot >= ? AND slot < ?' : ''}`;
+    }
+    const type = trendOnly ? 'NULL' : `CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
+                                           THEN 'Block' ELSE ${FILE_LIST_TYPE} END`;
+    return `SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name, ${type} AS type,
+                   ${FILE_TIMESTAMP} AS slot, 1 AS count
+            FROM files WHERE ${FILE_WHERE}
+            ${trendOnly ? 'AND ((timestamp >= ? AND timestamp < ?) OR timestamp IS NULL)' : ''} LIMIT -1`;
+}
+
+async function getActivity(db, trend, trendOnly) {
+    const offset = trend.timezoneOffset * 60000;
+    const start = trend.startDay * DAY_MS + offset;
+    const end = (trend.endDay + 1) * DAY_MS + offset;
+    const summarized = trend.timezoneOffset % 15 === 0 && await hasFileSummaries(db);
+    const params = [start, end, start, trend.bucketSizeDays * DAY_MS];
+    if (trendOnly) params.push(start, end);
+    // 首次打开时保留区间外的记录用于全局统计，日期切换则只读取所选时间段。
+    const { results } = await db.prepare(`
+        SELECT kind, name, type, SUM(count) AS count,
+               CASE WHEN slot >= ? AND slot < ? THEN CAST((slot - ?) / ? AS INTEGER) END AS bucket
+        FROM (${activitySource(summarized, trendOnly)})
+        GROUP BY kind, name, type, bucket
+    `).bind(...params).all();
+    return results;
+}
+
 export async function getNativeFileInfo(db, options = {}) {
-    const [bounds, directoryStats] = await Promise.all([getTimeBounds(db), directoryCounts(db)]);
+    const { trendOnly } = options;
+    const hasRange = trendOnly && parseTrendDate(options.startDate) !== null && parseTrendDate(options.endDate) !== null;
+    const [bounds, directoryStats] = await Promise.all([
+        hasRange ? [] : getTimeBounds(db),
+        trendOnly ? null : directoryCounts(db),
+    ]);
     const trend = createUploadTrendAccumulator(bounds, options);
     const channelStats = Object.create(null);
     const typeStats = Object.create(null);
     let totalFiles = 0;
 
-    if (bounds.length) {
-        const offset = trend.timezoneOffset * 60000;
-        const start = trend.startDay * DAY_MS + offset;
-        const end = (trend.endDay + 1) * DAY_MS + offset;
-        // 用户选择的日期只限制趋势图。区间外的记录归入 NULL 组，仍计入全局统计。
-        const { results } = await db.prepare(`
-            SELECT kind, name, type, bucket, COUNT(*) AS count FROM (
-                SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
-                       CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
-                            THEN 'Block' ELSE ${FILE_LIST_TYPE} END AS type,
-                       CASE WHEN ${FILE_TIMESTAMP} >= ? AND ${FILE_TIMESTAMP} < ?
-                            THEN CAST((${FILE_TIMESTAMP} - ?) / ? AS INTEGER) END AS bucket
-                FROM files WHERE ${FILE_WHERE} LIMIT -1
-            ) GROUP BY kind, name, type, bucket
-        `).bind(start, end, start, trend.bucketSizeDays * DAY_MS).all();
-        for (const row of results) {
+    if (trend.enabled) {
+        for (const row of await getActivity(db, trend, trendOnly)) {
             const channel = normalizeChannel(row.kind);
+            if (row.bucket !== null) addUploadBucket(trend, channel, row.name, row.bucket, row.count);
+            if (trendOnly) continue;
             totalFiles += row.count;
             incrementStat(channelStats, channel, row.count);
             incrementStat(typeStats, row.type || 'None', row.count);
-            if (row.bucket !== null) addUploadBucket(trend, channel, row.name, row.bucket, row.count);
         }
     }
+    if (trendOnly) return { success: true, uploadTrend: finalizeUploadTrend(trend) };
 
     return {
         success: true,
@@ -93,16 +124,17 @@ export async function getNativeFileInfo(db, options = {}) {
 }
 
 export async function getNativeFileMeta(db, channels) {
-    // 上传时按 channel 列走索引。旧记录可能只有 JSON 中的渠道名，需一并计入。
-    const channelFilter = channels
-        ? `AND (channel IN (${channels.map(() => '?').join(',')}) OR channel IS NULL)`
-        : '';
-    const query = db.prepare(`
+    const filter = channels && `IN (${channels.map(() => '?').join(',')})`;
+    // 旧表可能只在 metadata 中记录了渠道，需一并计入。
+    const query = db.prepare(await hasFileSummaries(db) ? `
+        SELECT kind, name, count AS fileCount, usedMB
+        FROM file_usage ${filter ? `WHERE kind ${filter}` : ''}
+    ` : `
         SELECT kind, name, COUNT(*) AS fileCount, SUM(size) AS usedMB FROM (
             SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name,
                    coalesce(CAST(json_extract(metadata, '$.FileSizeBytes') AS REAL) / 1048576,
                             CAST(coalesce(file_size, json_extract(metadata, '$.FileSize'), 0) AS REAL)) AS size
-            FROM files WHERE ${FILE_WHERE} ${channelFilter} LIMIT -1
+            FROM files WHERE ${FILE_WHERE} ${filter ? `AND (channel ${filter} OR channel IS NULL)` : ''} LIMIT -1
         ) GROUP BY kind, name
     `);
     const { results } = await (channels ? query.bind(...channels) : query).all();

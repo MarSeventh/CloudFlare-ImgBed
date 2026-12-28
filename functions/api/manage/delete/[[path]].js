@@ -5,7 +5,7 @@ import { deleteFailed, storageFailure, takeExtraRequest } from '../../../utils/s
 import { DeleteObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { mapConcurrent, resolveBatch, runBatch } from "../../../utils/fileBatch.js";
 import { purgeFileBatch, purgeCFCache, purgeRandomFileListCache, purgePublicFileListCache } from "../../../utils/purgeCache";
-import { removeFileFromIndex, batchRemoveFilesFromIndex } from "../../../utils/indexManager.js";
+import { fileRemovals } from '../../../utils/database/fileChanges.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { isFileId } from '../../../utils/fileId.js';
 import { getSubrequestBudget, isMissingRecord } from '../../../utils/fileExpiryHelpers.js';
@@ -59,8 +59,10 @@ export async function onRequest(context) {
         const fileId = params.path.split(',').join('/');
         const cdnUrl = `https://${url.hostname}/file/${fileId}`;
 
+        const db = getDatabase(env);
+        const removals = fileRemovals(db);
         const result = await deleteFile(env, fileId, cdnUrl, url, {
-            requestBudget: createDeleteRequestBudget(env, 1), force, sourceIdentity,
+            db, removals, requestBudget: createDeleteRequestBudget(env, 1), force, sourceIdentity,
         });
         if (!result.deleted) {
             return Response.json({
@@ -69,9 +71,7 @@ export async function onRequest(context) {
                 status: 400, headers: corsHeaders,
             });
         }
-        // 记录不存在时也可能有残留索引，因此仍需清理。
-        const index = await removeFileFromIndex(context, fileId);
-        if (!index.success) throw new Error('File deleted but index update failed');
+        if (!await removals.flush()) throw new Error('File deleted but index update failed');
 
         return new Response(JSON.stringify({
             success: true,
@@ -126,10 +126,11 @@ async function deletePage(context, payload, budget, identities) {
     const db = getDatabase(env);
     const { fileIds, nextCursor, hasMore = false } = await resolveBatch(db, env, 'delete', payload);
     const batch = { db, strict: true };
+    const removals = fileRemovals(db);
     const requestBudget = createDeleteRequestBudget(env, fileIds.length);
     const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
         const result = await deleteFile(env, fileId, null, url, {
-            requestBudget, batch, force: !!identities, sourceIdentity: identities?.get(fileId),
+            db, removals, requestBudget, batch, force: !!identities, sourceIdentity: identities?.get(fileId),
         });
         return {
             fileId,
@@ -146,10 +147,8 @@ async function deletePage(context, payload, budget, identities) {
     const deleted = details.filter(item => item.success).map(item => item.fileId);
     const missing = details.filter(item => item.success && !item.existed).map(item => item.fileId);
     const failed = details.filter(item => !item.success).map(({ fileId, error, code }) => ({ fileId, error, code }));
-    let indexPending = false;
+    const indexPending = !await removals.flush();
     if (deleted.length) {
-        const index = await batchRemoveFilesFromIndex(context, deleted);
-        indexPending = !index.success;
         const removed = details.filter(item => item.success && item.existed).map(item => item.fileId);
         const directories = removed.map(id => id.split('/').slice(0, -1).join('/'));
         context.waitUntil(purgeFileBatch(env, url.origin, removed, directories));
@@ -192,25 +191,26 @@ export function createDeleteRequestBudget(env, fileCount) {
 }
 
 // Core function to delete one file; for options.requestBudget see deleteStoredFile
-export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
+async function deleteFile(env, fileId, cdnUrl, url, options) {
     if (!isFileId(fileId)) {
         return { deleted: false, existed: false, code: 'INVALID_FILE' };
     }
 
     try {
         // 读取图片信息
-        const db = options.batch?.db ?? getDatabase(env);
+        const { db, removals } = options;
         const img = await fileDatabaseOperation('DATABASE_READ', () => db.getWithMetadata(fileId));
 
         // 如果文件记录不存在，直接返回成功（幂等删除），标记 existed=false 供调用方区分
         if (isMissingRecord(img)) {
             console.warn(`File ${fileId} not found in database, skipping delete`);
+            await removals.remove(fileId, null);
             return { deleted: true, existed: false };
         }
 
         if (options.force) {
             const unchanged = await recordIdentity(fileId, img) === options.sourceIdentity;
-            if (!unchanged || !await fileDatabaseOperation('DATABASE_DELETE', () => db.deleteFileIfUnchanged(fileId, img))) {
+            if (!unchanged || !await fileDatabaseOperation('DATABASE_DELETE', () => removals.remove(fileId, img, { ifUnchanged: true }))) {
                 return { deleted: false, existed: true, code: 'FILE_CHANGED' };
             }
         } else {
@@ -231,7 +231,9 @@ export async function deleteFile(env, fileId, cdnUrl, url, options = {}) {
                     return { deleted: false, existed: true, code: 'FILE_CHANGED' };
                 }
             }
-            await fileDatabaseOperation('DATABASE_DELETE', () => db.deleteFile(fileId, img.metadata));
+            if (!await fileDatabaseOperation('DATABASE_DELETE', () => removals.remove(fileId, img))) {
+                return { deleted: false, existed: true, code: 'FILE_CHANGED' };
+            }
         }
 
         if (!options.batch) {

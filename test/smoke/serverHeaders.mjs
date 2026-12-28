@@ -50,6 +50,8 @@ try {
     const sqlite = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
         sqlite.exec(await readFile(join(fixture, 'database/init.sql'), 'utf8'));
+        sqlite.exec(`CREATE INDEX idx_files_tags ON files(tags);
+            INSERT INTO files(id, metadata) VALUES ('legacy/photo', '{"TimeStamp":1}')`);
         const db = getDatabase({ img_d1: sqlite });
         await db.put('manage@sysConfig@others', JSON.stringify({ webDAV: { enabled: true, username: 'dav-user', password: 'test-password' } }));
         await db.put('blobs/ab/test-image', '', { metadata: { Channel: 'CloudflareR2', FileName: 'image.png', FileType: 'image/png' } });
@@ -88,6 +90,14 @@ try {
         });
     });
 
+    const upgraded = new SqliteD1(join(fixture, 'data/database.sqlite'));
+    try {
+        assert.equal(await upgraded.prepare("SELECT directory FROM files WHERE id='legacy/photo'").first('directory'), 'legacy/');
+        assert.equal(await upgraded.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_files_tags'").first(), null);
+    } finally {
+        upgraded.db.close();
+    }
+
     const cases = [
         ['/', {}, 200],
         ['/index.html', {}, 200],
@@ -119,7 +129,12 @@ try {
             assert.equal(config.serverRuntime, 'node');
             assert.equal(config.supportsIndexRebuild, false);
         }
-        if (path.endsWith('action=info')) assert.equal(JSON.parse(body).databaseType, 'd1');
+        if (path.endsWith('action=info')) {
+            const info = JSON.parse(body);
+            assert.equal(info.databaseType, 'd1');
+            assert.equal(info.database.type, 'SQLite');
+            assert.equal(info.database.status, 'ready');
+        }
         if (path.endsWith('action=rebuild')) assert.match(body, /No action needed/);
         if (path.endsWith('/index/config')) assert.equal(JSON.parse(body).code, 'UNSUPPORTED');
     }

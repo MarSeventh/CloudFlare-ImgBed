@@ -77,6 +77,11 @@ export class KVExpiry {
         return { fileId, record, expiresAt, markerKeys: [key] };
     }
 
+    // 先登记整批过期记录，失败时保留文件和标记以便下次重试。
+    prepareRemoval(targets) {
+        return this.#store.index.recordBatch('batch_remove', { fileIds: targets.map(target => target.fileId) });
+    }
+
     async deleteIfUnchanged({ fileId, record, expiresAt }) {
         // KV 不支持条件删除，删除前再核对一次记录。
         const current = await this.#store.getWithMetadata(fileId);

@@ -3,6 +3,9 @@ import { loadFunction } from './helpers/loadFunction.js';
 import { defaultAIConfig } from '../functions/utils/ai/config.js';
 import { createContext } from './helpers/context.js';
 import { managementFixture } from './helpers/management.js';
+import { sqliteDatabase } from './helpers/database.js';
+import { fileMoves, fileSaves } from '../functions/utils/database/fileChanges.js';
+import * as responses from '../functions/utils/apiResponse.js';
 
 describe('update files', () => {
     let fixture, metadata, rename, move;
@@ -27,6 +30,105 @@ describe('update files', () => {
             env: fixture.env, params: { path: encodeURIComponent(id.replaceAll('/', ',')) },
         });
     }
+
+    it('repairs a failed batch log without rewriting saved records or publishing failed items', async () => {
+        const service = await loadFunction('functions/utils/metadata/fileUpdates.js', { ...fixture.mocks, ...responses });
+        const { db } = fixture;
+        const put = db.put;
+        const writes = [];
+        let available = false;
+        db.put = async (key, ...args) => {
+            if (key.startsWith('manage@index@operation_') && !available) throw new Error('log unavailable');
+            writes.push(key);
+            return put(key, ...args);
+        };
+        const save = repairIndex => service.updateFileMetadataBatch(context('metadata'), [
+            { fileId: 'album/photo.png', repairIndex },
+            { fileId: 'missing.png', repairIndex },
+        ], metadata => {
+            const changed = metadata.Description !== 'cat';
+            metadata.Description = 'cat';
+            return { changed };
+        });
+        const first = await save(false);
+        assert.equal(first.results[0].saved, true);
+        assert.equal(first.results[0].indexPending, true);
+        assert.equal(first.results[1].saved, false);
+        available = true;
+        const retry = await save(true);
+        assert.equal(retry.updated, 0);
+        assert.equal(retry.results[0].indexPending, false);
+        assert.equal(writes.length, 2);
+        assert.equal(writes[0], 'album/photo.png');
+        const log = JSON.parse(await db.get(writes[1]));
+        assert.deepEqual(log.data.files, [{ fileId: 'album/photo.png', metadata: { ...original, Description: 'cat' } }]);
+    });
+
+    it('edits SQL metadata without rewriting the file or resurrecting replaced and deleted records', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            const id = 'album/photo.png';
+            await db.put(id, 'original', { metadata: original });
+            const record = await db.getWithMetadata(id);
+            sqlite.exec(`CREATE TRIGGER forbid_file_rewrite BEFORE UPDATE OF value, timestamp, directory, channel, upload_ip
+                ON files BEGIN SELECT RAISE(ABORT, 'Unexpected file rewrite'); END;`);
+            const edits = fileSaves(db);
+            const changed = { ...original, Tags: ['cat'], Description: 'cat' };
+            assert.equal(await edits.update(id, record, changed), true);
+            assert.equal(await edits.update(id, record, original), false);
+            const edited = await db.getWithMetadata(id);
+            assert.deepEqual(edited, { value: 'original', metadata: changed });
+            await db.deleteFile(id);
+            assert.equal(await edits.update(id, edited, original), false);
+            assert.equal(await db.get(id), null);
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
+    it('checks the original SQL text when editing, moving and deleting legacy JSON', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            const text = String.raw`{ "TimeStamp": 1.0, "FileName": "\u0061.jpg", "Channel": "External" }`;
+            for (const id of ['edit.jpg', 'move.jpg', 'delete.jpg']) {
+                await sqlite.prepare('INSERT INTO files (id, value, metadata) VALUES (?, ?, ?)').bind(id, '', text).run();
+            }
+            const edit = await db.getWithMetadata('edit.jpg');
+            const changed = { ...edit.metadata, FileName: 'b.jpg' };
+            assert.deepEqual(JSON.parse(JSON.stringify(edit)), { value: '', metadata: edit.metadata });
+            assert.equal(await db.updateFileMetadata('edit.jpg', edit, changed), true);
+            assert.equal(await db.moveFile('move.jpg', 'b.jpg', await db.getWithMetadata('move.jpg'), changed), true);
+            const removed = await db.getWithMetadata('delete.jpg');
+            assert.equal(await db.removeFileRecord('delete.jpg', removed), true);
+            assert.equal(await db.removeFileRecord('edit.jpg', edit), false);
+            assert.equal((await db.getWithMetadata('edit.jpg')).metadata.FileName, 'b.jpg');
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
+    it('moves SQL records atomically and leaves both paths intact when a destination appears', async () => {
+        const { db, sqlite } = await sqliteDatabase();
+        try {
+            await db.put('album/photo.png', 'original', { metadata: original });
+            await db.put('taken.png', 'taken', { metadata: { ...original, Directory: '' } });
+            const moves = fileMoves(db);
+            const changed = { ...original, Directory: '', FileName: 'new.png' };
+            const source = await db.getWithMetadata('album/photo.png');
+            await assert.rejects(moves.move('album/photo.png', 'taken.png', source, changed));
+            assert.equal(await db.get('album/photo.png'), 'original');
+            assert.equal(await db.get('taken.png'), 'taken');
+            assert.equal(await moves.move('album/photo.png', 'new.png', source, changed), true);
+            assert.equal(await moves.flush(), true);
+            assert.equal(await db.get('album/photo.png'), null);
+            const row = await sqlite.prepare("SELECT directory, file_name FROM files WHERE id = 'new.png'").first();
+            assert.equal(row.directory, null);
+            assert.equal(row.file_name, changed.FileName);
+            assert.equal((await db.getFileStats()).totalFiles, 2);
+        } finally {
+            sqlite.db.close();
+        }
+    });
 
     it('updates only allowed metadata fields and preserves file content and other metadata', async () => {
         const ctx = context('metadata', { method: 'PATCH', body: {
@@ -205,7 +307,73 @@ describe('update files', () => {
         assert.equal(await fixture.db.get('album/photo.png'), 'record-value');
     });
 
+    it('undoes S3 copies and WebDAV moves when the renamed record cannot be saved', async () => {
+        const source = 'album/photo.png';
+        const target = 'to/photo.png';
+        const operations = [];
+        class HeadObjectCommand {}
+        const moves = await loadFunction('functions/utils/fileMove.js', {
+            ...fixture.mocks, HeadObjectCommand,
+            DeleteObjectCommand: class { constructor({ Key }) { this.key = Key; } },
+            resolveS3Credentials: async () => ({ bucketName: 'photos', key: source }),
+            createS3Client: () => ({
+                async send(command) {
+                    if (command instanceof HeadObjectCommand) throw { $metadata: { httpStatusCode: 404 } };
+                    operations.push(['delete', command.key]);
+                },
+            }),
+            copyS3Object: async (_, bucket, from, to) => operations.push(['copy', from, to]),
+            resolveWebDAVCredentials: async () => ({ baseUrl: 'https://dav.test' }),
+            WebDAVAPI: class {
+                async moveFile(from, to, overwrite) { operations.push(['move', from, to, overwrite]); }
+            },
+        });
+        const route = await loadFunction('functions/api/manage/rename/[[path]].js', { ...fixture.mocks, ...moves });
+        const put = fixture.db.put;
+        fixture.db.put = (id, ...args) => {
+            if (id === target) throw new Error('database unavailable');
+            return put(id, ...args);
+        };
+        for (const record of [{ Channel: 'S3', S3FileKey: source }, { Channel: 'WebDAV', WebDAVFilePath: source }]) {
+            await fixture.seed([{ id: source, metadata: { ...original, ...record } }]);
+            const response = await route.onRequest(context('rename', { body: { newFileId: target } }));
+            assert.equal(response.status, 500);
+            assert.equal(await fixture.db.get(source), 'record-value');
+            assert.equal(await fixture.db.get(target), null);
+        }
+        assert.deepEqual(operations, [
+            ['copy', source, target], ['delete', target],
+            ['move', source, target, false], ['move', target, source, false],
+        ]);
+    });
+
     for (const action of ['rename', 'move']) {
+        it(`rolls back the R2 copy when the SQL source changes during ${action}`, async () => {
+            const { db, sqlite } = await sqliteDatabase();
+            try {
+                const id = 'album/photo.png';
+                const replacement = { ...original, TimeStamp: 456, Channel: 'External' };
+                await db.put(id, '', { metadata: original });
+                const put = fixture.env.img_r2.put;
+                fixture.env.img_r2.put = async (...args) => {
+                    await put(...args);
+                    await db.put(id, '', { metadata: replacement });
+                };
+                const route = await loadFunction(`functions/api/manage/${action}/[[path]].js`, {
+                    ...fixture.mocks, getDatabase: () => db,
+                });
+                const ctx = context(action, { body: { newFileId: 'new/photo.png' }, query: '?dist=new' });
+                assert.equal((await route.onRequest(ctx)).status, 409);
+                assert.deepEqual((await db.getWithMetadata(id)).metadata, replacement);
+                assert.equal(await db.get('new/photo.png'), null);
+                assert.equal(fixture.objects.has('new/photo.png'), false);
+                assert.equal(fixture.objects.get(id), 'file-content');
+                assert.deepEqual(fixture.purges, []);
+            } finally {
+                sqlite.db.close();
+            }
+        });
+
         it(`preserves the source when ${action} cannot copy the R2 object`, async () => {
             fixture.env.img_r2.put = async () => { throw new Error('storage unavailable'); };
             const ctx = context(action, { body: { newFileId: 'new.png' }, query: '?dist=new' });

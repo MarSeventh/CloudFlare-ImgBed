@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { sqliteDatabase } from './helpers/database.js';
 import { loadFunction } from './helpers/loadFunction.js';
+import { managementFixture } from './helpers/management.js';
+import { createContext } from './helpers/context.js';
 
 describe('native file statistics', () => {
     let sqlite, db, context;
@@ -66,6 +68,62 @@ describe('native file statistics', () => {
         assert.equal(info.channelStats.S3, 5);
         assert.deepEqual(info.uploadTrend.total, [2, 0, 0, 0, 1]);
         assert.equal(info.uploadTrend.groupBy.channelName.series[0].name, 'S3');
+    });
+
+    it('reads only the activity range for date changes and respects sub-quarter-hour offsets', async () => {
+        const start = Date.parse('2026-03-01T00:00:00+05:45');
+        for (const delta of [-60000, -1, 0, 60000, 86399999, 86400000]) {
+            await db.put(String(delta), '', { metadata: { Channel: 'S3', TimeStamp: start + delta } });
+        }
+        const options = { startDate: '2026-03-01', endDate: '2026-03-01', timezoneOffset: -345 };
+        const { uploadTrend } = await db.getFileStats(options);
+        assert.deepEqual(uploadTrend.total, [3]);
+        const queries = [];
+        const prepare = sqlite.prepare.bind(sqlite);
+        sqlite.prepare = sql => {
+            queries.push(sql);
+            return prepare(sql);
+        };
+        const trend = await db.getFileStats({ ...options, trendOnly: true });
+        assert.deepEqual(trend, { success: true, uploadTrend });
+        assert.equal(queries.length, 1);
+        assert.match(queries[0], /FROM file_activity WHERE slot >= \? AND slot < \?/);
+
+        const exact = await db.getFileStats({ ...options, timezoneOffset: -346, trendOnly: true });
+        assert.deepEqual(exact.uploadTrend.total, [4]);
+        assert.match(queries.at(-1), /FROM files/);
+    });
+
+    it('keeps reporting live totals until the SQL summaries are ready', async () => {
+        await db.put('photos/a.jpg', '', { metadata: {
+            Directory: 'photos/', Channel: 'S3', ChannelName: 'backup', TimeStamp: 1, FileSizeBytes: 524288,
+        } });
+        sqlite.exec('DELETE FROM file_summary_state; DELETE FROM file_directories; DELETE FROM file_activity; DELETE FROM file_usage;');
+        const before = await db.getFileStats();
+        assert.equal(before.totalFiles, 1);
+        assert.equal(before.directoryStats['photos/'], 1);
+        const usage = await db.getFileMeta({ channels: ['S3'] });
+        assert.equal(usage.channelStats['S3:backup'].usedMB, 0.5);
+        sqlite.exec('INSERT INTO file_summary_state (ready) VALUES (1)');
+        const after = await db.getFileStats();
+        assert.deepEqual(after.uploadTrend, before.uploadTrend);
+        assert.deepEqual(after.directoryStats, before.directoryStats);
+        assert.deepEqual((await db.getFileMeta()).channelStats, usage.channelStats);
+    });
+
+    it('serves trend-only requests from a KV snapshot without replacing missing data with zeroes', async () => {
+        const fixture = await managementFixture();
+        const route = await loadFunction('functions/api/manage/list.js', fixture.mocks);
+        await fixture.seed([{ id: 'image.png', metadata: { TimeStamp: Date.parse('2026-03-01'), Channel: 'S3' } }]);
+        const url = 'https://test/api/manage/list?action=info&trendOnly=true&trendStartDate=2026-03-01&trendEndDate=2026-03-02';
+        const response = await route.onRequest(createContext(url));
+        const data = await response.json();
+        assert.deepEqual(data.uploadTrend.total, [1, 0]);
+        assert.equal(data.totalFiles, undefined);
+        assert.equal(data.directoryStats, undefined);
+        await fixture.db.delete('manage@index_0');
+        await fixture.db.delete('image.png');
+        assert.equal((await route.onRequest(createContext(url))).status, 503);
     });
 
     it('checks all quota limits with one query and accepts older KV statistics', async () => {

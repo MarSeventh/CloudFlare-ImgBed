@@ -217,6 +217,8 @@ describe('authentication and permission boundaries', () => {
         for (const [path, permission] of [
             ['/api/manage/list', 'list'], ['/api/manage/list/', 'list'],
             ['/api/manage/list?action=info', 'list'],
+            ['/api/manage/list?action=database-status', 'list'],
+            ['/api/manage/list?action=database-retry', 'manage'],
             ['/api/manage/list?action=index-storage-stats', 'list'],
             ['/api/manage/list?action=merge-operations', 'list'],
             ['/api/manage/list?action=rebuild', 'manage'],

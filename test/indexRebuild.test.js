@@ -2,9 +2,7 @@ import assert from 'node:assert/strict';
 import { onRequest as config } from '../functions/api/manage/batch/index/config.js';
 import { onRequest as chunk } from '../functions/api/manage/batch/index/chunk.js';
 import { onRequest as finalize } from '../functions/api/manage/batch/index/finalize.js';
-import {
-    readIndex, getIndexInfo, getDirectoryTree, addFileToIndex, batchMoveFilesInIndex, removeFileFromIndex
-} from '../functions/utils/indexManager.js';
+import { readIndex, getIndexInfo, getDirectoryTree } from '../functions/utils/indexManager.js';
 import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import { createContext } from './helpers/context.js';
 import { memoryDatabase } from './helpers/loadFunction.js';
@@ -62,7 +60,7 @@ describe('KV index updates', () => {
             totalCount: 0, chunkCount: 0, keys: [], version: 'original', lastUpdated: 1, applied: { '1_old': 1 },
         }));
         await db.put(old, '{}');
-        await addFileToIndex(ctx, 'new.png', { TimeStamp: 2, Channel: 'CloudflareR2' });
+        await getDatabase(ctx.env).index.record('add', { fileId: 'new.png', metadata: { TimeStamp: 2, Channel: 'CloudflareR2' } });
         const list = db.list;
         const stale = await list({ prefix: 'manage@index@operation_' });
         assert.equal((await getIndexInfo(ctx)).totalFiles, 1);
@@ -88,7 +86,7 @@ describe('KV index updates', () => {
         await db.put(key, JSON.stringify(meta));
         await getDatabase(ctx.env).index.maintain({ scheduled: true });
         assert.equal(JSON.parse(await db.get(key)).retired[old], undefined);
-        await removeFileFromIndex(ctx, 'new.png');
+        await getDatabase(ctx.env).index.record('remove', { fileId: 'new.png' });
         assert.equal((await getIndexInfo(ctx)).totalFiles, 0);
         assert.equal(JSON.parse(await db.get(key)).retired[old], undefined);
     });
@@ -163,9 +161,10 @@ describe('KV index updates', () => {
         await db.delete('b');
         await db.put('c', '', { metadata: { TimeStamp: 3 } });
         await db.put('d', '', { metadata: { TimeStamp: 2 } });
-        await removeFileFromIndex(ctx, 'a');
-        await batchMoveFilesInIndex(ctx, [{ originalFileId: 'b', newFileId: 'c', metadata: { TimeStamp: 3 } }]);
-        await addFileToIndex(ctx, 'd', { TimeStamp: 2 });
+        const { index } = getDatabase(env);
+        await index.record('remove', { fileId: 'a' });
+        await index.record('batch_move', { operations: [{ originalFileId: 'b', newFileId: 'c', metadata: { TimeStamp: 3 } }] });
+        await index.record('add', { fileId: 'd', metadata: { TimeStamp: 2 } });
         const published = await call(finalize, env, { sessionId, totalChunks: 1, totalFiles: 3 });
         assert.equal(published.indexedCount, 2);
         assert.equal(JSON.parse(await db.get('manage@index@meta')).totalCount, 2);
@@ -179,7 +178,7 @@ describe('KV index updates', () => {
         const files = ['a', 'b', 'c'].map(id => ({ id, metadata: { TimeStamp: 1 } }));
         await db.put('manage@index@meta', JSON.stringify({ totalCount: 3, chunkCount: 1 }));
         await db.put('manage@index_0', JSON.stringify(files));
-        await addFileToIndex(ctx, 'a', { TimeStamp: 1, Tags: ['edited'] });
+        await getDatabase(ctx.env).index.record('add', { fileId: 'a', metadata: { TimeStamp: 1, Tags: ['edited'] } });
         const page = await readIndex(ctx, { count: 2 });
         assert.deepEqual(page.files.map(file => file.id), ['a', 'b']);
         assert.deepEqual(page.files[0].metadata.Tags, ['edited']);
@@ -194,7 +193,7 @@ describe('KV index updates', () => {
         const file = (id, TimeStamp) => ({ id, metadata: { TimeStamp } });
         await db.put('manage@index_0', JSON.stringify([file('a/1', 4), file('a/sub/2', 3)]));
         await db.put('manage@index_1', JSON.stringify([file('a/3', 2), file('b/4', 1)]));
-        await addFileToIndex(ctx, 'a/1', { TimeStamp: 5 });
+        await getDatabase(ctx.env).index.record('add', { fileId: 'a/1', metadata: { TimeStamp: 5 } });
         await getDatabase(ctx.env).index.merge();
         assert.equal(JSON.parse(await db.get(key)).keys[1], 'manage@index_1');
         const page = await readIndex(ctx, { directory: 'a', count: 2 });

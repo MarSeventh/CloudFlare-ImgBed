@@ -1,5 +1,5 @@
 // 只在数据库调用边界分类。渠道的 429 和站点网关的 429 由各自的请求层处理。
-function databaseFailure(error, fallback) {
+export function databaseFailure(error, fallback) {
     const message = [error?.message, error?.cause?.message].join(' ');
     if (/\bD1(?:_ERROR)?\b/i.test(message) && /exceeded|reached|exhausted/i.test(message)
         && /daily|today|per day/i.test(message)) {

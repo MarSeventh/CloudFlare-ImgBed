@@ -1,6 +1,5 @@
 import { getDatabase } from './databaseAdapter.js';
 import { fetchOthersConfig, fetchUploadConfig } from './sysConfig.js';
-import { batchRemoveFilesFromIndex } from './indexManager.js';
 import { countStorageDeleteRequests, deleteStoredFile } from '../api/manage/delete/[[path]].js';
 import {
     FIXED_SUBREQUESTS, getSubrequestBudget, resolveExpiresAt
@@ -105,10 +104,7 @@ export async function cleanupExpiredFiles(context, { now = Date.now(), limit } =
         return { deleted: 0, failed, hasMore };
     }
 
-    // 先移除索引：之后删除失败时文件已到期不可访问，下次清理会再次移除；
-    // 反过来先删记录，索引移除失败后就没有可重试的线索
-    const indexResult = await batchRemoveFilesFromIndex(context, targets.map(target => target.fileId));
-    if (!indexResult.success) {
+    if (expiry.prepareRemoval && !await expiry.prepareRemoval(targets)) {
         return { deleted: 0, failed: failed + targets.length, hasMore };
     }
 

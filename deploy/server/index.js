@@ -9,11 +9,13 @@ import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getConnInfo } from '@hono/node-server/conninfo';
 import { readFile } from 'node:fs/promises';
-import { existsSync, readFileSync, readdirSync, statSync, mkdirSync } from 'fs';
+import { existsSync, readFileSync, statSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { lookup as dnsLookup } from 'dns/promises';
 import { SqliteD1 } from './sqliteD1.js';
+import { prepareRuntimeSchema } from '../../database/runtimeSchema.js';
+import { runDatabaseMigrations } from '../../database/migrate.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
 import { startMaintenanceTimer } from './maintenance.js';
@@ -88,33 +90,11 @@ mkdirSync(DATA_DIR, { recursive: true });
 
 const sqliteD1 = new SqliteD1(join(DATA_DIR, 'database.sqlite'));
 
-// 执行初始化 SQL
-const initSqlPath = join(ROOT_DIR, 'database', 'init.sql');
-if (existsSync(initSqlPath)) {
-    const initSql = readFileSync(initSqlPath, 'utf8');
-    try {
-        sqliteD1.exec(initSql);
-        console.log('Database initialized successfully');
-    } catch (e) {
-        console.log('Database init:', e.message);
-    }
-}
-
-// 执行数据库迁移
-const migrationsDir = join(ROOT_DIR, 'database', 'migrations');
-if (existsSync(migrationsDir)) {
-    const migrations = readdirSync(migrationsDir).filter(f => f.endsWith('.sql')).sort();
-    for (const migration of migrations) {
-        try {
-            const sql = readFileSync(join(migrationsDir, migration), 'utf8');
-            sqliteD1.exec(sql);
-            console.log(`Migration ${migration}: OK`);
-        } catch (e) {
-            // 忽略已执行的迁移（如列已存在等）
-            console.log(`Migration ${migration}: ${e.message}`);
-        }
-    }
-}
+// 启动只等待表结构就绪。保留 SQLite 旧版本的快照清理，数据回填由后台任务继续。
+await prepareRuntimeSchema(sqliteD1);
+sqliteD1.exec(readFileSync(join(ROOT_DIR, 'database/migrations/v2.8.0_use_native_file_indexes.sql'), 'utf8'));
+runDatabaseMigrations({ img_d1: sqliteD1, SERVER_RUNTIME: 'node' })
+    .catch(() => console.error('Database maintenance unavailable'));
 
 // ==================== 初始化 R2 存储 ====================
 
