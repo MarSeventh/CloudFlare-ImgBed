@@ -49,7 +49,11 @@ jobs:
         run: npm run test:edgeone
 
       - name: Build Pages Functions
-        run: npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build
+        run: |
+          CF_PAGES=1 node deploy/profiles/postinstall.mjs
+          npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build
+          # Hosted Pages still uses Wrangler 3, which cannot load SQL modules.
+          test -z "$(find data/ci-pages-build -name '*.sql' -print -quit)"
 
   registry-archive:
     name: Verify frontend npm archive (read-only)

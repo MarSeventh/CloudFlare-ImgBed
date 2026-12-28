@@ -6,6 +6,7 @@ node_modules
 /deploy/worker/worker-secrets.json
 /deploy/edgeone/dist/
 /frontend-dist/.sanyue-build.json
+/database/runtimeSchema.js
 .DS_Store
 
 *.sqlite

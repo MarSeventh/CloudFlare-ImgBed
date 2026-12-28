@@ -14,7 +14,7 @@ import { join, resolve, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { lookup as dnsLookup } from 'dns/promises';
 import { SqliteD1 } from './sqliteD1.js';
-import { prepareRuntimeSchema } from '../../database/runtimeSchema.js';
+import { prepareRuntimeSchema } from '../../database/runtimeSchema/index.js';
 import { runDatabaseMigrations } from '../../database/migrate.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';

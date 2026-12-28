@@ -198,7 +198,8 @@ export async function runBlockingMigrations(env, maxBatches = 1) {
 
 export async function prepareRuntimeDatabase(env) {
     if (!env.img_url?.get && env.SERVER_RUNTIME !== 'node') {
-        const { prepareRuntimeSchema } = await import('./runtimeSchema.js');
+        // Pages 优先加载构建时内联 SQL 的 runtimeSchema.js，其余平台使用目录入口。
+        const { prepareRuntimeSchema } = await import('./runtimeSchema');
         await prepareRuntimeSchema(env.img_d1);
     }
     return runBlockingMigrations(env);

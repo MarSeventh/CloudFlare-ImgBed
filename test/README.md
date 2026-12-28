@@ -12,7 +12,7 @@ From the repository root, use the latest Node.js 24 LTS patch release and the lo
 | `npm run test:edgeone` | Build the EdgeOne cloud functions and exercise routes, D1 over HTTP, upload limits, file access, and maintenance in isolation |
 | `npm run test:server` | Production module imports, the generated Worker entry, and requests to the Node server over loopback HTTP |
 | `npm run test:registry` | Build identity, contents of the frontend npm package, and publication decisions |
-| `npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build` | Whether Pages Functions bundle successfully |
+| `CF_PAGES=1 node deploy/profiles/postinstall.mjs` followed by `npx --no-install wrangler pages functions build functions --outdir data/ci-pages-build` | Verify that Pages Functions bundle without separate SQL modules |
 
 For one module, run `npx --no-install mocha test/delete.test.js`. Use `--grep` to select a particular behavior. The main regression workflow also packs and verifies the frontend archive in a separate job without publishing it.
 
