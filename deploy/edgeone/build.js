@@ -54,7 +54,7 @@ async function bundle(output, token, runtimeEnv, target, entries) {
         external: edge ? [] : ['node:dns/promises'],
         bundle: true,
         minify: true,
-        inject: [join(here, 'cache.js')],
+        inject: edge ? [join(here, 'cache.js'), join(here, 'fetch.js')] : [join(here, 'cache.js')],
         // 仅注入服务端函数。独立 build:edgeone 不读取或持久化部署密钥。
         define: {
             DEPLOYMENT_ENV: JSON.stringify(runtimeEnv) ?? 'undefined',

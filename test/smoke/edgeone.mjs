@@ -89,12 +89,14 @@ const db = getDatabase({ img_d1: sqlite });
 const output = await mkdtemp(join(tmpdir(), 'imgbed-edgeone-'));
 const originalFetch = globalThis.fetch;
 const parts = [];
+const edgeRequests = new Set();
 let merged = false;
 let unavailable = false;
 
 async function remoteFetch(input, init) {
     const request = new Request(input, init);
     const url = new URL(request.url);
+    if (init?.eo?.timeoutSetting?.connectTimeout === 10000) edgeRequests.add(url.hostname);
     if (url.hostname === 'api.cloudflare.com') {
         assert.equal(url.pathname, '/client/v4/accounts/account/d1/database/database/query');
         assert.equal(request.headers.get('authorization'), 'Bearer test-token');
@@ -242,10 +244,12 @@ async function verify() {
     const file = await db.getWithMetadata(id);
     assert.equal(file.metadata.UploadIP, '192.0.2.1');
     assert.equal(file.metadata.FileSizeBytes, config.uploadLimits.chunkSize + 1);
+    assert.equal(edgeRequests.size, 0);
     const head = await call(edge, src, { method: 'HEAD' });
     assert.equal(head.headers.get('X-File-Size'), String(file.metadata.FileSizeBytes));
     const response = await call(edge, src);
     assert.equal(response.status, 200);
+    assert.deepEqual(edgeRequests, new Set(['api.cloudflare.com', 'storage.test']));
     const bytes = new Uint8Array(await response.arrayBuffer());
     assert.equal(bytes.length, file.metadata.FileSizeBytes);
     assert.equal(bytes[0], 1);
