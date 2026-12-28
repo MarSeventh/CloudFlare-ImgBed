@@ -8,5 +8,10 @@ export function prepareUploadForm(request, pathname) {
     if (!/^multipart\/form-data\s*(?:;|$)/i.test(contentType)) return;
 
     // 解析库默认限制为 2 MiB，保留现有平台和存储渠道的大小限制。
-    request.formData = () => parseFormData(request, { maxFileSize: Infinity });
+    // @hono/node-server 的 Request 原型将 formData 设为只读，直接赋值会抛出 TypeError。
+    Object.defineProperty(request, 'formData', {
+        value: () => parseFormData(request, { maxFileSize: Infinity }),
+        configurable: true,
+        writable: true,
+    });
 }
