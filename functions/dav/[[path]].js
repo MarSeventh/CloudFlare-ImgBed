@@ -25,7 +25,7 @@ export async function onRequest(context) {
     switch (modifiedRequest.method) {
         case 'OPTIONS': return handleOptions(modifiedRequest);
         case 'PROPFIND': return handlePropfind(modifiedRequest, env);
-        case 'PUT': return handlePut(modifiedRequest, env);
+        case 'PUT': return handlePut(modifiedRequest, env, context.data?.readUploadFile);
         case 'DELETE': return handleDelete(modifiedRequest, env);
         case 'GET':
         case 'HEAD': return handleGet(modifiedRequest, env);
@@ -147,6 +147,7 @@ async function handleGet(request, env) {
 
             const fileResponse = await fetch(fileUrl.toString(), { method: request.method });
 
+            if (fileResponse.status === 413) return fileResponse;
             if (request.method !== 'HEAD' && !fileResponse.ok) {
                  return new Response('File not found', { status: fileResponse.status, statusText: fileResponse.statusText });
             }
@@ -159,7 +160,7 @@ async function handleGet(request, env) {
     }
 }
 
-async function handlePut(request, env) {
+async function handlePut(request, env, readUploadFile) {
     const fullPath = decodeURIComponent(new URL(request.url).pathname.substring(1));
     if (!fullPath || fullPath.endsWith('/')) {
         return new Response('Invalid file name', { status: 400 });
@@ -183,7 +184,8 @@ async function handlePut(request, env) {
             .replace(/\/+$/, '');
     }
     
-    const fileContent = await request.blob();
+    const fileContent = await (readUploadFile ? readUploadFile(request) : request.blob());
+    if (fileContent instanceof Response) return fileContent;
     const formData = new FormData();
     formData.append('file', fileContent, fileName);
 
@@ -209,7 +211,8 @@ async function handlePut(request, env) {
             body: formData,
             headers: await getApiHeaders(env)
         });
-        const result = await response.json(); 
+        if (response.status === 413) return response;
+        const result = await response.json();
         if (response.ok && Array.isArray(result) && result.length > 0 && result[0].src) {
             return new Response(null, { status: 201 }); // Created
         } else {

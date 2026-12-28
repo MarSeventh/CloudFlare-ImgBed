@@ -132,8 +132,6 @@ export async function onRequest(context) {  // Contents of context object
         });
     }
 
-    const redirect = data?.redirectLargeFile?.(url, imgRecord.metadata);
-    if (redirect) return redirect;
     return withEtag(await serveFileContent(context, imgRecord, fileId, encodedFileName, fileType), etag);
 }
 

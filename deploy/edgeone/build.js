@@ -36,31 +36,24 @@ function maintenanceCron(value) {
     return cron;
 }
 
-function includeRoute(path, edge) {
-    // 文件路由共用同一套访问检查，大文件在边缘函数中流式返回。
-    if (path === '/file/') return true;
-    return edge ? path === '/random' : path !== '/random';
-}
-
-async function bundle(output, token, runtimeEnv, target, entries) {
-    const edge = target === 'edge';
-    const directory = join(output, target + '-functions');
+async function bundle(output, token, runtimeEnv, entries) {
+    const directory = join(output, 'cloud-functions');
     const helper = join(directory, 'runtime.mjs');
     await build({
         absWorkingDir: root,
-        entryPoints: [join(here, target + '.js')],
+        entryPoints: [join(here, 'cloud.js')],
         outfile: helper,
         format: 'esm',
-        platform: 'browser', // 两端统一使用基于 fetch 的 AWS SDK 和 libSQL 客户端。
+        platform: 'browser', // 使用基于 fetch 的 AWS SDK 和 libSQL 客户端。
         target: 'es2022',
-        external: edge ? [] : ['node:dns/promises'],
+        external: ['node:dns/promises'],
         bundle: true,
         minify: true,
-        inject: edge ? [join(here, 'cache.js'), join(here, 'fetch.js')] : [join(here, 'cache.js')],
+        inject: [join(here, 'cache.js')],
         // 仅注入服务端函数。独立 build:edgeone 不读取或持久化部署密钥。
         define: {
             DEPLOYMENT_ENV: JSON.stringify(runtimeEnv) ?? 'undefined',
-            ...(!edge && { MAINTENANCE_TOKEN: JSON.stringify(token) }),
+            MAINTENANCE_TOKEN: JSON.stringify(token),
         },
         alias: {
             '@cloudflare/pages-plugin-sentry': './deploy/server/mocks/sentry-plugin.js',
@@ -71,7 +64,8 @@ async function bundle(output, token, runtimeEnv, target, entries) {
             setup(builder) {
                 builder.onResolve({ filter: /^imgbed:routes$/ }, () => ({ path: 'routes', namespace: 'imgbed' }));
                 builder.onLoad({ filter: /.*/, namespace: 'imgbed' }, () => ({
-                    contents: renderRoutes(path => includeRoute(path, edge)),
+                    // HF Dataset 小文件走普通上传，云函数不提供大文件直传接口。
+                    contents: renderRoutes(path => !path.startsWith('/upload/huggingface/')),
                     resolveDir: here,
                 }));
             },
@@ -103,16 +97,16 @@ export async function buildEdgeOne(output, frontend, runtimeEnv, cronExpression)
             return !name.startsWith('.') && name !== '_headers' && !name.endsWith('.gz') && !name.endsWith('.map');
         },
     });
-    await bundle(output, token, runtimeEnv, 'cloud', {
+    await bundle(output, token, runtimeEnv, {
         'api/[[path]]': 'cloud',
-        'file/[[path]]': 'cloudFile',
+        'file/[[path]]': 'cloud',
+        'random/index': 'cloud',
         'upload/index': 'cloud',
         'upload/[[path]]': 'cloud',
         'dav/index': 'cloud',
         'dav/[[path]]': 'cloud',
         ...(cron && { maintenance: 'maintenance' }),
     });
-    await bundle(output, token, runtimeEnv, 'edge', { 'file-stream/[[path]]': 'edge', 'random/index': 'edge' });
 
     // 定时请求不接受外部任意调用，令牌仅保存在本次部署的私有配置和云函数中。
     const config = {

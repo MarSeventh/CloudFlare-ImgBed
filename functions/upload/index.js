@@ -72,7 +72,9 @@ async function handleUpload(context) {
 
     // 上传入口只读取一次正文，部署端可按运行时提供兼容解析器。
     try {
-        context.formdata = await (data?.parseUploadForm ? data.parseUploadForm(request) : request.formData());
+        const form = await (data?.parseUploadForm ? data.parseUploadForm(request) : request.formData());
+        if (form instanceof Response) return form;
+        context.formdata = form;
     } catch {
         return createResponse('Error: Invalid upload form', { status: 400 });
     }

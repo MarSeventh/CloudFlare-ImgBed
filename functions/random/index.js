@@ -70,8 +70,15 @@ export async function onRequest(context) {
     const type = requestUrl.searchParams.get('type');
     if (type === 'img') {
         const image = await fetch(requestUrl.origin + path);
+        if (!image.ok) {
+            responseHeaders.set('Cache-Control', 'no-store');
+            responseHeaders.set('Content-Type', 'text/plain; charset=utf-8');
+            return new Response(image.body, { status: image.status, headers: responseHeaders });
+        }
+        const length = image.headers.get('Content-Length');
+        if (length && !image.headers.has('Content-Encoding')) responseHeaders.set('Content-Length', length);
         responseHeaders.set('Content-Type', image.headers.get('content-type') || 'image/jpeg');
-        return new Response(await image.blob(), { headers: responseHeaders });
+        return new Response(image.body, { headers: responseHeaders });
     }
     const url = type === 'url' ? requestUrl.origin + path : path;
     const body = requestUrl.searchParams.get('form') === 'text' ? url : JSON.stringify({ url });

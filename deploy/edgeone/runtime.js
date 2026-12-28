@@ -1,9 +1,7 @@
 import { createRemoteD1 } from '../common/remoteD1.js';
 import { dispatch } from '../common/dispatch.js';
 import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
-
-// 为 multipart 表单预留空间，同时满足 S3 非末分片至少 5 MiB 的要求。
-const uploadLimits = { singleFileSize: 5 * 1024 * 1024, chunkSize: 5 * 1024 * 1024 };
+import { limitFileResponse, parseUploadForm, readUploadFile, uploadLimits } from './limits.js';
 
 function clientRequest({ request, clientIp }) {
     // 上传 IP 和封禁判断只使用平台提供的客户端地址。
@@ -27,7 +25,7 @@ export function bindings(platformEnv) {
     return env;
 }
 
-export async function handleRequest(event, routes, { dnsLookup, parseUploadForm, redirectLargeFile } = {}) {
+export async function handleRequest(event, routes, dnsLookup) {
     const pending = [];
     function waitUntil(task) {
         if (typeof event.waitUntil === 'function') return event.waitUntil(task);
@@ -41,14 +39,16 @@ export async function handleRequest(event, routes, { dnsLookup, parseUploadForm,
     } catch {
         return withProjectHeaders(new Response('Check the remote database configuration', { status: 503 }));
     }
-    if (dnsLookup) env.DNS_LOOKUP = dnsLookup;
+    env.DNS_LOOKUP = dnsLookup;
     try {
         const data = {
-            serverRuntime: 'edgeone', uploadLimits, imageResizing: false, parseUploadForm,
-            fileSnapshot: true, redirectLargeFile,
+            serverRuntime: 'edgeone', imageResizing: false, fileSnapshot: true,
+            uploadLimits, parseUploadForm, readUploadFile,
         };
-        const response = await dispatch(routes, clientRequest(event), env, data, waitUntil);
-        const result = withProjectHeaders(response ?? new Response('Not Found', { status: 404 }));
+        const request = clientRequest(event);
+        const response = await dispatch(routes, request, env, data, waitUntil);
+        if (!response) return withProjectHeaders(new Response('Not Found', { status: 404 }));
+        const result = withProjectHeaders(await limitFileResponse(request, response));
         // EdgeOne 在出口将 HEAD 响应长度改成 0，额外保留上游给出的长度。
         const length = result.headers.get('Content-Length');
         if (event.request.method === 'HEAD' && result.status === 200 && length) {
