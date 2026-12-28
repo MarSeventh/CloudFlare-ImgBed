@@ -27,7 +27,7 @@ export function bindings(platformEnv) {
     return env;
 }
 
-export async function handleRequest(event, routes, { dnsLookup, parseUploadForm } = {}) {
+export async function handleRequest(event, routes, { dnsLookup, parseUploadForm, redirectLargeFile } = {}) {
     const pending = [];
     function waitUntil(task) {
         if (typeof event.waitUntil === 'function') return event.waitUntil(task);
@@ -43,13 +43,25 @@ export async function handleRequest(event, routes, { dnsLookup, parseUploadForm 
     }
     if (dnsLookup) env.DNS_LOOKUP = dnsLookup;
     try {
-        const data = { serverRuntime: 'edgeone', uploadLimits, imageResizing: false, parseUploadForm };
+        const data = {
+            serverRuntime: 'edgeone', uploadLimits, imageResizing: false, parseUploadForm,
+            fileSnapshot: true, redirectLargeFile,
+        };
         const response = await dispatch(routes, clientRequest(event), env, data, waitUntil);
-        return withProjectHeaders(response ?? new Response('Not Found', { status: 404 }));
+        const result = withProjectHeaders(response ?? new Response('Not Found', { status: 404 }));
+        // EdgeOne 在出口将 HEAD 响应长度改成 0，额外保留上游给出的长度。
+        const length = result.headers.get('Content-Length');
+        if (event.request.method === 'HEAD' && result.status === 200 && length) {
+            result.headers.set('X-File-Size', length);
+            result.headers.append('Access-Control-Expose-Headers', 'X-File-Size');
+        }
+        return result;
     } catch (error) {
         const unavailable = error.message === 'Database unavailable';
         const status = unavailable ? 503 : 500;
-        return withProjectHeaders(new Response(unavailable ? error.message : 'Request failed', { status }));
+        return withProjectHeaders(new Response(unavailable ? error.message : 'Request failed', {
+            status, headers: { 'Cache-Control': 'no-store' },
+        }));
     } finally {
         while (pending.length) await Promise.all(pending.splice(0));
     }

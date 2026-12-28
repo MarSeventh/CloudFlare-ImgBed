@@ -90,6 +90,7 @@ const output = await mkdtemp(join(tmpdir(), 'imgbed-edgeone-'));
 const originalFetch = globalThis.fetch;
 const parts = [];
 const edgeRequests = new Set();
+let queries = 0;
 let merged = false;
 let unavailable = false;
 
@@ -98,6 +99,7 @@ async function remoteFetch(input, init) {
     const url = new URL(request.url);
     if (init?.eo?.timeoutSetting?.connectTimeout === 10000) edgeRequests.add(url.hostname);
     if (url.hostname === 'api.cloudflare.com') {
+        queries++;
         assert.equal(url.pathname, '/client/v4/accounts/account/d1/database/database/query');
         assert.equal(request.headers.get('authorization'), 'Bearer test-token');
         if (unavailable) return new Response('private error', { status: 429 });
@@ -185,7 +187,8 @@ async function verify() {
     const load = async route => (await import(pathToFileURL(join(output, route + '.js')))).onRequest;
     const api = await load('cloud-functions/api/[[path]]');
     const upload = await load('cloud-functions/upload/index');
-    const edge = await load('edge-functions/file/[[path]]');
+    const cloudFile = await load('cloud-functions/file/[[path]]');
+    const edge = await load('edge-functions/file-stream/[[path]]');
     const maintenance = await load('cloud-functions/maintenance');
     const dav = await load('cloud-functions/dav/index');
     function call(handler, path, init = {}, config = {}) {
@@ -245,10 +248,19 @@ async function verify() {
     assert.equal(file.metadata.UploadIP, '192.0.2.1');
     assert.equal(file.metadata.FileSizeBytes, config.uploadLimits.chunkSize + 1);
     assert.equal(edgeRequests.size, 0);
-    const head = await call(edge, src, { method: 'HEAD' });
+    queries = 0;
+    const head = await call(cloudFile, src, { method: 'HEAD' });
     assert.equal(head.headers.get('X-File-Size'), String(file.metadata.FileSizeBytes));
-    const response = await call(edge, src);
+    assert.equal(queries, 1);
+    const redirect = await call(cloudFile, src + '?download=true');
+    const stream = src.replace('/file/', '/file-stream/');
+    assert.equal(redirect.status, 307);
+    assert.equal(redirect.headers.get('Location'), stream + '?download=true');
+    assert.equal(redirect.headers.get('Cache-Control'), 'no-store');
+    queries = 0;
+    const response = await call(edge, stream);
     assert.equal(response.status, 200);
+    assert.equal(queries, 1);
     assert.deepEqual(edgeRequests, new Set(['api.cloudflare.com', 'storage.test']));
     const bytes = new Uint8Array(await response.arrayBuffer());
     assert.equal(bytes.length, file.metadata.FileSizeBytes);
@@ -256,11 +268,14 @@ async function verify() {
     assert.equal(bytes.at(-1), 2);
     assert.equal(await db.get('upload_session_' + fields.uploadId), null);
     await db.put('manage@sysConfig@security', JSON.stringify({ access: { imageTransformEnabled: true } }));
-    assert.equal((await call(edge, src + '?width=100')).status, 501);
-    assert.equal((await call(edge, src + '?width=100&fallback=original')).status, 200);
+    assert.equal((await call(cloudFile, src + '?width=100')).status, 501);
+    assert.equal((await call(edge, stream + '?width=100&fallback=original')).status, 200);
 
     await db.put('expired.jpg', '', { metadata: { Channel: 'External', TimeStamp: 1, ExpiresAt: 2 } });
-    assert.equal((await call(edge, '/file/expired.jpg')).status, 404);
+    for (const [handler, prefix] of [[cloudFile, '/file/'], [edge, '/file-stream/']]) {
+        assert.equal((await call(handler, prefix + 'expired.jpg')).status, 404);
+        assert.equal((await call(handler, prefix + 'manage@sysConfig@security')).status, 404);
+    }
     const { schedules } = JSON.parse(await readFile(join(output, 'edgeone.json'), 'utf8'));
     assert.equal(schedules[0].cron, '0 2 * * *');
     assert.equal((await call(maintenance, '/maintenance', { method: 'POST', body: '{}' })).status, 403);
@@ -275,9 +290,11 @@ async function verify() {
     const originalError = console.error;
     try {
         console.error = (...args) => logs.push(args.join(' '));
-        const denied = await call(edge, src);
-        assert.equal(denied.status, 503);
-        assert.doesNotMatch(await denied.text(), /private error|test-token/);
+        for (const [handler, path] of [[cloudFile, src], [edge, stream]]) {
+            const denied = await call(handler, path);
+            assert.equal(denied.status, 503);
+            assert.doesNotMatch(await denied.text(), /private error|test-token/);
+        }
         assert.doesNotMatch(logs.join(' '), /private error|test-token/);
     } finally {
         console.error = originalError;

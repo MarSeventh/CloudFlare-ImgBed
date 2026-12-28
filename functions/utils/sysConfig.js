@@ -61,7 +61,7 @@ export async function fetchUploadConfig(env, context = null, { throwOnError = fa
 
 export async function fetchSecurityConfig(env, options = {}) {
     try {
-        const db = getDatabase(env);
+        const db = options.settings ?? getDatabase(env);
         const settings = await getSecurityConfig(db, env);
         return settings;
     } catch (error) {

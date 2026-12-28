@@ -15,6 +15,10 @@ function getPrefixUpperBound(prefix) {
     return null;
 }
 
+function decodeFile(row) {
+    return row ? { value: row.value, metadata: JSON.parse(row.metadata || '{}') } : null;
+}
+
 // Cloudflare D1 和 Node 的 SQLite 共用文件表和查询逻辑。
 export class D1Database {
     #db;
@@ -124,7 +128,24 @@ export class D1Database {
 
     async getFile(fileId) {
         const row = await this.#db.prepare('SELECT value, metadata FROM files WHERE id = ?').bind(fileId).first();
-        return row ? { value: row.value, metadata: JSON.parse(row.metadata || '{}') } : null;
+        return decodeFile(row);
+    }
+
+    // 远程数据库一次取回文件和访问所需的配置。用独立行区分文件和设置，避免拼接大字段。
+    async readFileSnapshot(fileId) {
+        const { results } = await this.#db.prepare(`
+            SELECT NULL AS key, value, metadata FROM files WHERE id = ? AND id NOT GLOB 'manage@*'
+            UNION ALL
+            SELECT key, value, NULL FROM settings
+            WHERE key IN ('manage@sysConfig@security', 'manage@sysConfig@upload')
+        `).bind(fileId).all();
+        const settings = new Map();
+        let file = null;
+        for (const row of results) {
+            if (row.key === null) file = decodeFile(row);
+            else settings.set(row.key, row.value);
+        }
+        return { file, settings };
     }
 
     deleteFile(fileId) {

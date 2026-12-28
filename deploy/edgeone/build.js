@@ -36,8 +36,10 @@ function maintenanceCron(value) {
     return cron;
 }
 
-function atEdge(path) {
-    return path.startsWith('/file/') || path === '/random';
+function includeRoute(path, edge) {
+    // 文件路由共用同一套访问检查，大文件在边缘函数中流式返回。
+    if (path === '/file/') return true;
+    return edge ? path === '/random' : path !== '/random';
 }
 
 async function bundle(output, token, runtimeEnv, target, entries) {
@@ -69,7 +71,7 @@ async function bundle(output, token, runtimeEnv, target, entries) {
             setup(builder) {
                 builder.onResolve({ filter: /^imgbed:routes$/ }, () => ({ path: 'routes', namespace: 'imgbed' }));
                 builder.onLoad({ filter: /.*/, namespace: 'imgbed' }, () => ({
-                    contents: renderRoutes(path => atEdge(path) === edge),
+                    contents: renderRoutes(path => includeRoute(path, edge)),
                     resolveDir: here,
                 }));
             },
@@ -103,13 +105,14 @@ export async function buildEdgeOne(output, frontend, runtimeEnv, cronExpression)
     });
     await bundle(output, token, runtimeEnv, 'cloud', {
         'api/[[path]]': 'cloud',
+        'file/[[path]]': 'cloudFile',
         'upload/index': 'cloud',
         'upload/[[path]]': 'cloud',
         'dav/index': 'cloud',
         'dav/[[path]]': 'cloud',
         ...(cron && { maintenance: 'maintenance' }),
     });
-    await bundle(output, token, runtimeEnv, 'edge', { 'file/[[path]]': 'edge', 'random/index': 'edge' });
+    await bundle(output, token, runtimeEnv, 'edge', { 'file-stream/[[path]]': 'edge', 'random/index': 'edge' });
 
     // 定时请求不接受外部任意调用，令牌仅保存在本次部署的私有配置和云函数中。
     const config = {
