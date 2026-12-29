@@ -10,6 +10,8 @@ Migrations ship with each release. Deployment and runtime use the same schema ch
 
 The schema runner creates missing objects before applying outstanding scripts in order. Remote databases may commit one statement at a time, so each script must be safe to rerun after a partial failure.
 
+Migration versions are strings. If a release already has a schema step such as `2.8.3`, append a follow-up step as `2.8.3-1` and keep the original entry intact. Registration order determines execution order. A data task may use the same version label as a schema step because the runner tracks each task by its own ID.
+
 ## Add a data migration
 
 Append the task to `sqlPlan` or `kvPlan` in [migrate.js](migrate.js). A task that supports both bindings can appear in both plans. Choose a `mode` based on whether the current code can safely read and write existing records.
