@@ -7,6 +7,15 @@
 import Database from 'better-sqlite3';
 
 export class SqliteD1 {
+    provider = 'sqlite';
+    schemaAtStartup = true;
+    migrationBatchLimit = Infinity;
+
+    // 本地写入是同步的，连续回填时在批次间让出事件循环。
+    yieldAfterBatch() {
+        return new Promise(resolve => setTimeout(resolve, 0));
+    }
+
     constructor(dbPath) {
         this.db = new Database(dbPath);
         this.db.pragma('journal_mode = WAL');

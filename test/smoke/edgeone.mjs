@@ -237,6 +237,13 @@ async function verify() {
     assert.deepEqual(config.uploadLimits, { maxFileSize: 6_000_000, chunked: false });
     assert.ok(!JSON.stringify(config).includes('test-token'));
 
+    // A request advances one batch even when the runtime waits for background work before returning.
+    const databaseOnly = { CF_ACCOUNT_ID, CF_D1_DATABASE_ID, CF_API_TOKEN };
+    const status = await call(api, '/api/manage/list?action=database-status', {}, databaseOnly);
+    assert.equal(status.status, 200);
+    assert.equal((await status.json()).database.task, 'fileQueries');
+    assert.deepEqual(sqlite.db.prepare('SELECT id FROM database_migrations').pluck().all(), ['fileQueries']);
+
     const form = powerShellForm(new Uint8Array([0, 255, 128]));
     const external = '/upload?uploadChannel=external&autoRetry=false';
     assert.equal((await call(upload, external, form)).status, 401);

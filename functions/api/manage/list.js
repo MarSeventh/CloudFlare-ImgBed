@@ -3,7 +3,7 @@ import { getDatabase } from '../../utils/databaseAdapter.js';
 import { getListOperation } from '../../utils/auth/managePermissions.js';
 import { createMetadataViewContext, serializeFileRecordForManagement } from '../../utils/metadata/metadataView.js';
 import { maybeCleanupExpiredFiles } from '../../utils/fileExpiryService.js';
-import { databaseStatus, runDatabaseMigrations, scheduleDatabaseMigrations } from '../../../database/migrate.js';
+import { databaseStatus, runDatabaseMigrations, startBackgroundMigrations } from '../../../database/migrate.js';
 import { migrationUnavailable } from '../../utils/migrationResponse.js';
 
 // CORS 跨域响应头
@@ -163,7 +163,8 @@ export async function onRequest(context) {
         // 管理端已完成鉴权。只在文件管理和系统状态的读取请求后继续迁移，跳过 API 令牌和手动重试。
         if (!blocking && context.request.method === 'GET' && !context.request.headers.has('Authorization') &&
             ['', 'info', 'database-status'].includes(action) && params.get('trendOnly') !== 'true') {
-            scheduleDatabaseMigrations(context);
+            const task = startBackgroundMigrations(context.env);
+            if (task) context.waitUntil(task);
         }
     }
 }

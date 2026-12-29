@@ -55,6 +55,33 @@ describe('native file statistics', () => {
         assert.equal(legacy.channelStats['TelegramNew:same'].usedMB, 1.25);
     });
 
+    it('matches KV filtering and totals before and after SQL summary initialization', async () => {
+        const fixture = await managementFixture();
+        const kv = fixture.mocks.getDatabase();
+        const files = [
+            { id: 'manual', metadata: { TimeStamp: 4, ListType: 'Block', Label: 'everyone' } },
+            { id: 'review', metadata: { TimeStamp: 3, Label: 'adult' } },
+            { id: 'allowed', metadata: { TimeStamp: 2, ListType: 'White', Label: 'adult' } },
+            { id: 'normal', metadata: { TimeStamp: 1 } },
+        ];
+        await fixture.seed(files);
+        sqlite.exec('DELETE FROM file_summary_state');
+        for (const { id, metadata } of files) await db.put(id, '', { metadata });
+
+        async function check(adapter) {
+            const stats = await adapter.getFileStats();
+            assert.deepEqual({ ...stats.typeStats }, { Block: 2, White: 1, None: 1 });
+            const blocked = await adapter.queryFiles({ accessStatus: 'blocked' });
+            assert.deepEqual(blocked.files.map(file => file.id), ['manual', 'review']);
+        }
+        await check(kv);
+        await check(db);
+        sqlite.exec('INSERT INTO file_summary_state (ready) VALUES (1)');
+        await check(db);
+        sqlite.exec('UPDATE file_summary_state SET status_ready = 1');
+        await check(db);
+    });
+
     it('uses local date boundaries and excludes the partial final bucket overflow only from trends', async () => {
         const start = Date.parse('2026-03-01T00:00:00+08:00');
         const end = Date.parse('2026-03-10T00:00:00+08:00');

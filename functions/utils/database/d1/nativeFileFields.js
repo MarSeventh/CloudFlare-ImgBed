@@ -7,6 +7,10 @@ export const FILE_CHANNEL_NAME = "coalesce(channel_name, json_extract(metadata, 
 export const FILE_LIST_TYPE = "coalesce(list_type, json_extract(metadata, '$.ListType'), 'None')";
 export const FILE_LABEL = "coalesce(label, json_extract(metadata, '$.Label'), '')";
 
+// 对应 effectiveListType 和 init.sql 中的 file_facts.type。实时统计和筛选共用同一表达式。
+export const FILE_STATUS = `CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
+    THEN 'Block' ELSE ${FILE_LIST_TYPE} END`;
+
 // 临时分片没有文件时间戳。合法文件的名称和目录也可以用 chunk_ 开头。
 export const FILE_WHERE = `id NOT GLOB 'manage@*' AND ${FILE_TIMESTAMP} > 0`;
 

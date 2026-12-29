@@ -1,3 +1,4 @@
+import { resolveDatabaseBinding } from './binding.js';
 import { kvMigrationStore } from './kvMigrations.js';
 import { sqlMigrationStore } from './sqlMigrations.js';
 import { fileQueries } from './migrations/v2.8.3_optimize_file_queries.js';
@@ -32,12 +33,12 @@ export function migrationPlan(tasks) {
 }
 
 function database(env) {
-    if (env.img_url?.get) {
-        return { type: 'KV', binding: env.img_url, ...kvPlan, store: kvMigrationStore(env.img_url) };
-    }
-    const binding = env.img_d1;
-    const type = env.SERVER_RUNTIME === 'node' ? 'SQLite' : binding.provider === 'turso' ? 'Turso' : 'D1';
-    return { type, binding, ...sqlPlan, store: sqlMigrationStore(binding) };
+    const source = resolveDatabaseBinding(env);
+    if (!source) throw new Error('Database not configured');
+    const { binding, usingKV, type } = source;
+    const plan = usingKV ? kvPlan : sqlPlan;
+    const store = usingKV ? kvMigrationStore(binding) : sqlMigrationStore(binding);
+    return { binding, type, ...plan, store };
 }
 
 function failureCode(error) {
@@ -111,13 +112,14 @@ function failedBatch(current, error) {
 
 // 一次只领取一批。SQL 按旧进度原子更新，KV 使用独立租约并为单键限频留出间隔。
 export async function runMigrationBatches(db, { maxBatches, retry = false }) {
-    const { binding, type, store } = db;
+    const { binding, store } = db;
+    const limit = Math.min(maxBatches, store.maxBatches ?? Infinity);
     let next = await nextTask(db);
-    for (let i = 0; i < maxBatches && next; i++) {
+    for (let i = 0; i < limit && next; i++) {
         const { task, state, info } = next;
         if (info.status === 'running') break;
         if (!retry && (info.status === 'failed' || info.retryAt > Date.now())) break;
-        if (type === 'KV' && state && Date.now() - state.updatedAt < 1100) break;
+        if (store.minBatchInterval && state && Date.now() - state.updatedAt < store.minBatchInterval) break;
         const claim = {
             version: task.version, status: 'running', owner: crypto.randomUUID(), updatedAt: Date.now(),
             cursor: state?.cursor ?? null, processed: info.processed,
@@ -145,17 +147,16 @@ export async function runMigrationBatches(db, { maxBatches, retry = false }) {
         if (result.status === 'ready') {
             next = await nextTask(db);
         } else {
-            next = { task, state: result, info: statusOf(type, info.version, task, result) };
+            next = { task, state: result, info: statusOf(db.type, info.version, task, result) };
         }
-        if (result.error || type === 'KV') break;
-        // SQLite 写入是同步的，连续回填时在批次间让出事件循环。
-        if (type === 'SQLite' && next) await new Promise(resolve => setTimeout(resolve, 0));
+        if (result.error) break;
+        if (next && typeof binding.yieldAfterBatch === 'function') await binding.yieldAfterBatch();
     }
     return next?.info ?? readyStatus(db);
 }
 
 async function execute(db, options) {
-    const { binding, type, tasks } = db;
+    const { binding, tasks } = db;
     if (!tasks.length || completed.has(binding)) return readyStatus(db);
     const paused = unavailable.get(binding);
     if (!options.retry && paused?.retryAt > Date.now()) return paused;
@@ -174,7 +175,7 @@ async function execute(db, options) {
 
 export async function runDatabaseMigrations(env, options = {}) {
     const db = database(env);
-    const maxBatches = db.type === 'SQLite' ? Infinity : env.SERVER_RUNTIME === 'edgeone' ? 1 : 3;
+    const maxBatches = db.binding.migrationBatchLimit ?? 3;
     const info = await execute(db, { maxBatches, ...options });
     if (info.status === 'ready') completed.add(db.binding);
     return info;
@@ -182,9 +183,10 @@ export async function runDatabaseMigrations(env, options = {}) {
 
 // 没有阻塞任务的版本不增加请求读写。完成阻塞任务不能误标后台任务为完成。
 export function needsBlockingCheck(env) {
-    const usingKV = env.img_url?.get;
+    const source = resolveDatabaseBinding(env);
+    if (!source) return false;
+    const { binding, usingKV } = source;
     const plan = usingKV ? kvPlan : sqlPlan;
-    const binding = usingKV ? env.img_url : env.img_d1;
     return plan.blocking.length > 0 && !blockingComplete.has(binding) && !completed.has(binding);
 }
 
@@ -198,16 +200,19 @@ export async function runBlockingMigrations(env, maxBatches = 1) {
 }
 
 export async function prepareRuntimeDatabase(env) {
-    if (!env.img_url?.get && env.SERVER_RUNTIME !== 'node') {
+    const source = resolveDatabaseBinding(env);
+    if (!source) return null;
+    if (!source.usingKV && !source.binding.schemaAtStartup) {
         // Pages 优先加载构建时内联 SQL 的 runtimeSchema.js，其余平台使用目录入口。
         const { prepareRuntimeSchema } = await import('./runtimeSchema');
-        await prepareRuntimeSchema(env.img_d1);
+        await prepareRuntimeSchema(source.binding);
     }
     return runBlockingMigrations(env);
 }
 
-export function scheduleDatabaseMigrations(context) {
-    const { binding, tasks } = database(context.env);
+// 由调用方把实际启动的任务交给运行时，已完成或暂停的任务不占用后台执行额度。
+export function startBackgroundMigrations(env) {
+    const { binding, tasks } = database(env);
     if (!tasks.length || completed.has(binding) || active.has(binding) || unavailable.get(binding)?.retryAt > Date.now()) return;
-    context.waitUntil(runDatabaseMigrations(context.env));
+    return runDatabaseMigrations(env);
 }

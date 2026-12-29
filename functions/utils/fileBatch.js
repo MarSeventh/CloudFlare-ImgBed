@@ -1,9 +1,11 @@
+import { runtimeCapabilities } from '../../deploy/common/runtime.js';
 import { fileDatabaseOperation } from './database/errors.js';
 import { isFileId } from './fileId.js';
 
 // D1 免费版一次调用最多执行 50 次查询。移动还需要检查目标和写入新记录。
 function batchSize(db, env, operation) {
-    if (env.SERVER_RUNTIME === 'node') return 100;
+    const { inlineBatchSize } = runtimeCapabilities(env);
+    if (inlineBatchSize) return inlineBatchSize;
     if (operation === 'move') return 6;
     return db.deleteBatchSize;
 }
@@ -62,23 +64,23 @@ export async function runBatch(context, operation, payload, processPage) {
     const request = { ...payload, paged: true };
     if (request.fileIds !== undefined) request.fileIds = normalizeBatchFileIds(request.fileIds, 500);
     // 首批存储请求和后续翻页共享外部请求额度，给缓存清理等操作预留 5 次。
-    const budget = { remaining: 45 };
+    const { fileRequestBudget, inlineBatchSize } = runtimeCapabilities(context.env);
+    const budget = { remaining: fileRequestBudget };
     const result = await processPage(context, request, budget);
     if (!result.hasMore) return result;
 
-    const local = context.env.SERVER_RUNTIME === 'node';
     const route = operation === 'move' ? '/api/manage/batch/move' : '/api/manage/delete/batch';
     const url = new URL(route, context.request.url);
     const headers = new Headers({ 'Content-Type': 'application/json' });
     for (const key of ['Authorization', 'Cookie']) {
         if (context.request.headers.has(key)) headers.set(key, context.request.headers.get(key));
     }
-    while (result.hasMore && !result.indexPending && (local || budget.remaining > 0)) {
+    while (result.hasMore && !result.indexPending && budget.remaining > 0) {
         const page = { ...request, cursor: result.nextCursor };
         if (request.fileIds) page.fileIds = request.fileIds.slice(result.details.length);
         try {
             let next;
-            if (local) {
+            if (inlineBatchSize) {
                 next = await processPage(context, page);
             } else {
                 budget.remaining--;

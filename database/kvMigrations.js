@@ -20,6 +20,9 @@ export function kvMigrationStore(kv) {
     }
 
     return {
+        // 领取和保存进度使用独立的键，连续批次仍需避开单键限频。
+        minBatchInterval: 1100,
+        maxBatches: 1,
         async read(id) {
             return (await load(id)).state;
         },

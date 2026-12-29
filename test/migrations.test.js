@@ -1,3 +1,4 @@
+import { checkDatabaseConfig, getDatabase } from '../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
 import { runMigrationBatches, databaseStatus, runDatabaseMigrations } from '../database/migrate.js';
 import { sqlMigrationStore } from '../database/sqlMigrations.js';
@@ -108,6 +109,10 @@ describe('Background database migrations', () => {
             assert.equal((await runDatabaseMigrations(env)).type, 'KV');
             assert.equal((await databaseStatus(env)).version, null);
             assert.equal(await sqlite.prepare('SELECT id FROM database_migrations').first(), null);
+            const malformed = { img_url: { get: true }, img_d1: sqlite };
+            assert.equal(checkDatabaseConfig(malformed).usingD1, true);
+            assert.equal(getDatabase(malformed).type, 'd1');
+            assert.equal((await databaseStatus(malformed)).type, 'SQLite');
             sqlite.provider = 'turso';
             assert.equal((await databaseStatus({ img_d1: sqlite })).type, 'Turso');
         } finally {

@@ -2,6 +2,16 @@
 
 Migrations ship with each release. Deployment and runtime use the same schema checks. Each data task declares whether the application can serve requests while it runs.
 
+## Runtime and database responsibilities
+
+[Binding selection](binding.js) gives KV priority when both databases are configured. File operations, migration checks, and status reports use that same selection. SQL adapters can declare their provider and how they run migrations.
+
+- `schemaAtStartup` means the deployment entry prepares the schema before serving requests. Only [local SQLite startup](sqlite.js) runs the legacy snapshot cleanup automatically.
+- `migrationBatchLimit` sets the default number of background batches per request. Explicit retry and scheduled maintenance budgets take precedence. The migration store can impose a lower limit and a minimum interval between writes.
+- `yieldAfterBatch()` lets a synchronous adapter release the event loop between batches.
+
+[Runtime capabilities](../deploy/common/runtime.js) control file operations and request handling. Keep platform checks out of business routes and migration tasks.
+
 ## Change the SQL schema
 
 1. Update [init.sql](init.sql) for new databases. To add a column to an existing table, register the compatible `ALTER TABLE` statement in `addColumns` in [structure.js](structure.js).

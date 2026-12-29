@@ -1,3 +1,4 @@
+import { runtimeCapabilities } from '../../deploy/common/runtime.js';
 import { usesS3Storage } from '../utils/storage/storageRouting.js';
 import { createS3Client, isHuggingFaceS3, normalizeS3UserAgent, readS3Object } from '../utils/storage/s3Client.js';
 import { GetObjectCommand, HeadObjectCommand } from "@aws-sdk/client-s3";
@@ -830,7 +831,7 @@ async function fetchS3Object(channel, env, method, range) {
     const client = createS3Client(channel);
     const params = { Bucket: channel.bucketName, Key: channel.key };
 
-    if (range && env.SERVER_RUNTIME !== 'node' && !isHuggingFaceS3(channel.endpoint)) {
+    if (range && runtimeCapabilities(env).signedRangeRequests && !isHuggingFaceS3(channel.endpoint)) {
         // Cloudflare 回源时可能调整 Range。先为对象生成短期读取地址，再请求所需字节。
         const url = await getSignedUrl(client, new GetObjectCommand(params), { expiresIn: 60 });
         const headers = new Headers({ Range: range, 'Accept-Encoding': 'identity' });

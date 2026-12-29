@@ -2,7 +2,7 @@ import { stripSensitiveMetadata } from '../../metadata/metadataSecurity.js';
 import { getDirectoryRows, getFileSummaryState, hasFileSummaries } from './fileSummaries.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME,
-    FILE_LIST_TYPE, FILE_LABEL, directoryOf,
+    FILE_STATUS, directoryOf,
 } from './nativeFileFields.js';
 import {
     DAY_MS, incrementStat, normalizeChannel, parseTrendDate, createUploadTrendAccumulator,
@@ -60,8 +60,7 @@ function activitySource(summarized, rangeOnly) {
         return `SELECT kind, name, ${rangeOnly ? 'NULL AS type' : 'type'}, slot, count
                 FROM file_activity ${rangeOnly ? 'WHERE slot >= ? AND slot < ?' : ''}`;
     }
-    const type = rangeOnly ? 'NULL' : `CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
-                                           THEN 'Block' ELSE ${FILE_LIST_TYPE} END`;
+    const type = rangeOnly ? 'NULL' : FILE_STATUS;
     return `SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name, ${type} AS type,
                    ${FILE_TIMESTAMP} AS slot, 1 AS count
             FROM files WHERE ${FILE_WHERE}

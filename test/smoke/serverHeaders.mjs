@@ -18,7 +18,7 @@ let server;
 let closed;
 let output = '';
 try {
-    for (const directory of ['deploy/server', 'functions', 'database']) {
+    for (const directory of ['deploy/server', 'deploy/common/runtime.js', 'functions', 'database']) {
         await cp(join(root, directory), join(fixture, directory), { recursive: true });
     }
     await writeFile(join(fixture, 'package.json'), '{"type":"module"}');
@@ -61,6 +61,7 @@ try {
         sqlite.exec(`CREATE INDEX idx_files_tags ON files(tags);
             INSERT INTO files(id, metadata) VALUES ('legacy/photo', '{"TimeStamp":1}')`);
         const db = getDatabase({ img_d1: sqlite });
+        await db.put('manage@index_0', 'old snapshot');
         await db.put('manage@sysConfig@others', JSON.stringify({
             webDAV: { enabled: true, username: 'dav-user', password: 'test-password' },
             randomImageAPI: { enabled: true, allowedDir: 'blobs' },
@@ -108,6 +109,7 @@ try {
 
     const upgraded = new SqliteD1(join(fixture, 'data/database.sqlite'));
     try {
+        assert.equal(await upgraded.prepare("SELECT 1 FROM settings WHERE key='manage@index_0'").first(), null);
         assert.equal(await upgraded.prepare("SELECT directory FROM files WHERE id='legacy/photo'").first('directory'), 'legacy/');
         assert.equal(await upgraded.prepare("SELECT 1 FROM sqlite_master WHERE name='idx_files_tags'").first(), null);
     } finally {

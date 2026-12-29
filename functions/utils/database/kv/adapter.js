@@ -1,3 +1,4 @@
+import { effectiveListType } from '../../fileStatus.js';
 import { listPublicFiles, pickRandomFile } from './publicFiles.js';
 import { KVExpiry, buildExpiryMarkerKey } from './expiry.js';
 import { getExpiresAt } from '../../fileExpiryHelpers.js';
@@ -91,13 +92,7 @@ export class KVAdapter {
             const dir = metadata.Directory || extractDirectory(file.id) || '/';
             incrementStat(directoryStats, dir);
 
-            // 类型统计
-            let listType = metadata.ListType || 'None';
-            const label = metadata.Label || 'None';
-            if (listType !== 'White' && label === 'adult') {
-                listType = 'Block';
-            }
-            incrementStat(typeStats, listType);
+            incrementStat(typeStats, effectiveListType(metadata));
         });
         if (options.trendOnly) return { success: true, uploadTrend: finalizeUploadTrend(uploadTrend) };
 

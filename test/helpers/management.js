@@ -24,7 +24,7 @@ export async function managementFixture() {
     const mocks = {
         ...database, ...index, ...tools, ...metadataSecurity, ...view, ...expiryHelpers,
         databaseStatus: () => databaseStatus({ img_url: db }),
-        scheduleDatabaseMigrations() {},
+        startBackgroundMigrations() {},
         purgeFileBatch: async (env, origin, ids) => {
             for (const id of ids) purges.push(['file', origin + '/file/' + id.split('/').map(encodeURIComponent).join('/')]);
         },

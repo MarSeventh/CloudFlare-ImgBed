@@ -1,3 +1,4 @@
+import { runtimeCapabilities } from '../../../../deploy/common/runtime.js';
 import { FileDatabaseError, fileDatabaseOperation } from '../../../utils/database/errors.js';
 import { usesS3Storage } from '../../../utils/storage/storageRouting.js';
 import { createS3Client } from '../../../utils/storage/s3Client.js';
@@ -128,7 +129,7 @@ async function deletePage(context, payload, budget, identities) {
     const batch = { db, strict: true };
     const removals = fileRemovals(db);
     const requestBudget = createDeleteRequestBudget(env, fileIds.length);
-    const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
+    const details = await mapConcurrent(fileIds, runtimeCapabilities(env).fileConcurrency, async fileId => {
         const result = await deleteFile(env, fileId, null, url, {
             db, removals, requestBudget, batch, force: !!identities, sourceIdentity: identities?.get(fileId),
         });
@@ -187,7 +188,8 @@ export async function deleteStoredFile(env, fileId, img, options = {}) {
 
 // Pages / Workers 限制单次调用的子请求数，Node 部署无需设限。
 export function createDeleteRequestBudget(env, fileCount) {
-    return env.SERVER_RUNTIME === 'node' ? undefined : { remaining: getSubrequestBudget(env) - fileCount };
+    if (!Number.isFinite(runtimeCapabilities(env).fileRequestBudget)) return undefined;
+    return { remaining: getSubrequestBudget(env) - fileCount };
 }
 
 // Core function to delete one file; for options.requestBudget see deleteStoredFile

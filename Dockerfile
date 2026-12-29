@@ -44,6 +44,7 @@ COPY frontend-dist ./frontend-dist
 COPY functions ./functions
 COPY database ./database
 COPY deploy/server ./deploy/server
+COPY deploy/common/runtime.js ./deploy/common/runtime.js
 
 EXPOSE 8080
 CMD ["node", "--import", "./deploy/server/register.mjs", "deploy/server/index.js"]

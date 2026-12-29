@@ -24,6 +24,8 @@ export function bindings(platformEnv) {
     // 单独构建时仍可从 Makers 控制台逐项配置环境变量。
     const source = value === undefined ? platformEnv : readProductionSettings(value);
     const img_d1 = createRemoteD1(source);
+    // 云函数可能需要在返回响应前等待后台任务，单次请求只推进一批。
+    img_d1.migrationBatchLimit = 1;
     const env = { ...source, STRICT_SECURITY_CONFIG: true, img_url: undefined, img_r2: undefined, img_d1 };
     for (const key of Object.values(databaseKeys).flat()) {
         delete env[key];

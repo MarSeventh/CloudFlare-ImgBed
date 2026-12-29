@@ -1,3 +1,4 @@
+import { runtimeCapabilities } from '../../deploy/common/runtime.js';
 import { usesS3Storage } from './storage/storageRouting.js';
 import { DeleteObjectCommand, HeadObjectCommand } from '@aws-sdk/client-s3';
 import { copyS3Object, createS3Client } from './storage/s3Client.js';
@@ -7,9 +8,9 @@ import { cleanPersistedMetadata } from './metadata/metadataSecurity.js';
 import { fileMoves } from './database/fileChanges.js';
 import { isMissingRecord } from './fileExpiryHelpers.js';
 
-export function createMoveBatch(db, env, budget, count) {
+export function createMoveBatch(db, env, budget, count = 1) {
+    budget ??= { remaining: runtimeCapabilities(env).fileRequestBudget };
     // 每个文件预留目标检查、复制和删除，WebDAV 建目录使用剩余额度。
-    if (env.SERVER_RUNTIME === 'node') budget.remaining = Infinity;
     budget.remaining -= 3 * count;
     return { db, env, budget, directories: new Map(), moves: fileMoves(db) };
 }

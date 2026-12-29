@@ -1,3 +1,4 @@
+import { effectiveListType } from '../fileStatus.js';
 import { getFileTypeCategory } from '../mimeTypes.js';
 
 // 全目录查询只保留调用方需要的字段，避免随机图、公开浏览和标签补全持有全部元数据。
@@ -51,7 +52,7 @@ export function createFileFilter(options) {
         }
         if (listTypes.size && !listTypes.has(metadata.ListType || 'None')) return false;
         if (access.size) {
-            const blocked = metadata.ListType === 'Block' || (metadata.Label === 'adult' && metadata.ListType !== 'White');
+            const blocked = effectiveListType(metadata) === 'Block';
             if (!access.has(blocked ? 'blocked' : 'normal')) return false;
         }
         if (labels.size) {

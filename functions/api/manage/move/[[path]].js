@@ -1,3 +1,4 @@
+import { runtimeCapabilities } from '../../../../deploy/common/runtime.js';
 import { createMoveBatch, moveFile } from '../../../utils/fileMove.js';
 import { purgeFileBatch } from '../../../utils/purgeCache.js';
 import { getDatabase } from '../../../utils/databaseAdapter.js';
@@ -32,7 +33,7 @@ export function moveBatch(context, payload) {
     return runBatch(context, 'move', payload, movePage);
 }
 
-async function movePage(context, payload, budget = { remaining: 45 }) {
+async function movePage(context, payload, budget) {
     const { env, request } = context;
     const db = getDatabase(env);
     if (typeof payload?.dist !== 'string') throw new Error('dist is required');
@@ -51,7 +52,7 @@ async function movePage(context, payload, budget = { remaining: 45 }) {
     // 扁平多选可能包含来自不同目录的同名文件，按选择顺序保留第一个目标。
     const batch = createMoveBatch(db, env, budget, fileIds.length);
     const targets = new Set();
-    const details = await mapConcurrent(fileIds, env.SERVER_RUNTIME === 'node' ? 6 : 3, async fileId => {
+    const details = await mapConcurrent(fileIds, runtimeCapabilities(env).fileConcurrency, async fileId => {
         const relative = folder ? fileId.slice(folder.length + 1) : fileId.split('/').pop();
         const newFileId = destination + relative;
         const item = { fileId, newFileId, success: false };

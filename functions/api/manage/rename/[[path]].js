@@ -84,7 +84,7 @@ export async function onRequest(context) {
             return Response.json({ success: false, message: 'Invalid file ID.' }, { status: 400, headers: corsHeaders });
         }
 
-        const batch = createMoveBatch(db, env, { remaining: 45 }, 1);
+        const batch = createMoveBatch(db, env);
         const { error, metadata, cleanupPending } = await moveFile(batch, fileId, newFileId);
         if (error) {
             const [status, message] = {

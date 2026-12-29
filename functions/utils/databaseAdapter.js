@@ -1,30 +1,32 @@
+import { resolveDatabaseBinding } from '../../database/binding.js';
+import { runtimeCapabilities } from '../../deploy/common/runtime.js';
 import { D1Database } from './database/d1/adapter.js';
 import { KVAdapter } from './database/kv/adapter.js';
 
 // 业务层通过适配器查询文件、读写设置和处理到期记录。只有维护独立快照的适配器提供 index。
 // 部署层负责提供 KV 或 D1 绑定，Node 通过 SqliteD1 复用 D1 的查询实现。
 
-// 同时绑定两种数据库时沿用 KV，避免读写落到不同的数据源。
 export function checkDatabaseConfig(env) {
-    const usingKV = typeof env.img_url?.get === 'function';
-    const usingD1 = !usingKV && typeof env.img_d1?.prepare === 'function';
+    const source = resolveDatabaseBinding(env);
+    const usingKV = source?.usingKV === true;
+    const usingD1 = source?.usingKV === false;
     return {
         usingKV,
         usingD1,
-        configured: usingKV || usingD1,
+        configured: source !== null,
         capabilities: {
             indexRebuild: usingKV,
-            duplicateScan: usingD1 && env.SERVER_RUNTIME === 'node' && typeof env.img_d1.getChangeToken === 'function'
+            duplicateScan: usingD1 && runtimeCapabilities(env).duplicateScan && typeof source.binding.getChangeToken === 'function'
         }
     };
 }
 
 // 查询和写入只依赖适配器。后台合并需要保留运行时 waitUntil 的调用上下文。
 export function createDatabaseAdapter(env, execution) {
-    const { usingKV, usingD1 } = checkDatabaseConfig(env);
-    if (usingKV) return new KVAdapter(env.img_url, execution?.waitUntil?.bind(execution));
-    if (usingD1) return new D1Database(env.img_d1);
-    return null;
+    const source = resolveDatabaseBinding(env);
+    if (!source) return null;
+    if (source.usingKV) return new KVAdapter(source.binding, execution?.waitUntil?.bind(execution));
+    return new D1Database(source.binding);
 }
 
 export function getDatabase(env, execution) {

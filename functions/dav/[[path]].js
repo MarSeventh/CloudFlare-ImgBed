@@ -1,3 +1,4 @@
+import { runtimeCapabilities } from '../../deploy/common/runtime.js';
 // WebDAV 服务支持
 import { fetchOthersConfig } from "../utils/sysConfig";
 import { getDatabase } from "../utils/databaseAdapter";
@@ -247,7 +248,7 @@ async function processFolder(request, env, folder, targetFolder, budget = folder
 }
 
 function folderRequestBudget(env) {
-    return { remaining: env.SERVER_RUNTIME === 'node' ? Infinity : 45 };
+    return { remaining: runtimeCapabilities(env).fileRequestBudget };
 }
 
 async function handleDelete(request, env) {
