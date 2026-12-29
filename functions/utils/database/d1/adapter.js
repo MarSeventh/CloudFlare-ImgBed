@@ -1,3 +1,4 @@
+import { putFile, putSetting, restoreBatch } from './writes.js';
 import { listPublicFiles, pickRandomFile } from './publicFiles.js';
 import { D1Expiry } from './expiry.js';
 import { readNativeFiles, listNativeFilesByIP, listNativeUploadIPs } from './nativeFileQuery.js';
@@ -109,30 +110,11 @@ export class D1Database {
     }
 
     putFile(fileId, value, options) {
-        const metadata = options?.metadata || {};
-        // 保留旧表的两个凭据列，写入时始终清空。
-        return this.#db.prepare(`
-            INSERT INTO files (
-                id, value, metadata, file_name, file_type, file_size,
-                upload_ip, upload_address, list_type, timestamp,
-                label, directory, channel, channel_name,
-                tg_file_id, tg_chat_id, tg_bot_token, is_chunked
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                value = excluded.value, metadata = excluded.metadata, file_name = excluded.file_name,
-                file_type = excluded.file_type, file_size = excluded.file_size, upload_ip = excluded.upload_ip,
-                upload_address = excluded.upload_address, list_type = excluded.list_type, timestamp = excluded.timestamp,
-                label = excluded.label, directory = excluded.directory, channel = excluded.channel,
-                channel_name = excluded.channel_name, tg_file_id = excluded.tg_file_id,
-                tg_chat_id = NULL, tg_bot_token = NULL, is_chunked = excluded.is_chunked
-        `).bind(
-            fileId, value || '', JSON.stringify(metadata),
-            metadata.FileName || null, metadata.FileType || null, metadata.FileSize || null,
-            metadata.UploadIP || null, metadata.UploadAddress || null, metadata.ListType || null,
-            metadata.TimeStamp || null, metadata.Label || null, metadata.Directory || null,
-            metadata.Channel || null, metadata.ChannelName || null, metadata.TgFileId || null,
-            metadata.IsChunked ? 1 : 0
-        ).run();
+        return putFile(this.#db, fileId, value, options?.metadata || {});
+    }
+
+    restoreBatch(type, records) {
+        return restoreBatch(this.#db, type, records);
     }
 
     // 标签和描述编辑只改元数据及相应列。避免覆盖同名新文件，或重写未变化的索引列。
@@ -208,9 +190,7 @@ export class D1Database {
     }
 
     putSetting(key, value) {
-        const category = key.split('@')[1];
-        return this.#db.prepare('INSERT OR REPLACE INTO settings (key, value, category) VALUES (?, ?, ?)')
-            .bind(key, value, category).run();
+        return putSetting(this.#db, key, value);
     }
 
     async getSetting(key) {

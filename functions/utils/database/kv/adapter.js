@@ -180,6 +180,18 @@ export class KVAdapter {
         return this.queryFiles({ collector });
     }
 
+    // KV 仍逐条写入，沿用 put 的到期标记和原有并发行为。
+    async restoreBatch(type, records) {
+        const results = await Promise.allSettled(records.map(({ key, value, metadata }) =>
+            this.put(key, value, type === 'files' ? { metadata } : undefined)
+        ));
+        const failures = [];
+        results.forEach((result, index) => {
+            if (result.status === 'rejected') failures.push({ record: records[index], error: result.reason });
+        });
+        return failures;
+    }
+
     // 先写新标记，再保存文件。记录写入失败时，清理任务可以识别多余的标记。
     async put(key, value, options = {}) {
         const expiresAt = key.startsWith('manage@') ? null : getExpiresAt(options.metadata);

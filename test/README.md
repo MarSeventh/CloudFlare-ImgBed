@@ -18,6 +18,8 @@ For one module, run `npx --no-install mocha test/delete.test.js`. Use `--grep` t
 
 ## What the suite covers
 
+[Restore tests](restore.test.js) check that a normal 100-file page uses one D1 write statement and that replaying identical files writes no rows. They cover chunk manifests, metadata cleanup, directory and IP counts, settings with and without the legacy prefix, large values, partial failures, quota limits and KV expiry markers.
+
 [File summary tests](fileSummaries.test.js) compare incremental statistics with a rebuild, check rollback on libSQL, and measure D1 reads and writes through Miniflare. The overview must retain global totals without reading activity outside the selected dates. Upload IP rankings must stay accurate during backfill, renames and deletions.
 
 The directory access tests cover upgrades from `2.8.3-1`, moderation, moves and deletion. Miniflare checks read budgets for rare and clustered blocked files in folder and recursive listings, plus write budgets for ordinary and blocked uploads. [Native file queries](nativeFileQuery.test.js) compare folder ordering, pagination and counts with KV before and after summary initialization.

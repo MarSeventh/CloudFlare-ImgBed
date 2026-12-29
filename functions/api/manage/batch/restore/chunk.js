@@ -1,9 +1,4 @@
-/**
- * BatchRestoreChunkAPI - 分批恢复数据的 API 端点
- * 
- * 接收并写入一批文件数据到 KV
- */
-
+// 恢复一批文件记录或设置，批量写入策略由数据库适配器负责。
 import { getDatabase } from '../../../../utils/databaseAdapter.js';
 import { cleanPersistedMetadata } from '../../../../utils/metadata/metadataSecurity.js';
 
@@ -66,73 +61,40 @@ export async function onRequestPost(context) {
     }
 
     const db = getDatabase(env);
-    let restoredCount = 0;
-    let failedCount = 0;
+    const entries = Object.entries(data);
+    const records = [];
     const errors = [];
-
-    if (type === 'files') {
-      // 恢复文件数据 - 并行写入
-      const filePromises = Object.entries(data).map(async ([key, fileData]) => {
-        try {
-          const metadata = cleanPersistedMetadata(fileData.metadata);
-          if (fileData.value) {
-            // 有 value 的文件（如 Telegram/Discord 分块文件）
-            await db.put(key, fileData.value, {
-              metadata
-            });
-          } else if (fileData.metadata) {
-            // 只有元数据的文件
-            await db.put(key, '', {
-              metadata
-            });
-          }
-          return { success: true };
-        } catch (error) {
-          return { success: false, key, error: error.message };
-        }
-      });
-
-      const results = await Promise.all(filePromises);
-      for (const result of results) {
-        if (result.success) {
-          restoredCount++;
-        } else {
-          failedCount++;
-          errors.push({ key: result.key, error: result.error });
-        }
+    for (const [key, item] of entries) {
+      if (type === 'settings') {
+        // 兼容含 manage@ 前缀的旧备份。错误信息仍使用备份中的键名。
+        records.push({
+          originalKey: key,
+          key: key.startsWith('manage@') ? key : 'manage@' + key,
+          value: typeof item === 'string' ? item : JSON.stringify(item),
+        });
+        continue;
       }
-    } else if (type === 'settings') {
-      // 恢复系统设置 - 并行写入
-      // 备份时移除了 manage@ 前缀，恢复时需要加回来
-      const settingPromises = Object.entries(data).map(async ([key, value]) => {
-        try {
-          // 设置值可能是对象或字符串
-          const valueToStore = typeof value === 'string' ? value : JSON.stringify(value);
-          // 加回 manage@ 前缀
-          const fullKey = key.startsWith('manage@') ? key : `manage@${key}`;
-          await db.put(fullKey, valueToStore);
-          return { success: true };
-        } catch (error) {
-          return { success: false, key, error: error.message };
-        }
-      });
 
-      const results = await Promise.all(settingPromises);
-      for (const result of results) {
-        if (result.success) {
-          restoredCount++;
-        } else {
-          failedCount++;
-          errors.push({ key: result.key, error: result.error });
-        }
+      if (key.startsWith('manage@') || (!item?.metadata && !item?.value)) {
+        errors.push({ key, error: 'Invalid file record' });
+        continue;
       }
+      records.push({
+        key,
+        value: item.value || '',
+        metadata: cleanPersistedMetadata(item.metadata || {}),
+      });
     }
 
+    const failures = await db.restoreBatch(type, records);
+    for (const { record, error } of failures) {
+      errors.push({ key: record.originalKey ?? record.key, error: error.message });
+    }
     return jsonResponse({
       success: true,
-      restoredCount,
-      failedCount,
-      errors: errors.length > 0 ? errors.slice(0, 10) : undefined // 只返回前10个错误
+      restoredCount: entries.length - errors.length,
+      failedCount: errors.length,
+      errors: errors.length ? errors.slice(0, 10) : undefined,
     });
 
   } catch (error) {
