@@ -20,6 +20,8 @@ For one module, run `npx --no-install mocha test/delete.test.js`. Use `--grep` t
 
 [File summary tests](fileSummaries.test.js) compare incremental statistics with a rebuild, check rollback on libSQL, and measure D1 reads and writes through Miniflare. The overview must retain global totals without reading activity outside the selected dates. Upload IP rankings must stay accurate during backfill, renames and deletions.
 
+The directory access tests cover upgrades from `2.8.3-1`, moderation, moves and deletion. Miniflare checks read budgets for rare and clustered blocked files in folder and recursive listings, plus write budgets for ordinary and blocked uploads. [Native file queries](nativeFileQuery.test.js) compare folder ordering, pagination and counts with KV before and after summary initialization.
+
 [Blocking migration tests](blockingMigrations.test.js) check that business requests pause while administrators can still sign in, check progress, and retry. [SQL migration tests](migrations.test.js) cover binding selection, concurrent workers, stale leases, quota errors, and manual retries. [KV migration tests](kvMigrations.test.js) cover cursor recovery, task ordering, write limits, and backup isolation. See the [migration guide](../database/README.md) when adding an upgrade.
 
 | Module | Regressions to protect |

@@ -57,6 +57,43 @@ describe('native file queries', () => {
         }
     });
 
+    it('orders folders by the latest matching file before and after enabling access summaries', async () => {
+        const files = [
+            { id: 'a/new', metadata: { TimeStamp: 8, Directory: 'a/', Label: 'adult' } },
+            { id: 'b/white', metadata: { TimeStamp: 7, Directory: 'b/', Label: 'adult', ListType: 'White' } },
+            { id: 'only-blocked/old', metadata: { TimeStamp: 6, ListType: 'Block' } },
+            { id: 'b/sub/blocked', metadata: { TimeStamp: 5, Directory: 'b/sub/', ListType: 'Block' } },
+            { id: 'only-normal/file', metadata: { TimeStamp: 4, Directory: 'only-normal/' } },
+            { id: 'a/old', metadata: { TimeStamp: 3 } },
+            { id: 'root', metadata: { TimeStamp: 2, ListType: 'Block' } },
+        ];
+        sqlite.exec('DELETE FROM file_summary_state');
+        for (const { id, metadata } of files) {
+            if (id.endsWith('/old')) {
+                sqlite.db.prepare('INSERT INTO files (id, metadata) VALUES (?, ?)').run(id, JSON.stringify(metadata));
+            } else {
+                await db.put(id, '', { metadata });
+            }
+        }
+        for (const ready of [false, true]) {
+            if (ready) sqlite.exec('INSERT INTO file_summary_state (ready) VALUES (1)');
+            for (const accessStatus of ['normal', 'blocked', ['normal', 'blocked']]) {
+                for (const options of [
+                    { withDirectoryCounts: true },
+                    { directory: 'a', countOnly: true },
+                    { directory: 'b/', withDirectoryCounts: true },
+                    { includeSubdirFiles: true, start: 1, count: 2 },
+                    { label: 'adult', withDirectoryCounts: true },
+                ]) {
+                    const query = { ...options, accessStatus };
+                    const actual = await db.queryFiles(query);
+                    const expected = queryIndexFiles(files, query, { indexLastUpdated: actual.indexLastUpdated });
+                    assert.deepEqual(actual, expected, JSON.stringify({ ready, query }));
+                }
+            }
+        }
+    });
+
     it('groups direct children and sorts tied directories by path across nested writes and deletes', async () => {
         for (const [id, TimeStamp] of [['a/f', 1], ['a-b/f', 1], ['a/nested/f', 2]]) {
             const Directory = id.slice(0, id.lastIndexOf('/') + 1);

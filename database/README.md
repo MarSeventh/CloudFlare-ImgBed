@@ -22,6 +22,14 @@ The schema runner submits missing objects and outstanding scripts in one batch. 
 
 Migration versions are strings. If a release already has a schema step such as `2.8.3`, append a follow-up step as `2.8.3-1` and keep the original entry intact. Registration order determines execution order. A data task may use the same version label as a schema step because the runner tracks each task by its own ID.
 
+## Extend directory filters
+
+`file_directories` counts files in each immediate directory. Schema step [2.8.3-2](migrations/v2.8.3-2_directory_access.sql) adds the blocked count to the same row. The normal count is the difference between the two counters. Existing summaries only need a backfill for directories with blocked files. The first upgrade also scans `files` to build two partial indexes for blocked files, one for global time order and one for directory order. Ordinary uploads add no entries to these indexes.
+
+Register a supported filter in [DIRECTORY_SCOPES](../functions/utils/database/d1/fileSummaries.js) with its count expression and matching file predicate. The predicate also selects legacy records and determines the latest matching upload in each subdirectory. Combined filters and databases awaiting summary initialization use live queries.
+
+Keep [effectiveListType](../functions/utils/fileStatus.js), the SQL status expression, `file_facts.type` and the partial index predicates consistent. SQLite needs matching predicates to use the indexes. Update both the initialization and delta triggers when adding a counter, then verify that an upgrade, incremental updates and a rebuild produce identical counts.
+
 ## Add a data migration
 
 Append the task to `sqlPlan` or `kvPlan` in [migrate.js](migrate.js). A task that supports both bindings can appear in both plans. Choose a `mode` based on whether the current code can safely read and write existing records.

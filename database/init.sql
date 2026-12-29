@@ -83,7 +83,7 @@ CREATE TRIGGER IF NOT EXISTS update_other_data_updated_at
 -- 文件统计可以从 files 重建。目录按直接所属目录计数，时间按 UTC 15 分钟聚合，
 -- 兼容半小时、45 分钟时区。渠道用量单独维护，上传时不需要遍历历史时间段。
 CREATE TABLE IF NOT EXISTS file_directories (
-    directory TEXT PRIMARY KEY, count INTEGER NOT NULL
+    directory TEXT PRIMARY KEY, count INTEGER NOT NULL, blocked_count INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS file_activity (
     slot INTEGER, kind TEXT, name TEXT, type TEXT, count INTEGER NOT NULL,
@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS file_status_counts (
 -- 结构版本与后台数据任务独立记录。结构变更全部成功后才写入版本。
 CREATE TABLE IF NOT EXISTS database_schema (version TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS database_migrations (id TEXT PRIMARY KEY, state TEXT NOT NULL) WITHOUT ROWID;
+
+-- 只索引已屏蔽文件。与 file_facts.type、FILE_STATUS 对齐，正常上传不写这两个索引。
+CREATE INDEX IF NOT EXISTS idx_files_blocked_time ON files(timestamp DESC, id)
+    WHERE CASE WHEN coalesce(list_type, json_extract(metadata, '$.ListType'), 'None') <> 'White'
+               AND coalesce(label, json_extract(metadata, '$.Label'), '') = 'adult'
+          THEN 'Block' ELSE coalesce(list_type, json_extract(metadata, '$.ListType'), 'None') END = 'Block';
+CREATE INDEX IF NOT EXISTS idx_files_blocked_directory ON files(directory, timestamp DESC, id)
+    WHERE CASE WHEN coalesce(list_type, json_extract(metadata, '$.ListType'), 'None') <> 'White'
+               AND coalesce(label, json_extract(metadata, '$.Label'), '') = 'adult'
+          THEN 'Block' ELSE coalesce(list_type, json_extract(metadata, '$.ListType'), 'None') END = 'Block';
 
 -- 单独定位缺少时间或目录列的旧记录。上传分片没有时间戳，不参与统计。
 CREATE INDEX IF NOT EXISTS idx_files_legacy ON files(id)
@@ -160,8 +170,15 @@ BEGIN
 END;
 CREATE TRIGGER IF NOT EXISTS apply_file_delta INSTEAD OF INSERT ON file_delta
 BEGIN
-    INSERT INTO file_directories SELECT NEW.folder, NEW.delta WHERE NEW.folder IS NOT NULL AND (NEW.all_changed OR NEW.path_changed)
-    ON CONFLICT(directory) DO UPDATE SET count = count + NEW.delta;
+    -- 路径变化时同时维护总数和屏蔽数。仅审核状态变化时不改总数。
+    INSERT INTO file_directories (directory, count, blocked_count)
+    SELECT NEW.folder, NEW.delta, CASE WHEN NEW.type = 'Block' THEN NEW.delta ELSE 0 END
+    WHERE NEW.folder IS NOT NULL AND (NEW.all_changed OR NEW.path_changed)
+    ON CONFLICT(directory) DO UPDATE SET count = count + excluded.count,
+        blocked_count = blocked_count + excluded.blocked_count;
+    UPDATE file_directories SET blocked_count = blocked_count + NEW.delta
+    WHERE NEW.type_changed AND NOT (NEW.all_changed OR NEW.path_changed)
+        AND NEW.type = 'Block' AND directory = NEW.folder;
     INSERT INTO file_usage SELECT NEW.kind, NEW.name, NEW.delta, NEW.sizeMB * NEW.delta
     WHERE NEW.all_changed OR NEW.channel_changed OR NEW.size_changed
     ON CONFLICT(kind, name) DO UPDATE SET count = count + NEW.delta, usedMB = usedMB + excluded.usedMB;
@@ -240,7 +257,8 @@ BEGIN
     DELETE FROM file_activity;
     DELETE FROM file_usage;
     DELETE FROM file_ips;
-    INSERT INTO file_directories SELECT folder, count(*) FROM file_facts
+    INSERT INTO file_directories (directory, count, blocked_count)
+    SELECT folder, count(*), sum(type = 'Block') FROM file_facts
         WHERE folder IS NOT NULL GROUP BY folder;
     INSERT INTO file_activity SELECT slot, kind, name, type, count(*) FROM file_facts
         GROUP BY slot, kind, name, type;

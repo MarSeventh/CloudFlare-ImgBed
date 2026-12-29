@@ -10,6 +10,12 @@ const migrations = [
         version: '2.8.3-1',
         refreshTriggers: ['apply_file_delta', 'initialize_file_summaries', 'file_summary_before_update', 'file_summary_after_update'],
     },
+    {
+        version: '2.8.3-2',
+        filename: 'v2.8.3-2_directory_access.sql',
+        load: () => import('./migrations/v2.8.3-2_directory_access.sql'),
+        refreshTriggers: ['apply_file_delta', 'initialize_file_summaries'],
+    },
 ];
 const ready = new WeakSet();
 
@@ -17,6 +23,9 @@ const ready = new WeakSet();
 const addColumns = {
     files: {
         tags: 'ALTER TABLE files ADD COLUMN tags TEXT',
+    },
+    file_directories: {
+        blocked_count: 'ALTER TABLE file_directories ADD COLUMN blocked_count INTEGER NOT NULL DEFAULT 0',
     },
     file_summary_state: {
         status_ready: 'ALTER TABLE file_summary_state ADD COLUMN status_ready INTEGER NOT NULL DEFAULT 0',

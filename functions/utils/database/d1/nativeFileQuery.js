@@ -1,5 +1,5 @@
 import { createFileFilter, queryIndexFiles, FILE_PROJECTIONS } from '../queryIndexFiles.js';
-import { getDirectoryRows, hasFileSummaries, LEGACY_FILE_WHERE } from './fileSummaries.js';
+import { DIRECTORY_SCOPES, getDirectoryRows, hasFileSummaries, LEGACY_FILE_WHERE } from './fileSummaries.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME, FILE_LABEL, FILE_LIST_TYPE
 } from './nativeFileFields.js';
@@ -7,7 +7,6 @@ import {
 const PAGE_SIZE = 1000;
 const PROJECTION_PAGE_SIZE = 2000;
 const FILE_PATH = `coalesce(nullif(${FILE_DIRECTORY}, ''), id)`;
-const BLOCKED = `(${FILE_LIST_TYPE} = 'Block' OR (${FILE_LABEL} = 'adult' AND ${FILE_LIST_TYPE} <> 'White'))`;
 const FILE_TYPE = "lower(ltrim(coalesce(file_type, json_extract(metadata, '$.FileType')), char(9,10,11,12,13,32)))";
 
 function values(value) {
@@ -48,15 +47,6 @@ export function filters(options) {
     const lists = values(options.listType);
     if (lists.length) clauses.push(oneOf(`coalesce(nullif(${FILE_LIST_TYPE}, ''), 'None')`, lists));
 
-    const access = values(options.accessStatus);
-    if (access.length) {
-        const normal = access.includes('normal');
-        const blocked = access.includes('blocked');
-        if (!normal && !blocked) clauses.push('0');
-        else if (!blocked) clauses.push(`NOT ${BLOCKED}`);
-        else if (!normal) clauses.push(BLOCKED);
-    }
-
     const labels = values(options.label);
     if (labels.length) {
         const allowed = labels.filter(label => label === 'teen' || label === 'adult');
@@ -93,7 +83,19 @@ export function filters(options) {
         clauses.push(`(instr(lower(id), ?) OR instr(lower(coalesce(file_name, json_extract(metadata, '$.FileName'))), ?))`);
         params.push(keyword, keyword);
     }
-    return { clauses, params };
+    // 先判断是否存在其他过滤条件，组合筛选仍按完整条件实时聚合。
+    const canSummarize = clauses.length === 1;
+    const access = values(options.accessStatus);
+    let scope = DIRECTORY_SCOPES.all;
+    if (access.length) {
+        const normal = access.includes('normal');
+        const blocked = access.includes('blocked');
+        if (!normal && !blocked) return { clauses: [...clauses, '0'], params, scope: null };
+        if (!blocked) scope = DIRECTORY_SCOPES.normal;
+        if (!normal) scope = DIRECTORY_SCOPES.blocked;
+        if (scope.predicate) clauses.push(scope.predicate);
+    }
+    return { clauses, params, scope: canSummarize ? scope : null };
 }
 
 export function subtree(query, directory, prefix) {
@@ -111,11 +113,22 @@ export function subtree(query, directory, prefix) {
     paths.push("(id >= ? AND id < ? AND coalesce(directory, '') = '' AND timestamp IS NOT NULL)");
     paths.push(`(timestamp IS NULL AND ((${FILE_PATH} >= ? AND ${FILE_PATH} < ?) OR ${FILE_DIRECTORY} = ?))`);
     params.push(prefix, upper, prefix, upper, directory);
-    return { clauses: [...query.clauses, '(' + paths.join(' OR ') + ')'], params };
+    return { ...query, clauses: [...query.clauses, '(' + paths.join(' OR ') + ')'], params };
 }
 
-// LIMIT -1 让 SQLite 逐行传递路径和时间，避免物化所有匹配记录或对整段 metadata 排序。
-export async function summarize(db, query, prefix, withDirectoryCounts) {
+export async function summarize(db, query, prefix, withDirectoryCounts, countOnly = false) {
+    if (query.scope) {
+        const rows = await getDirectoryRows(db, prefix, { scope: query.scope, includeLatest: !countOnly });
+        if (rows) {
+            if (countOnly) return { totalCount: rows.reduce((sum, row) => sum + row.count, 0) };
+            return summarizeDirectories(rows, prefix, withDirectoryCounts);
+        }
+    }
+    if (countOnly) {
+        return db.prepare(`SELECT count(*) AS totalCount FROM files WHERE ${query.clauses.join(' AND ')}`)
+            .bind(...query.params).first();
+    }
+    // LIMIT -1 让 SQLite 逐行传递路径和时间，避免物化所有匹配记录或对整段 metadata 排序。
     const { results } = await db.prepare(`
         WITH matches AS (
             SELECT id, timestamp, directory, ${FILE_TIMESTAMP} AS uploaded, ${FILE_DIRECTORY} AS folder
@@ -145,7 +158,7 @@ function comparePaths(left, right) {
     return left.length - right.length;
 }
 
-// 无筛选时只合并目录行，子目录按最近上传时间展示，保持与实时查询相同的序列。
+// 可使用汇总时只合并目录行，子目录按最近上传时间展示，保持与实时查询相同的序列。
 function summarizeDirectories(rows, prefix, withDirectoryCounts) {
     const groups = new Map();
     for (const row of rows) {
@@ -348,21 +361,9 @@ export async function readNativeFiles(db, options = {}) {
         const files = await fetchFiles(db, query, 'timestamp', Math.max(0, start), count, options.projection, options.from);
         return { success: true, files, returnedCount: files.length, indexLastUpdated, isIndexedResponse: true };
     }
-    const rows = base.clauses.length === 1
-        ? await getDirectoryRows(db, prefix, { includeLatest: !options.countOnly }) : null;
-    if (options.countOnly) {
-        if (rows) {
-            const totalCount = rows.reduce((sum, row) => sum + row.count, 0);
-            return { success: true, totalCount, indexLastUpdated };
-        }
-        const row = await db.prepare(`SELECT count(*) AS total FROM files WHERE ${tree.clauses.join(' AND ')}`)
-            .bind(...tree.params).first();
-        return { success: true, totalCount: row.total, indexLastUpdated };
-    }
-
-    const { totalCount, directFileCount, directories, directoryCounts, legacy } = rows
-        ? summarizeDirectories(rows, prefix, options.withDirectoryCounts)
-        : await summarize(db, tree, prefix, options.withDirectoryCounts);
+    const summary = await summarize(db, tree, prefix, options.withDirectoryCounts, options.countOnly);
+    if (options.countOnly) return { success: true, totalCount: summary.totalCount, indexLastUpdated };
+    const { totalCount, directFileCount, directories, directoryCounts, legacy } = summary;
     const query = pageQuery(base, tree, prefix, includeSubdirFiles, legacy);
     const available = includeSubdirFiles ? totalCount : directFileCount;
     const offset = count === -1 ? 0 : Math.max(0, start);

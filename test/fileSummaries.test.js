@@ -149,6 +149,54 @@ describe('SQL file summaries', () => {
         }
     });
 
+    it('backfills only summarized files on 2.8.3-1 and tracks access changes, moves and deletes', async () => {
+        const sqlite = new SqliteD1(':memory:');
+        const db = getDatabase({ img_d1: sqlite });
+        const photo = { TimeStamp: 2, Directory: 'a/', Label: 'adult' };
+        const counts = () => sqlite.db.prepare(
+            'SELECT directory, count, blocked_count FROM file_directories ORDER BY directory'
+        ).raw().all();
+        try {
+            sqlite.exec(schema);
+            await db.put('root', '', { metadata: { TimeStamp: 1, ListType: 'Block' } });
+            await db.put('a/photo', '', { metadata: photo });
+            await db.put('a/white', '', { metadata: { ...photo, ListType: 'White' } });
+            sqlite.exec(`
+                INSERT INTO files(id, metadata) VALUES ('a/old', '{"TimeStamp":3,"Label":"adult"}');
+                DROP TRIGGER apply_file_delta;
+                DROP TRIGGER initialize_file_summaries;
+                DROP INDEX idx_files_blocked_time;
+                DROP INDEX idx_files_blocked_directory;
+                ALTER TABLE file_directories DROP COLUMN blocked_count;
+                CREATE TRIGGER apply_file_delta INSTEAD OF INSERT ON file_delta
+                BEGIN
+                    INSERT INTO file_directories VALUES (NEW.folder, NEW.delta);
+                END;
+                INSERT INTO database_schema VALUES ('2.8.3'), ('2.8.3-1');
+            `);
+            await ensureRuntimeSchema(sqlite, schema, migration);
+            assert.deepEqual(counts(), [['', 1, 1], ['a/', 2, 1]]);
+            assert.equal(await prepareDatabase(sqlite), 0);
+            assert.equal((await db.queryFiles({ accessStatus: 'blocked', countOnly: true })).totalCount, 3);
+
+            await db.updateUploadLabel('a/photo', photo, 'normal');
+            assert.deepEqual(counts(), [['', 1, 1], ['a/', 2, 0]]);
+            const white = await db.getWithMetadata('a/white');
+            await db.updateFileMetadata('a/white', white, { ...white.metadata, ListType: 'None' });
+            assert.deepEqual(counts(), [['', 1, 1], ['a/', 2, 1]]);
+            const blocked = await db.getWithMetadata('a/white');
+            await db.moveFile('a/white', 'b/photo', blocked, { ...blocked.metadata, Directory: 'b/' });
+            assert.deepEqual(counts(), [['', 1, 1], ['a/', 1, 0], ['b/', 1, 1]]);
+            await db.deleteFile('b/photo');
+            assert.deepEqual(counts(), [['', 1, 1], ['a/', 1, 0]]);
+            const incremental = counts();
+            sqlite.exec('INSERT OR REPLACE INTO file_summary_state (ready) VALUES (1)');
+            assert.deepEqual(counts(), incremental);
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
     it('keeps upload rankings correct during an interrupted IP backfill, moves and deletes', async () => {
         const sqlite = new SqliteD1(':memory:');
         const env = { img_d1: sqlite };
@@ -292,7 +340,7 @@ describe('SQL file summaries', () => {
         }
     });
 
-    it('keeps unfiltered reads below a file scan and bounds write amplification on Miniflare D1', async function () {
+    it('bounds list reads, access filtering and upload writes on Miniflare D1', async function () {
         this.timeout(30000);
         const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['DB'] });
         try {
@@ -342,18 +390,51 @@ describe('SQL file summaries', () => {
             assert.equal((await db.getFileMeta()).totalCount, 3001);
             assert.ok(reads < 100, `statistics: ${reads}`);
 
+            reads = 0;
+            assert.equal((await db.queryFiles({ accessStatus: 'blocked' })).totalCount, 0);
+            assert.ok(reads < 10, `no blocked files: ${reads}`);
+            reads = 0;
+            assert.equal((await db.queryFiles({ accessStatus: 'normal', count: 60 })).returnedCount, 60);
+            assert.ok(reads < 100, `normal page: ${reads}`);
+
+            // A single old match must be cheap in both the folder and global time indexes.
+            await binding.prepare("UPDATE files SET list_type = 'Block' WHERE id = '1.jpg'").run();
+            for (const includeSubdirFiles of [false, true]) {
+                reads = 0;
+                const rare = await db.queryFiles({ accessStatus: 'blocked', includeSubdirFiles });
+                assert.deepEqual(rare.files.map(file => file.id), ['1.jpg']);
+                assert.ok(reads < 10, `rare blocked file: ${reads}`);
+            }
+            await binding.prepare("UPDATE files SET list_type = NULL WHERE id = '1.jpg'").run();
+
             // A narrow chart range must not read every historical 15-minute activity bucket.
-            await binding.prepare(`
+            const archive = await binding.prepare(`
                 WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
                 INSERT INTO files (id, metadata, timestamp, channel, label)
                 SELECT 'archive-' || i, '{}', i * 900000, 'S3', 'adult' FROM n
             `).run();
+            assert.ok(archive.meta.rows_written <= 3000 * 11, `blocked writes without IP: ${archive.meta.rows_written}`);
             const start = Date.parse('2026-12-28T00:00:00+05:45');
             await binding.prepare(`
                 INSERT INTO files (id, metadata, timestamp, channel)
                 VALUES ('before', '{}', ?, 'S3'), ('first', '{}', ?, 'TelegramNew'),
                        ('last', '{}', ?, 'TelegramNew'), ('after', '{}', ?, 'S3')
             `).bind(start - 1, start, start + 86400000 - 1, start + 86400000).run();
+            for (const accessStatus of ['normal', 'blocked']) {
+                const expected = accessStatus === 'blocked' ? 3000 : 3005;
+                reads = 0;
+                assert.equal((await db.queryFiles({ accessStatus, countOnly: true })).totalCount, expected);
+                assert.ok(reads < 10, `${accessStatus} count: ${reads}`);
+                for (const includeSubdirFiles of [false, true]) {
+                    reads = 0;
+                    const filtered = await db.queryFiles({ accessStatus, includeSubdirFiles, count: 60 });
+                    assert.equal(filtered.totalCount, expected);
+                    assert.equal(filtered.returnedCount, 60);
+                    // The ordinary time index skips the contiguous run of 3000 blocked uploads once.
+                    const budget = accessStatus === 'blocked' ? 100 : 3100;
+                    assert.ok(reads < budget, `${accessStatus} recursive=${includeSubdirFiles}: ${reads}`);
+                }
+            }
             const range = { startDate: '2026-12-28', endDate: '2026-12-28', timezoneOffset: -345 };
             reads = 0;
             const overview = await db.getFileStats(range);
