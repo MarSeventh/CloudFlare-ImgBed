@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { migrationPlan, runMigrationBatches } from '../database/migrate.js';
 import { sqlMigrationStore } from '../database/sqlMigrations.js';
+import { fileStatus, uploadIPs } from '../database/migrations/v2.8.3-1_file_status.js';
 import { migrationUnavailable } from '../functions/utils/migrationResponse.js';
 import { withProjectHeaders } from '../functions/utils/projectHeaders.js';
 import { createContext } from './helpers/context.js';
 import { sqliteDatabase } from './helpers/database.js';
 import { loadFunction } from './helpers/loadFunction.js';
 
-// Exercise the real scheduler and request gate with a test task in place of the optional file backfill.
+// Exercise the request gate with a blocking task followed by a normal background task.
 async function fixture(run) {
     const fileQueries = { id: 'convert', mode: 'blocking', version: '3', run };
-    const migrations = await loadFunction('database/migrate.js', { fileQueries, sqlMigrationStore });
+    const migrations = await loadFunction('database/migrate.js', { fileQueries, fileStatus, uploadIPs, sqlMigrationStore });
     const middleware = await loadFunction('functions/_middleware.js', { ...migrations, migrationUnavailable, withProjectHeaders });
     const list = await loadFunction('functions/api/manage/list.js', { ...migrations, migrationUnavailable });
     const { sqlite } = await sqliteDatabase();
@@ -72,7 +73,9 @@ describe('Blocking migrations', () => {
             assert.deepEqual((await status.json()).database, database);
             fail = false;
             const retry = await call('/api/manage/list?action=database-retry', 'POST');
-            assert.equal((await retry.json()).database.status, 'ready');
+            const resumed = (await retry.json()).database;
+            assert.equal(resumed.mode, 'background');
+            assert.equal(resumed.status, 'pending');
             assert.equal((await call('/file/example')).status, 200);
         } finally {
             sqlite.db.close();

@@ -114,17 +114,26 @@ describe('native file queries', () => {
         const page = await db.listFilesByIP(ip, 1, 1);
         assert.equal(page.total, 2);
         assert.deepEqual(page.files.map(file => file.id), ['old']);
+        const oldest = await db.listFilesByIP(ip, 0, 1, 'asc');
+        assert.deepEqual(oldest, page);
         const result = await db.queryFiles({ projection: 'public', search: 'new' });
         assert.deepEqual(result.files[0].metadata, { TimeStamp: 2, FileType: 'image/jpeg' });
     });
 
     it('paginates equal timestamps without skipping or repeating files', async () => {
         const ids = Array.from({ length: 1005 }, (_, i) => 'album/' + String(i).padStart(4, '0'));
-        for (const id of ids) await db.put(id, '', { metadata: { Directory: 'album/', TimeStamp: 1 } });
+        const ip = '192.0.2.1';
+        sqlite.db.prepare(`
+            INSERT INTO files (id, metadata, directory, timestamp, upload_ip)
+            SELECT value, json_object('Directory', 'album/', 'TimeStamp', 1, 'UploadIP', @ip), 'album/', 1, @ip
+            FROM json_each(@ids)
+        `).run({ ip, ids: JSON.stringify(ids) });
         const query = { directory: 'album/' };
         const page = await db.queryFiles({ ...query, start: 999, count: 5 });
         assert.deepEqual(page.files.map(file => file.id), ids.slice(999, 1004));
         const all = await db.queryFiles({ ...query, start: 999, count: -1 });
         assert.deepEqual(all.files.map(file => file.id), ids);
+        const ascending = await db.listFilesByIP(ip, 1, ids.length, 'asc');
+        assert.deepEqual(ascending.files.map(file => file.id), ids.slice(0, -1).reverse());
     });
 });

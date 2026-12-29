@@ -97,6 +97,11 @@ assert.equal(checkpoint.status, 'ready');
 assert.equal(checkpoint.version, '2.8.3');
 assert.equal(checkpoint.processed, 1);
 entries.clear();
+// The first three batches covered the old file, initial summaries and file status.
+// Polling reports the remaining task before scheduling it in the background.
+const remaining = await (await call(databaseStatus)).json();
+assert.equal(remaining.database.task, 'uploadIPs');
+assert.equal(remaining.database.status, 'pending');
 const details = await (await call(databaseStatus)).json();
 assert.equal(details.database.status, 'ready');
 assert.equal(details.database.type, 'D1');

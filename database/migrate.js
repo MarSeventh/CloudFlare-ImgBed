@@ -1,11 +1,12 @@
 import { kvMigrationStore } from './kvMigrations.js';
 import { sqlMigrationStore } from './sqlMigrations.js';
 import { fileQueries } from './migrations/v2.8.3_optimize_file_queries.js';
+import { fileStatus, uploadIPs } from './migrations/v2.8.3-1_file_status.js';
 import { databaseFailure } from '../functions/utils/database/errors.js';
 
 // 按依赖顺序追加任务。id 一经发布不可更改。run(binding, cursor) 必须幂等，
 // 每批返回 { processed, cursor, done }，业务数据提交后才保存进度。
-const sqlPlan = migrationPlan([fileQueries]);
+const sqlPlan = migrationPlan([fileQueries, fileStatus, uploadIPs]);
 const kvPlan = migrationPlan([]);
 const leaseMs = 120_000;
 const retryDelays = [30_000, 120_000, 600_000];

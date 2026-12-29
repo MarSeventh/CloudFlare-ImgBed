@@ -220,7 +220,7 @@ export async function readPage(db, meta, options) {
     let totalCount = 0;
     let directFileCount = 0;
     const summary = readDirectorySummary(meta);
-    const useSummary = summary && !query.matches;
+    const useSummary = summary && !query.matches && !options.collector;
     for (const [i, key] of keys.entries()) {
         if (filesOnly && remaining <= 0) break;
         const entries = summary?.[i];
@@ -248,6 +248,8 @@ export async function readPage(db, meta, options) {
         selected.push({ key, expected: entries?.reduce((sum, [, size]) => sum + size, 0) });
     }
 
+    // 索引按时间倒序保存，升序时反向读取分块，块内顺序由查询处理。
+    if (query.ascending) selected.reverse();
     // 依次消费小批量分块，避免筛选一页文件时在内存中保留整套索引。
     const page = useSummary && offset !== start
         ? createIndexQuery({ ...options, start: offset }, { indexLastUpdated }) : query;

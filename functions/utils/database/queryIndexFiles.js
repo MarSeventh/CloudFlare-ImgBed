@@ -72,6 +72,8 @@ export function createFileFilter(options) {
 
 // 按索引顺序逐块统计。仅取文件时，凑齐一页即可结束筛选。
 export function createIndexQuery(options, { indexed = true, indexLastUpdated = Date.now() } = {}) {
+    // 全站汇总与文件分页复用分块读取和完整性校验。汇总只保留自己的统计，不需要目录信息。
+    if (options.collector) return options.collector;
     const { directory = '', start = 0, count = 50, countOnly, includeSubdirFiles, filesOnly } = options;
     const prefix = directory && !directory.endsWith('/') ? directory + '/' : directory;
     const matches = createFileFilter(options);

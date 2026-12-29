@@ -1,5 +1,5 @@
 import { stripSensitiveMetadata } from '../../metadata/metadataSecurity.js';
-import { getDirectoryRows, hasFileSummaries } from './fileSummaries.js';
+import { getDirectoryRows, getFileSummaryState, hasFileSummaries } from './fileSummaries.js';
 import {
     FILE_WHERE, FILE_TIMESTAMP, FILE_DIRECTORY, FILE_CHANNEL, FILE_CHANNEL_NAME,
     FILE_LIST_TYPE, FILE_LABEL, directoryOf,
@@ -54,36 +54,42 @@ async function getTimeBounds(db) {
     }));
 }
 
-// 未迁移的数据库或非整 15 分钟时区需要按文件原始时间计算。只查趋势时按时间索引
-// 缩小范围，保留 timestamp 为 NULL 的旧记录，随后按 metadata 中的时间分组。
-function activitySource(summarized, trendOnly) {
+// 非整 15 分钟时区需要原始时间戳。范围查询也要保留只在 metadata 中有时间的旧记录。
+function activitySource(summarized, rangeOnly) {
     if (summarized) {
-        return `SELECT kind, name, ${trendOnly ? 'NULL AS type' : 'type'}, slot, count
-                FROM file_activity ${trendOnly ? 'WHERE slot >= ? AND slot < ?' : ''}`;
+        return `SELECT kind, name, ${rangeOnly ? 'NULL AS type' : 'type'}, slot, count
+                FROM file_activity ${rangeOnly ? 'WHERE slot >= ? AND slot < ?' : ''}`;
     }
-    const type = trendOnly ? 'NULL' : `CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
+    const type = rangeOnly ? 'NULL' : `CASE WHEN ${FILE_LIST_TYPE} <> 'White' AND ${FILE_LABEL} = 'adult'
                                            THEN 'Block' ELSE ${FILE_LIST_TYPE} END`;
     return `SELECT ${FILE_CHANNEL} AS kind, ${FILE_CHANNEL_NAME} AS name, ${type} AS type,
                    ${FILE_TIMESTAMP} AS slot, 1 AS count
             FROM files WHERE ${FILE_WHERE}
-            ${trendOnly ? 'AND ((timestamp >= ? AND timestamp < ?) OR timestamp IS NULL)' : ''} LIMIT -1`;
+            ${rangeOnly ? 'AND ((timestamp >= ? AND timestamp < ?) OR timestamp IS NULL)' : ''} LIMIT -1`;
 }
 
 async function getActivity(db, trend, trendOnly) {
     const offset = trend.timezoneOffset * 60000;
     const start = trend.startDay * DAY_MS + offset;
     const end = (trend.endDay + 1) * DAY_MS + offset;
-    const summarized = trend.timezoneOffset % 15 === 0 && await hasFileSummaries(db);
+    const state = await getFileSummaryState(db);
+    const summarized = state && trend.timezoneOffset % 15 === 0;
+    const withTotals = !trendOnly && state?.status_ready;
+    const rangeOnly = trendOnly || withTotals;
     const params = [start, end, start, trend.bucketSizeDays * DAY_MS];
-    if (trendOnly) params.push(start, end);
-    // 首次打开时保留区间外的记录用于全局统计，日期切换则只读取所选时间段。
+    if (rangeOnly) params.push(start, end);
+    // 全局计数和区间趋势取自同一快照。状态汇总就绪前，仍由完整活动记录计算全局计数。
+    const totals = withTotals ? `
+        UNION ALL SELECT kind, NULL, NULL, count, NULL FROM file_usage
+        UNION ALL SELECT NULL, NULL, type, count, NULL FROM file_status_counts` : '';
     const { results } = await db.prepare(`
         SELECT kind, name, type, SUM(count) AS count,
                CASE WHEN slot >= ? AND slot < ? THEN CAST((slot - ?) / ? AS INTEGER) END AS bucket
-        FROM (${activitySource(summarized, trendOnly)})
+        FROM (${activitySource(summarized, rangeOnly)})
         GROUP BY kind, name, type, bucket
+        ${totals}
     `).bind(...params).all();
-    return results;
+    return { rows: results, withTotals };
 }
 
 export async function getNativeFileInfo(db, options = {}) {
@@ -99,14 +105,24 @@ export async function getNativeFileInfo(db, options = {}) {
     let totalFiles = 0;
 
     if (trend.enabled) {
-        for (const row of await getActivity(db, trend, trendOnly)) {
-            const channel = normalizeChannel(row.kind);
-            if (row.bucket !== null) addUploadBucket(trend, channel, row.name, row.bucket, row.count);
-            if (trendOnly) continue;
+        const { rows, withTotals } = await getActivity(db, trend, trendOnly);
+        let nonDefaultCount = 0;
+        for (const row of rows) {
+            if (row.bucket !== null) {
+                addUploadBucket(trend, normalizeChannel(row.kind), row.name, row.bucket, row.count);
+                if (trendOnly || withTotals) continue;
+            }
+            // 新汇总按渠道提供总数，状态表只记录非默认值。旧汇总的每行同时包含两种统计。
+            if (withTotals && row.type !== null) {
+                incrementStat(typeStats, row.type, row.count);
+                nonDefaultCount += row.count;
+                continue;
+            }
             totalFiles += row.count;
-            incrementStat(channelStats, channel, row.count);
-            incrementStat(typeStats, row.type || 'None', row.count);
+            incrementStat(channelStats, normalizeChannel(row.kind), row.count);
+            if (!withTotals) incrementStat(typeStats, row.type || 'None', row.count);
         }
+        if (withTotals && totalFiles > nonDefaultCount) incrementStat(typeStats, 'None', totalFiles - nonDefaultCount);
     }
     if (trendOnly) return { success: true, uploadTrend: finalizeUploadTrend(trend) };
 

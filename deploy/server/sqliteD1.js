@@ -28,6 +28,12 @@ export class SqliteD1 {
         this.db.exec(sql);
     }
 
+    applySchemaBatch(statements) {
+        this.db.transaction(() => {
+            for (const sql of statements) this.db.exec(sql);
+        })();
+    }
+
     /**
      * 模拟 D1 的 prepare 方法
      * 返回一个具有 bind/first/all/run 方法的对象

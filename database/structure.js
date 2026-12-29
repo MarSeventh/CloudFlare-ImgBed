@@ -6,6 +6,10 @@ const migrations = [
         filename: 'v2.8.3_file_structure.sql',
         load: () => import('./migrations/v2.8.3_file_structure.sql'),
     },
+    {
+        version: '2.8.3-1',
+        refreshTriggers: ['apply_file_delta', 'initialize_file_summaries', 'file_summary_before_update', 'file_summary_after_update'],
+    },
 ];
 const ready = new WeakSet();
 
@@ -13,6 +17,13 @@ const ready = new WeakSet();
 const addColumns = {
     files: {
         tags: 'ALTER TABLE files ADD COLUMN tags TEXT',
+    },
+    file_summary_state: {
+        status_ready: 'ALTER TABLE file_summary_state ADD COLUMN status_ready INTEGER NOT NULL DEFAULT 0',
+    },
+    file_ips: {
+        latest_time: 'ALTER TABLE file_ips ADD COLUMN latest_time INTEGER',
+        latest_id: 'ALTER TABLE file_ips ADD COLUMN latest_id TEXT',
     },
 };
 
@@ -22,7 +33,7 @@ async function hasCurrentVersion(db) {
 
 // 外层语句从行首开始，触发器内的语句保持缩进，不能按分号切开触发器。
 function statements(sql) {
-    return sql.replace(/^--.*$/gm, '').trim().split(/\n(?=CREATE |DROP |ALTER |INSERT )/).map(s => s.trim());
+    return sql.replace(/^--.*$/gm, '').trim().split(/\n(?=CREATE |DROP |ALTER |INSERT |UPDATE )/).map(s => s.trim());
 }
 
 // Pages 无法运行本地 SQLite，从同一份 DDL 提取表列，跳过表级主键等约束。
@@ -69,17 +80,25 @@ export async function applySchema(db, objects, readMigration) {
         : [];
     for (const step of migrations) {
         if (applied.includes(step.version)) continue;
-        const sql = readMigration ? await readMigration(step.filename) : (await step.load()).default;
-        plan.push(...statements(sql));
+        // CREATE IF NOT EXISTS 不会更新旧定义。仅替换已存在的触发器，定义仍由 init.sql 维护。
+        for (const name of step.refreshTriggers ?? []) {
+            if (!existing.has(name)) continue;
+            const trigger = objects.find(object => object.type === 'trigger' && object.name === name);
+            plan.push(`DROP TRIGGER IF EXISTS ${name}`, trigger.sql);
+        }
+        if (step.filename) {
+            const sql = readMigration ? await readMigration(step.filename) : (await step.load()).default;
+            plan.push(...statements(sql));
+        }
         plan.push(`INSERT OR IGNORE INTO database_schema (version) VALUES ('${step.version}')`);
     }
     if (!plan.length) return 0;
 
-    // D1 绑定支持事务批处理。远端接口逐条应用幂等变更，最后才登记版本。
+    // 加列和替换旧触发器必须一起提交，避免远端连接中断时留下无法写入的旧触发器。
     if (db.batch) {
         await db.batch(plan.map(sql => db.prepare(sql)));
     } else {
-        for (const sql of plan) await db.prepare(sql).run();
+        await db.applySchemaBatch(plan);
     }
     return plan.length;
 }

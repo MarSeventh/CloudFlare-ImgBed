@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { createClient } from '@libsql/client';
 import { Miniflare } from 'miniflare';
 import { prepareDatabase } from '../deploy/common/schema.js';
+import { createRemoteD1 } from '../deploy/common/remoteD1.js';
+import { d1Response } from './helpers/database.js';
 import { databaseStatus, runDatabaseMigrations } from '../database/migrate.js';
 import { ensureRuntimeSchema, runtimeObjects } from '../database/structure.js';
 import { getDatabase } from '../functions/utils/databaseAdapter.js';
@@ -39,13 +41,16 @@ describe('SQL file summaries', () => {
             UploadIP: ip, UploadAddress: 'old', Label: 'None'
         };
         const second = { ...first, TimeStamp: 1800000, Directory: 'a/', UploadAddress: 'new' };
-        const tables = ['file_directories', 'file_activity', 'file_usage', 'file_ips'];
+        const tables = ['file_directories', 'file_activity', 'file_usage', 'file_ips', 'file_status_counts'];
         function snapshot() {
             return tables.map(table => sqlite.db.prepare(`SELECT * FROM ${table} ORDER BY 1,2`).all());
         }
         function verifyRebuild() {
             const incremental = snapshot();
-            sqlite.exec('INSERT OR REPLACE INTO file_summary_state (ready) VALUES (1)');
+            sqlite.exec(`
+                INSERT OR REPLACE INTO file_summary_state (ready) VALUES (1);
+                UPDATE file_summary_state SET status_ready = 1 WHERE ready = 1;
+            `);
             assert.deepEqual(snapshot(), incremental);
         }
         try {
@@ -66,7 +71,7 @@ describe('SQL file summaries', () => {
             assert.equal(await sqlite.prepare('SELECT ready FROM file_summary_state').first(), null);
             assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='old/three.jpg'").first('timestamp'), null);
             assert.equal((await db.getFileStats()).totalFiles, 3);
-            await runDatabaseMigrations({ img_d1: sqlite });
+            assert.equal((await runDatabaseMigrations({ img_d1: sqlite }, { maxBatches: 4 })).status, 'ready');
             assert.deepEqual((await db.getFileStats()).directoryStats, baseline.directoryStats);
             assert.deepEqual(await db.listUploadIPs(0, 10), [{ ip, count: 3, address: 'new' }]);
             assert.equal((await db.getFileMeta()).totalSizeMB, 3);
@@ -100,7 +105,113 @@ describe('SQL file summaries', () => {
             verifyRebuild();
             assert.equal(await db.removeFileRecord('b/two.jpg', { value: '', metadata: second }), false);
             for (const id of ['one.jpg', 'old/three.jpg', 'b/two.jpg', 'chunk_tmp']) await db.deleteFile(id);
-            assert.deepEqual(snapshot(), [[], [], [], []]);
+            assert.deepEqual(snapshot(), tables.map(() => []));
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
+    it('upgrades 2.8.3 counters from activity and tracks moderation without replaying the file backfill', async () => {
+        const sqlite = new SqliteD1(':memory:');
+        const env = { img_d1: sqlite };
+        const db = getDatabase(env);
+        const range = { startDate: '2026-12-01', endDate: '2026-12-07' };
+        try {
+            sqlite.exec(schema);
+            sqlite.exec(`
+                DROP TRIGGER initialize_file_status;
+                DROP TRIGGER apply_file_status_delta;
+                DROP TABLE file_status_counts;
+                ALTER TABLE file_summary_state DROP COLUMN status_ready;
+                INSERT INTO database_schema VALUES ('2.8.3');
+                INSERT INTO database_migrations VALUES ('fileQueries', '{"status":"ready","version":"2.8.3","processed":71}');
+            `);
+            const metadata = { TimeStamp: 1000, Channel: 'S3', Label: 'adult' };
+            await db.put('photo', '', { metadata });
+            await ensureRuntimeSchema(sqlite, schema, migration);
+            assert.equal((await databaseStatus(env)).task, 'fileStatus');
+            assert.deepEqual({ ...(await db.getFileStats(range)).typeStats }, { Block: 1 });
+            await db.put('second', '', { metadata: { ...metadata, ListType: 'White' } });
+            await db.put('third', '', { metadata: { ...metadata, Label: 'normal' } });
+            assert.equal((await runDatabaseMigrations(env)).status, 'ready');
+            assert.equal((await sqlite.prepare("SELECT json_extract(state, '$.processed') AS n FROM database_migrations WHERE id='fileQueries'").first()).n, 71);
+            const info = await db.getFileStats(range);
+            assert.equal(info.totalFiles, 3);
+            assert.equal(info.uploadTrend.total.reduce((sum, value) => sum + value), 0);
+            assert.deepEqual({ ...info.typeStats }, { Block: 1, White: 1, None: 1 });
+            assert.deepEqual(sqlite.db.prepare('SELECT type FROM file_status_counts ORDER BY type').pluck().all(), ['Block', 'White']);
+            await db.updateUploadLabel('photo', metadata, 'normal');
+            await db.deleteFile('second');
+            assert.deepEqual({ ...(await db.getFileStats(range)).typeStats }, { None: 2 });
+            assert.equal(sqlite.db.prepare('SELECT COUNT(*) FROM file_status_counts').pluck().get(), 0);
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
+    it('keeps upload rankings correct during an interrupted IP backfill, moves and deletes', async () => {
+        const sqlite = new SqliteD1(':memory:');
+        const env = { img_d1: sqlite };
+        const db = getDatabase(env);
+        try {
+            sqlite.exec(schema);
+            sqlite.exec(`
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<501)
+                INSERT INTO files(id, metadata, timestamp, upload_ip)
+                SELECT 'photo-' || i, '{}', i, printf('2001:db8::%x', i) FROM n;
+                DROP TRIGGER apply_file_ip_delta;
+                DROP TRIGGER initialize_file_summaries;
+                DROP TRIGGER apply_file_delta;
+                CREATE TRIGGER apply_file_delta INSTEAD OF INSERT ON file_delta
+                BEGIN
+                    INSERT INTO file_ips SELECT NEW.ip, NEW.delta WHERE NEW.ip <> '';
+                END;
+                CREATE TEMP TABLE seeded AS SELECT ip, count FROM file_ips;
+                DROP TABLE file_ips;
+                CREATE TABLE file_ips (ip TEXT PRIMARY KEY, count INTEGER NOT NULL) WITHOUT ROWID;
+                INSERT INTO file_ips SELECT ip, count FROM seeded;
+                DROP TABLE seeded;
+                INSERT INTO file_ips VALUES ('orphan', 1);
+                INSERT INTO database_schema VALUES ('2.8.3');
+                INSERT INTO database_migrations VALUES ('fileQueries', '{"status":"ready","version":"2.8.3"}');
+            `);
+            // Older triggers insert exactly two columns. An interrupted deployment must not
+            // send ALTER TABLE separately and leave uploads broken until the next deploy.
+            let interrupted = true;
+            const remote = createRemoteD1({
+                CF_ACCOUNT_ID: 'account', CF_D1_DATABASE_ID: 'database', CF_API_TOKEN: 'test-token'
+            }, async (_, options) => {
+                const payload = JSON.parse(options.body);
+                if (interrupted && payload.batch) return new Response(null, { status: 503 });
+                return d1Response(sqlite, payload);
+            });
+            await assert.rejects(prepareDatabase(remote), /Database unavailable/);
+            sqlite.exec("INSERT INTO files(id, metadata, timestamp, upload_ip) VALUES ('extra','{}',1,'192.0.2.2')");
+            interrupted = false;
+            await prepareDatabase(remote);
+            const ip = '192.0.2.1';
+            const metadata = { TimeStamp: 999, UploadIP: ip };
+            await db.put('b', '', { metadata: { ...metadata, UploadAddress: 'second' } });
+            await db.put('a', '', { metadata: { ...metadata, UploadAddress: 'first' } });
+            const expected = [{ ip, count: 2, address: 'first' }, { ip: '2001:db8::1f5', count: 1, address: '未知' }];
+            assert.deepEqual(await db.listUploadIPs(0, 2), expected);
+            const progress = await runDatabaseMigrations(env, { maxBatches: 2 });
+            assert.equal(progress.task, 'uploadIPs');
+            assert.equal(progress.processed, 500);
+            assert.deepEqual(await db.listUploadIPs(0, 2), expected);
+            await db.deleteFile('photo-1');
+            await prepareDatabase(sqlite);
+            assert.equal((await runDatabaseMigrations(env)).status, 'ready');
+            assert.equal(sqlite.db.prepare('SELECT count(*) FROM file_ips WHERE latest_id IS NULL').pluck().get(), 0);
+            assert.deepEqual(await db.listUploadIPs(0, 2), expected);
+            sqlite.exec("UPDATE files SET id = 'c' WHERE id = 'a'");
+            assert.deepEqual(await db.listUploadIPs(0, 1), [{ ip, count: 2, address: 'second' }]);
+            await db.deleteFile('b');
+            assert.deepEqual(await db.listUploadIPs(0, 1), [{ ip, count: 1, address: 'first' }]);
+            sqlite.exec("UPDATE files SET upload_address = 'changed' WHERE id = 'c'");
+            assert.deepEqual(await db.listUploadIPs(0, 1), [{ ip, count: 1, address: 'changed' }]);
+            await db.deleteFile('c');
+            assert.deepEqual(await db.listUploadIPs(0, 1), expected.slice(1));
         } finally {
             sqlite.db.close();
         }
@@ -127,7 +238,7 @@ describe('SQL file summaries', () => {
             await runDatabaseMigrations(env);
             assert.equal(await sqlite.prepare("SELECT directory FROM files WHERE id='real/photo'").first('directory'), 'real/');
             assert.equal(await sqlite.prepare("SELECT count(*) AS n FROM files WHERE directory='old/' AND value='kept'").first('n'), 1001);
-            assert.equal((await databaseStatus(env)).version, '2.8.3');
+            assert.equal((await databaseStatus(env)).version, '2.8.3-1');
         } finally {
             sqlite.db.close();
         }
@@ -193,7 +304,8 @@ describe('SQL file summaries', () => {
                 INSERT INTO files (id,metadata,timestamp,upload_ip)
                 SELECT i || '.jpg', json_object('TimeStamp', i), i, '192.0.2.' || (i % 50) FROM n
             `).run();
-            assert.ok(seed.meta.rows_written <= 3000 * 10);
+            // Maintaining the IP ranking index costs one extra write per IP-bearing upload.
+            assert.ok(seed.meta.rows_written <= 3000 * 11, `writes: ${seed.meta.rows_written}`);
             await binding.prepare("INSERT INTO files(id, metadata) VALUES ('old/a', json_object('TimeStamp', 1))").run();
             let reads = 0;
             const metered = {
@@ -221,11 +333,41 @@ describe('SQL file summaries', () => {
             assert.ok(reads < 100, `page: ${reads}`);
             reads = 0;
             assert.equal((await db.listUploadIPs(0, 20)).length, 20);
-            assert.ok(reads < 400, `IP: ${reads}`);
+            assert.ok(reads < 100, `IP: ${reads}`);
+            reads = 0;
+            assert.equal((await db.listFilesByIP('192.0.2.1', 0, 20, 'asc')).files.length, 20);
+            assert.ok(reads < 30, `IP files: ${reads}`);
             reads = 0;
             assert.equal((await db.getFileStats()).totalFiles, 3001);
             assert.equal((await db.getFileMeta()).totalCount, 3001);
             assert.ok(reads < 100, `statistics: ${reads}`);
+
+            // A narrow chart range must not read every historical 15-minute activity bucket.
+            await binding.prepare(`
+                WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<3000)
+                INSERT INTO files (id, metadata, timestamp, channel, label)
+                SELECT 'archive-' || i, '{}', i * 900000, 'S3', 'adult' FROM n
+            `).run();
+            const start = Date.parse('2026-12-28T00:00:00+05:45');
+            await binding.prepare(`
+                INSERT INTO files (id, metadata, timestamp, channel)
+                VALUES ('before', '{}', ?, 'S3'), ('first', '{}', ?, 'TelegramNew'),
+                       ('last', '{}', ?, 'TelegramNew'), ('after', '{}', ?, 'S3')
+            `).bind(start - 1, start, start + 86400000 - 1, start + 86400000).run();
+            const range = { startDate: '2026-12-28', endDate: '2026-12-28', timezoneOffset: -345 };
+            reads = 0;
+            const overview = await db.getFileStats(range);
+            const overviewReads = reads;
+            assert.equal(overview.totalFiles, 6005);
+            assert.deepEqual({ ...overview.channelStats }, { Telegraph: 3001, S3: 3002, Telegram: 2 });
+            assert.deepEqual({ ...overview.typeStats }, { None: 3005, Block: 3000 });
+            assert.deepEqual(overview.uploadTrend.total, [2]);
+            assert.deepEqual(overview.uploadTrend.groupBy.channel.series, [{ name: 'Telegram', total: 2, data: [2] }]);
+            reads = 0;
+            const chart = await db.getFileStats({ ...range, trendOnly: true });
+            assert.deepEqual(chart.uploadTrend, overview.uploadTrend);
+            assert.ok(reads < 30, `chart: ${reads}`);
+            assert.ok(overviewReads < 100, `overview: ${overviewReads}, chart: ${reads}`);
         } finally {
             await mf.dispose();
         }

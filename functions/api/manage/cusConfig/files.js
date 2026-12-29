@@ -11,9 +11,10 @@ export async function onRequest(context) {
 
     const start = Math.max(0, parseInt(url.searchParams.get('start'), 10) || 0);
     const count = Math.max(1, parseInt(url.searchParams.get('count'), 10) || 20);
+    const order = url.searchParams.get('order');
     try {
         const db = getDatabase(env, context);
-        const { files, total } = await db.listFilesByIP(ip, start, count);
+        const { files, total } = await db.listFilesByIP(ip, start, count, order);
         const view = await createMetadataViewContext(db, env);
         const data = await Promise.all(files.map(async file => ({
             id: file.id,

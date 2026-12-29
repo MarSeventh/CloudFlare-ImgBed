@@ -84,8 +84,8 @@ export class D1Database {
         return listNativeUploadIPs(this.#db, start, count);
     }
 
-    listFilesByIP(ip, start, count) {
-        return listNativeFilesByIP(this.#db, ip, start, count);
+    listFilesByIP(ip, start, count, order) {
+        return listNativeFilesByIP(this.#db, ip, start, count, order);
     }
 
     getChangeToken() {

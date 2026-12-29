@@ -38,7 +38,7 @@ function libsqlExecutor(env, request) {
         throw new Error('Configure TURSO_DATABASE_URL and TURSO_AUTH_TOKEN');
     }
     const client = createClient({ url, authToken: env.TURSO_AUTH_TOKEN, fetch: request });
-    return async (sql, args) => {
+    async function execute(sql, args) {
         const result = await client.execute({ sql, args });
         // libSQL 行也包含按位置访问的字段，D1 只返回列名。
         const results = result.rows.map(row => Object.fromEntries(
@@ -49,7 +49,8 @@ function libsqlExecutor(env, request) {
             results,
             meta: { changes: result.rowsAffected, last_row_id: Number(result.lastInsertRowid ?? 0) },
         };
-    };
+    }
+    return { execute, applySchemaBatch: statements => client.batch(statements, 'write') };
 }
 
 function d1Executor(env, request) {
@@ -59,20 +60,25 @@ function d1Executor(env, request) {
     }
     const url = 'https://api.cloudflare.com/client/v4/accounts/' + encodeURIComponent(CF_ACCOUNT_ID)
         + '/d1/database/' + encodeURIComponent(CF_D1_DATABASE_ID) + '/query';
-    return async (sql, params) => {
+    async function post(payload) {
         const response = await request(url, {
             method: 'POST',
             headers: { Authorization: 'Bearer ' + CF_API_TOKEN, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ sql, params }),
+            body: JSON.stringify(payload),
             redirect: 'error',
         });
         if (!response.ok) throw new Error('D1 HTTP ' + response.status);
         const body = await response.json();
-        const result = body.result?.[0];
-        if (!body.success || !result?.success || !Array.isArray(result.results) || !result.meta) {
+        const results = body.result;
+        if (!body.success || !Array.isArray(results) || results.length !== (payload.batch?.length ?? 1) ||
+            results.some(row => !row.success || !Array.isArray(row.results) || !row.meta)) {
             throw new Error('D1 query failed');
         }
-        return result;
+        return results;
+    }
+    return {
+        execute: async (sql, params) => (await post({ sql, params }))[0],
+        applySchemaBatch: statements => post({ batch: statements.map(sql => ({ sql })) }),
     };
 }
 
@@ -85,10 +91,10 @@ export function createRemoteD1(env, request = fetch) {
         provider = env.CF_D1_DATABASE_ID ? 'd1' : 'turso';
     }
     if (provider !== 'turso' && provider !== 'd1') throw new Error('DB_PROVIDER must be turso or d1');
-    const execute = provider === 'd1' ? d1Executor(env, request) : libsqlExecutor(env, request);
-    async function query(sql, params) {
+    const executor = provider === 'd1' ? d1Executor(env, request) : libsqlExecutor(env, request);
+    async function run(operation, ...args) {
         try {
-            return await execute(sql, params);
+            return await operation(...args);
         } catch (error) {
             // 业务接口有时会返回 error.message。不要返回远程响应、SQL 或连接信息。
             const code = error.code ?? error.message;
@@ -99,8 +105,12 @@ export function createRemoteD1(env, request = fetch) {
             throw failure;
         }
     }
+    const query = (sql, params) => run(executor.execute, sql, params);
     return {
         provider,
+        applySchemaBatch(statements) {
+            return run(executor.applySchemaBatch, statements);
+        },
         prepare(sql) {
             return new RemoteStatement(query, sql);
         },

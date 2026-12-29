@@ -5,10 +5,10 @@ Migrations ship with each release. Deployment and runtime use the same schema ch
 ## Change the SQL schema
 
 1. Update [init.sql](init.sql) for new databases. To add a column to an existing table, register the compatible `ALTER TABLE` statement in `addColumns` in [structure.js](structure.js).
-2. Add an idempotent SQL script to [migrations/](migrations/). Start each top-level statement at the beginning of a line and indent statements inside triggers so the runtime parser can distinguish them.
-3. Append an entry to `migrations` in [structure.js](structure.js) with a unique version, the filename, and a literal import path for the bundler. Leave released scripts and their versions unchanged.
+2. For changes to existing triggers, list their names in the new step's `refreshTriggers` so upgrades reuse the definitions in `init.sql`. For other changes, add an idempotent SQL script to [migrations/](migrations/). Start each top-level statement at the beginning of a line and indent statements inside triggers.
+3. Append a unique version to `migrations` in [structure.js](structure.js). For steps with a script, include its filename and a literal import path for the bundler. Leave released scripts and their versions unchanged.
 
-The schema runner creates missing objects before applying outstanding scripts in order. Remote databases may commit one statement at a time, so each script must be safe to rerun after a partial failure.
+The schema runner submits missing objects and outstanding scripts in one batch. Keep each script safe to rerun after an interrupted deployment.
 
 Migration versions are strings. If a release already has a schema step such as `2.8.3`, append a follow-up step as `2.8.3-1` and keep the original entry intact. Registration order determines execution order. A data task may use the same version label as a schema step because the runner tracks each task by its own ID.
 

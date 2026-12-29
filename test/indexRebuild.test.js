@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { onRequest as config } from '../functions/api/manage/batch/index/config.js';
 import { onRequest as chunk } from '../functions/api/manage/batch/index/chunk.js';
 import { onRequest as finalize } from '../functions/api/manage/batch/index/finalize.js';
+import { onRequest as filesByIP } from '../functions/api/manage/cusConfig/files.js';
 import { readIndex, getIndexInfo, getDirectoryTree } from '../functions/utils/indexManager.js';
 import { getDatabase } from '../functions/utils/databaseAdapter.js';
 import { createContext } from './helpers/context.js';
@@ -17,6 +18,34 @@ async function call(route, env, body) {
 }
 
 describe('KV index updates', () => {
+    it('paginates uploads by IP in both directions across KV chunks with and without directory summaries', async () => {
+        const db = memoryDatabase();
+        const ip = '2001:db8::1';
+        const env = { img_url: db };
+        const store = getDatabase(env);
+        const files = ['a', 'b', 'c', 'd', 'e'].map((id, i) => ({
+            id, metadata: { UploadIP: id === 'b' ? '192.0.2.1' : ip, TimeStamp: 5 - i }
+        }));
+        files[0].metadata.UploadAddress = 'newest';
+        files[4].metadata.UploadAddress = 'oldest';
+        await db.put('manage@index_0', JSON.stringify(files.slice(0, 3)));
+        await db.put('manage@index_1', JSON.stringify(files.slice(3)));
+        const url = 'https://test/api/manage/cusConfig/files?ip=' + encodeURIComponent(ip) + '&start=1&count=2';
+        for (const directories of [undefined, [[['', 3]], [['', 2]]]]) {
+            await db.put('manage@index@meta', JSON.stringify({ chunkCount: 2, totalCount: 5, directories }));
+            assert.deepEqual(await store.listUploadIPs(0, 1), [{ ip, address: 'newest', count: 4 }]);
+            assert.deepEqual(await store.listUploadIPs(1, 1), [{ ip: '192.0.2.1', address: '未知', count: 1 }]);
+            for (const [suffix, ids] of [['', ['c', 'd']], ['&order=asc', ['d', 'c']]]) {
+                const response = await filesByIP(createContext(url + suffix, { env }));
+                const { data, total } = await response.json();
+                assert.equal(total, 4);
+                assert.deepEqual(data.map(file => file.id), ids);
+            }
+        }
+        await store.index.record('remove', { fileId: 'a' });
+        assert.deepEqual(await store.listUploadIPs(0, 1), [{ ip, address: '未知', count: 3 }]);
+    });
+
     it('keeps merged changes when a quota refresh or rebuild sees a stale file listing', async () => {
         const db = memoryDatabase();
         const store = getDatabase({ img_url: db });

@@ -3,15 +3,23 @@ import { FILE_DIRECTORY, FILE_TIMESTAMP, FILE_WHERE, directoryOf } from './nativ
 // 与 idx_files_legacy 的部分索引谓词一致，避免兼容旧记录时扫描普通文件。
 export const LEGACY_FILE_WHERE = "timestamp IS NULL OR directory = '' OR (directory IS NULL AND instr(id, '/') > 0)";
 
-const ready = new WeakSet();
+const ready = new WeakMap();
 
-// 升级期间沿用原查询，只缓存已经完成统计初始化的绑定。
+// 仅缓存已启用的统计。旧库可先使用目录和渠道汇总，状态统计就绪后再切换概览查询。
+export async function getFileSummaryState(db) {
+    const cached = ready.get(db);
+    if (cached?.status_ready) return cached;
+    if (!cached) {
+        const table = await db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'file_summary_state'").first();
+        if (!table) return null;
+    }
+    const state = await db.prepare('SELECT * FROM file_summary_state WHERE ready = 1').first();
+    if (state) ready.set(db, state);
+    return state;
+}
+
 export async function hasFileSummaries(db) {
-    if (ready.has(db)) return true;
-    const table = await db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'file_summary_state'").first();
-    if (!table || !await db.prepare('SELECT 1 FROM file_summary_state WHERE ready = 1').first()) return false;
-    ready.add(db);
-    return true;
+    return ready.has(db) || Boolean(await getFileSummaryState(db));
 }
 
 export async function getDirectoryRows(db, prefix = '', { includeLatest = true } = {}) {

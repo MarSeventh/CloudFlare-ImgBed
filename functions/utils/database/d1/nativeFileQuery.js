@@ -219,6 +219,8 @@ export async function fetchFiles(db, query, timestamp, offset, count, projection
     const fields = FILE_PROJECTIONS.get(projection);
     const pageSize = fields ? PROJECTION_PAGE_SIZE : PAGE_SIZE;
     const files = [];
+    // 升序时同时反转时间和 id，SQLite 能沿同一索引逆向读取。
+    const order = query.ascending ? 'uploaded ASC, id DESC' : 'uploaded DESC, id';
     const indexedLegacy = query.legacy && await hasFileSummaries(db);
     let cursor = from;
     if (cursor) offset = 0;
@@ -230,7 +232,10 @@ export async function fetchFiles(db, query, timestamp, offset, count, projection
             params.push(...source.params);
             // 客户端游标包含上一页末行用于校验。内部续取时跳过已返回的行。
             if (cursor) {
-                clauses.push(`${time} <= ? AND (${time} < ? OR id ${cursor === from ? '>=' : '>'} ?)`);
+                const includeBoundary = cursor === from ? '=' : '';
+                clauses.push(query.ascending
+                    ? `${time} >= ? AND (${time} > ? OR id <${includeBoundary} ?)`
+                    : `${time} <= ? AND (${time} < ? OR id >${includeBoundary} ?)`);
                 params.push(cursor.uploaded, cursor.uploaded, cursor.id);
             }
             const index = indexedLegacy && source === query.legacy ? 'INDEXED BY idx_files_legacy' : '';
@@ -242,7 +247,7 @@ export async function fetchFiles(db, query, timestamp, offset, count, projection
         if (query.legacy) sql += ' UNION ALL ' + select(query.legacy, FILE_TIMESTAMP);
         const { results } = await db.prepare(`
             ${sql}
-            ORDER BY uploaded DESC, id LIMIT ? OFFSET ?
+            ORDER BY ${order} LIMIT ? OFFSET ?
         `).bind(...params, limit, offset).all();
         for (const row of results) files.push(parseFile(row, fields));
         if (results.length < limit) break;
@@ -371,17 +376,21 @@ export async function readNativeFiles(db, options = {}) {
 
 export async function listNativeUploadIPs(db, start, count) {
     if (await hasFileSummaries(db)) {
-        // 一元 + 去掉右侧列的 TEXT 亲和性，才能按表达式索引定位每个 IP 的最新文件。
+        // 旧库回填期间沿用按 IP 查最新文件的排序。补齐后先按排名分页，只为本页读取归属地。
+        const pending = await db.prepare('SELECT 1 FROM file_ips WHERE latest_id IS NULL LIMIT 1').first();
+        const ranking = pending ? `(
+            SELECT i.ip, i.count, f.uploaded AS latest_time, f.id AS latest_id
+            FROM file_ips i JOIN file_ip_uploads f ON f.id = coalesce(i.latest_id, (
+                SELECT id FROM file_ip_uploads WHERE ip = +i.ip ORDER BY uploaded DESC, id LIMIT 1
+            ))
+        )` : 'file_ips';
         const { results } = await db.prepare(`
-            SELECT i.ip, i.count, coalesce(nullif(coalesce(upload_address,
-                   json_extract(metadata, '$.UploadAddress')), ''), '未知') AS address
-            FROM file_ips i JOIN files ON files.id = (
-                SELECT id FROM files WHERE ${FILE_WHERE}
-                  AND coalesce(upload_ip, json_extract(metadata, '$.UploadIP')) <> ''
-                  AND coalesce(upload_ip, json_extract(metadata, '$.UploadIP')) = +i.ip
-                ORDER BY ${FILE_TIMESTAMP} DESC, id LIMIT 1
-            )
-            ORDER BY i.count DESC, ${FILE_TIMESTAMP} DESC, files.id LIMIT ? OFFSET ?
+            SELECT ip, count, coalesce(nullif((
+                SELECT coalesce(upload_address, json_extract(metadata, '$.UploadAddress'))
+                FROM files WHERE id = ranked.latest_id
+            ), ''), '未知') AS address
+            FROM ${ranking} ranked
+            ORDER BY count DESC, latest_time DESC, latest_id LIMIT ? OFFSET ?
         `).bind(count, start).all();
         return results;
     }
@@ -404,22 +413,22 @@ export async function listNativeUploadIPs(db, start, count) {
     return results;
 }
 
-export async function listNativeFilesByIP(db, ip, start, count) {
+export async function listNativeFilesByIP(db, ip, start, count, order) {
+    const query = { clauses: [FILE_WHERE], params: [ip], ascending: order === 'asc' };
+    let total;
     if (ip && await hasFileSummaries(db)) {
         const row = await db.prepare('SELECT count FROM file_ips WHERE ip = ?').bind(ip).first();
-        const total = row?.count ?? 0;
+        total = row?.count ?? 0;
         const field = "coalesce(upload_ip, json_extract(metadata, '$.UploadIP'))";
-        const query = { clauses: [FILE_WHERE, `${field} <> '' AND ${field} = ?`], params: [ip] };
-        const files = await fetchFiles(db, query, FILE_TIMESTAMP, start, Math.min(count, total - start));
-        return { files, total };
+        query.clauses.push(`${field} <> '' AND ${field} = ?`);
+    } else {
+        // 单独查询旧记录，让正常数据可以使用 upload_ip 索引。
+        query.clauses.push("(upload_ip = ? OR (upload_ip IS NULL AND json_extract(metadata, '$.UploadIP') = ?))");
+        query.params.push(ip);
+        const row = await db.prepare(`SELECT count(*) AS total FROM files WHERE ${query.clauses.join(' AND ')}`)
+            .bind(...query.params).first();
+        total = row.total;
     }
-    // 单独查询旧记录，让正常数据可以使用 upload_ip 索引。
-    const query = {
-        clauses: [FILE_WHERE, "(upload_ip = ? OR (upload_ip IS NULL AND json_extract(metadata, '$.UploadIP') = ?))"],
-        params: [ip, ip]
-    };
-    const { total } = await db.prepare(`SELECT count(*) AS total FROM files WHERE ${query.clauses.join(' AND ')}`)
-        .bind(...query.params).first();
     const files = await fetchFiles(db, query, FILE_TIMESTAMP, start, Math.min(count, total - start));
     return { files, total };
 }
