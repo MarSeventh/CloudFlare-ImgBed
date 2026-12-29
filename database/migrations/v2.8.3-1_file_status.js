@@ -1,7 +1,6 @@
 // fileQueries 已初始化 file_activity。重试时保留已同步的计数。
 export const fileStatus = {
     id: 'fileStatus',
-    version: '2.8.3-1',
     mode: 'background',
     async run(db) {
         await db.prepare('UPDATE file_summary_state SET status_ready = 1 WHERE ready = 1 AND status_ready = 0').run();
@@ -12,7 +11,6 @@ export const fileStatus = {
 // 已有 IP 只需补齐排序字段。正常写入自动更新这两个字段，重试时已处理的 IP 会跳过。
 export const uploadIPs = {
     id: 'uploadIPs',
-    version: '2.8.3-1',
     mode: 'background',
     async run(db) {
         const batchSize = 500;

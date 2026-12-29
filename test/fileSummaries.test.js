@@ -27,6 +27,7 @@ describe('SQL file summaries', () => {
             await assert.rejects(prepareDatabase(sqlite), /No compatible migration for files.file_name/);
             await assert.rejects(ensureRuntimeSchema(sqlite, schema, migration), /No compatible migration for files.file_name/);
             assert.equal(await sqlite.prepare('SELECT version FROM database_schema').first(), null);
+            assert.equal((await databaseStatus({ img_d1: sqlite })).version, null);
         } finally {
             sqlite.db.close();
         }
@@ -282,11 +283,14 @@ describe('SQL file summaries', () => {
             assert.equal(pending.processed, 1000);
             assert.equal(await sqlite.prepare('SELECT count(*) FROM files WHERE timestamp IS NULL').first('count(*)'), 2);
             await prepareDatabase(sqlite);
-            assert.deepEqual(await databaseStatus(env), pending);
+            assert.deepEqual(await databaseStatus(env), { ...pending, version: '2.8.3-2' });
             await runDatabaseMigrations(env);
             assert.equal(await sqlite.prepare("SELECT directory FROM files WHERE id='real/photo'").first('directory'), 'real/');
             assert.equal(await sqlite.prepare("SELECT count(*) AS n FROM files WHERE directory='old/' AND value='kept'").first('n'), 1001);
-            assert.equal((await databaseStatus(env)).version, '2.8.3-1');
+            assert.equal((await databaseStatus(env)).version, '2.8.3-2');
+            assert.equal(await sqlite.prepare(
+                "SELECT json_extract(state, '$.version') AS version FROM database_migrations WHERE id='uploadIPs'"
+            ).first('version'), '2.8.3-1');
         } finally {
             sqlite.db.close();
         }

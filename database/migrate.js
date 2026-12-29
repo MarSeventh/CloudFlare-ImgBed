@@ -1,14 +1,11 @@
 import { resolveDatabaseBinding } from './binding.js';
+import { installedVersions, kvVersions, sqlVersions } from './versions.js';
 import { kvMigrationStore } from './kvMigrations.js';
 import { sqlMigrationStore } from './sqlMigrations.js';
-import { fileQueries } from './migrations/v2.8.3_optimize_file_queries.js';
-import { fileStatus, uploadIPs } from './migrations/v2.8.3-1_file_status.js';
 import { databaseFailure } from '../functions/utils/database/errors.js';
 
-// 按依赖顺序追加任务。id 一经发布不可更改。run(binding, cursor) 必须幂等，
-// 每批返回 { processed, cursor, done }，业务数据提交后才保存进度。
-const sqlPlan = migrationPlan([fileQueries, fileStatus, uploadIPs]);
-const kvPlan = migrationPlan([]);
+const sqlPlan = migrationPlan(sqlVersions);
+const kvPlan = migrationPlan(kvVersions);
 const leaseMs = 120_000;
 const retryDelays = [30_000, 120_000, 600_000];
 const completed = new WeakSet();
@@ -17,28 +14,34 @@ const active = new WeakSet();
 // 配额用尽时连迁移进度也可能无法写入。短暂暂停当前实例，避免每次访问都重试。
 const unavailable = new WeakMap();
 
-// 阻塞任务不能依赖未完成的后台回填。组内保留注册顺序，展示版本沿用发布顺序。
-export function migrationPlan(tasks) {
+// 版本按登记顺序安装。阻塞任务先执行，组内保留原顺序，检查点继承任务所属的版本。
+export function migrationPlan(versions) {
     const blocking = [];
     const background = [];
     const ids = new Set();
-    for (const task of tasks) {
-        if (ids.has(task.id)) throw new Error(`Duplicate migration id: ${task.id}`);
-        ids.add(task.id);
-        if (task.mode === 'blocking') blocking.push(task);
-        else if (task.mode === 'background') background.push(task);
-        else throw new Error(`Unknown migration mode: ${task.id}`);
+    const seenVersions = new Set();
+    for (const { version, tasks = [] } of versions) {
+        if (seenVersions.has(version)) throw new Error(`Duplicate database version: ${version}`);
+        seenVersions.add(version);
+        for (const task of tasks) {
+            if (ids.has(task.id)) throw new Error(`Duplicate migration id: ${task.id}`);
+            ids.add(task.id);
+            if (task.mode === 'blocking') blocking.push({ ...task, version });
+            else if (task.mode === 'background') background.push({ ...task, version });
+            else throw new Error(`Unknown migration mode: ${task.id}`);
+        }
     }
-    return { blocking, tasks: [...blocking, ...background], version: tasks.at(-1)?.version };
+    return { blocking, tasks: [...blocking, ...background], targetVersion: versions.at(-1)?.version ?? null };
 }
 
 function database(env) {
     const source = resolveDatabaseBinding(env);
     if (!source) throw new Error('Database not configured');
     const { binding, usingKV, type } = source;
-    const plan = usingKV ? kvPlan : sqlPlan;
-    const store = usingKV ? kvMigrationStore(binding) : sqlMigrationStore(binding);
-    return { binding, type, ...plan, store };
+    if (usingKV) return { binding, type, ...kvPlan, store: kvMigrationStore(binding) };
+    // SQL 的版本由安装记录决定，后台任务完成、失败或重试都不会改变它。
+    const installedVersion = installedVersions.get(binding) ?? null;
+    return { binding, type, ...sqlPlan, installedVersion, store: sqlMigrationStore(binding) };
 }
 
 function failureCode(error) {
@@ -58,19 +61,21 @@ function statusOf(type, version, task, state) {
     };
 }
 
-function readyStatus({ type, tasks, version }) {
+function readyStatus({ type, tasks, targetVersion, installedVersion }) {
+    const version = installedVersion === undefined ? targetVersion ?? tasks.at(-1)?.version ?? null : installedVersion;
     return {
-        type, version: version ?? tasks.at(-1)?.version ?? null, status: 'ready',
+        type, version, status: 'ready',
         task: null, processed: 0, error: null, retryAt: null,
     };
 }
 
-async function nextTask({ tasks, store, type }) {
-    let version = null;
+async function nextTask({ tasks, store, type, installedVersion }) {
+    let version = installedVersion ?? null;
     for (const task of tasks) {
         const state = await store.read(task.id);
         if (state?.status !== 'ready') return { task, state, info: statusOf(type, version, task, state) };
-        version = state.version ?? task.version;
+        // KV 没有安装记录，沿用已完成任务的版本。
+        if (installedVersion === undefined) version = state.version ?? task.version;
     }
     return null;
 }
@@ -93,7 +98,7 @@ export function databaseStatus(env) {
 
 function pauseMigration(db, error) {
     const info = {
-        type: db.type, version: null, status: 'retrying', task: null, processed: 0,
+        type: db.type, version: db.installedVersion ?? null, status: 'retrying', task: null, processed: 0,
         error: failureCode(error), retryAt: Date.now() + retryDelays[0],
     };
     unavailable.set(db.binding, info);

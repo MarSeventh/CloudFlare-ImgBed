@@ -8,6 +8,8 @@ if (process.env.CF_PAGES === '1') {
         outfile: 'database/runtimeSchema.js',
         bundle: true,
         format: 'esm',
+        // 保留与 migrate.js 共用的结构版本缓存，避免预打包生成第二份 WeakMap。
+        external: ['./database/versions.js'],
         loader: { '.sql': 'text' },
     });
     const build = await createBuildInfo({ env: process.env });

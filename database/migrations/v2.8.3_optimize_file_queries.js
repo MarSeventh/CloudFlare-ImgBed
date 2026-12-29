@@ -34,7 +34,6 @@ RETURNING 1;
 
 export const fileQueries = {
     id: 'fileQueries',
-    version: '2.8.3',
     mode: 'background',
     async run(db) {
         // D1 的 meta.changes 会包含触发器写入，RETURNING 只返回直接更新的文件。

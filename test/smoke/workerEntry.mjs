@@ -92,6 +92,7 @@ assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='legacy.
 const overview = await (await call('/api/manage/list?action=info')).json();
 assert.equal(overview.totalFiles, 2);
 assert.equal(overview.database.status, 'pending');
+assert.equal(overview.database.version, '2.8.3-2');
 assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='legacy.png'").first('timestamp'), 1);
 const checkpoint = JSON.parse(await sqlite.prepare("SELECT state FROM database_migrations WHERE id='fileQueries'").first('state'));
 assert.equal(checkpoint.status, 'ready');
@@ -103,9 +104,11 @@ entries.clear();
 const remaining = await (await call(databaseStatus)).json();
 assert.equal(remaining.database.task, 'uploadIPs');
 assert.equal(remaining.database.status, 'pending');
+assert.equal(remaining.database.version, overview.database.version);
 const details = await (await call(databaseStatus)).json();
 assert.equal(details.database.status, 'ready');
 assert.equal(details.database.type, 'D1');
+assert.equal(details.database.version, overview.database.version);
 assert.deepEqual(await (await call(retry, 'POST')).json(), details);
 env.ASSETS = { fetch: async () => new Response('body { color: red; }', {
     headers: { 'Content-Type': 'text/css', 'Cache-Control': 'public, max-age=3600' },

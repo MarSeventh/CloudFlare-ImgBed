@@ -1,12 +1,61 @@
 import { checkDatabaseConfig, getDatabase } from '../functions/utils/databaseAdapter.js';
 import assert from 'node:assert/strict';
-import { runMigrationBatches, databaseStatus, runDatabaseMigrations } from '../database/migrate.js';
+import { migrationPlan, runMigrationBatches, databaseStatus, runDatabaseMigrations } from '../database/migrate.js';
 import { sqlMigrationStore } from '../database/sqlMigrations.js';
+import { ensureRuntimeSchema } from '../database/structure.js';
+import { prepareDatabase } from '../deploy/common/schema.js';
+import { sqlVersions } from '../database/versions.js';
 import { sqliteDatabase } from './helpers/database.js';
 import { createContext } from './helpers/context.js';
 import { loadFunction } from './helpers/loadFunction.js';
 
 describe('Background database migrations', () => {
+    it('registers structure and data work together and keeps historical task versions', () => {
+        const plan = migrationPlan(sqlVersions);
+        assert.equal(plan.targetVersion, '2.8.3-2');
+        assert.deepEqual(plan.tasks.map(task => [task.id, task.version]), [
+            ['fileQueries', '2.8.3'],
+            ['fileStatus', '2.8.3-1'],
+            ['uploadIPs', '2.8.3-1'],
+        ]);
+        const dataOnly = { version: '2.8.3-10', tasks: [{ id: 'extra', mode: 'background' }] };
+        const extended = migrationPlan([...sqlVersions, dataOnly]);
+        assert.equal(extended.targetVersion, dataOnly.version);
+        assert.equal(extended.tasks.at(-1).version, dataOnly.version);
+    });
+
+    it('reuses the existing schema check on a fresh binding without reading the schema on status requests', async () => {
+        const { sqlite } = await sqliteDatabase();
+        try {
+            await prepareDatabase(sqlite);
+            await runDatabaseMigrations({ img_d1: sqlite });
+            const queries = [];
+            const binding = {
+                prepare(sql) {
+                    queries.push(sql);
+                    return sqlite.prepare(sql);
+                },
+                batch() { assert.fail('schema is already current'); },
+            };
+            const env = { img_d1: binding };
+            await ensureRuntimeSchema(binding);
+            assert.equal(queries.length, 1);
+            assert.match(queries[0], /FROM database_schema/);
+            queries.length = 0;
+            const status = await databaseStatus(env);
+            assert.equal(status.version, '2.8.3-2');
+            assert.equal(status.status, 'ready');
+            assert.ok(queries.every(sql => sql.includes('FROM database_migrations')));
+            await runDatabaseMigrations(env);
+            queries.length = 0;
+            await ensureRuntimeSchema(binding);
+            assert.deepEqual(await databaseStatus(env), status);
+            assert.equal(queries.length, 0);
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
     it('backs off when quota prevents checkpoint access and lets an administrator retry', async () => {
         const { sqlite } = await sqliteDatabase();
         let attempts = 0;
@@ -67,6 +116,7 @@ describe('Background database migrations', () => {
         let now = realNow();
         Date.now = () => now;
         try {
+            await prepareDatabase(sqlite);
             sqlite.exec(`
                 INSERT INTO files(id, metadata) VALUES ('album/a', '{"TimeStamp":1}');
                 CREATE TRIGGER quota BEFORE UPDATE OF timestamp ON files
@@ -75,6 +125,7 @@ describe('Background database migrations', () => {
             const run = () => runDatabaseMigrations(env);
             let info = await run();
             assert.equal(info.status, 'retrying');
+            assert.equal(info.version, '2.8.3-2');
             assert.equal(info.error, 'quota');
             assert.ok(info.retryAt > now);
             assert.deepEqual(await run(), info);
@@ -84,6 +135,7 @@ describe('Background database migrations', () => {
                 info = await run();
             }
             assert.equal(info.status, 'failed');
+            assert.equal(info.version, '2.8.3-2');
             sqlite.exec('DROP TRIGGER quota');
             assert.deepEqual(await run(), info);
 
@@ -92,7 +144,9 @@ describe('Background database migrations', () => {
             assert.equal((await retry('GET')).status, 405);
             const response = await retry('POST');
             assert.equal(response.status, 200);
-            assert.equal((await response.json()).database.processed, 1);
+            const { database } = await response.json();
+            assert.equal(database.processed, 1);
+            assert.equal(database.version, '2.8.3-2');
             assert.equal((await run()).status, 'ready');
             assert.equal(await sqlite.prepare('SELECT directory FROM files').first('directory'), 'album/');
         } finally {
