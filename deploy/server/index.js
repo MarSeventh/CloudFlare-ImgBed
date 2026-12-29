@@ -8,6 +8,7 @@ import { Hono } from 'hono';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import { getConnInfo } from '@hono/node-server/conninfo';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, statSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
@@ -42,10 +43,14 @@ if (typeof globalThis.caches === 'undefined') {
 // 不再重写请求 URL，而是拦截自引用的 fetch 调用，透明路由到内部端口
 // 这样 url.origin 保持为外部 origin，确保 Referer 匹配、返回链接、重定向等功能正常
 
-const selfOrigins = new Set();
+// 仅在当前请求的异步调用链中识别自引用，不在请求之间共享外部域名。
+const requestOrigin = new AsyncLocalStorage();
 const originalFetch = globalThis.fetch;
 
 globalThis.fetch = async function(input, init) {
+    const origin = requestOrigin.getStore();
+    if (!origin) return originalFetch(input, init);
+
     try {
         let urlStr;
         if (typeof input === 'string') {
@@ -59,8 +64,7 @@ globalThis.fetch = async function(input, init) {
         if (urlStr) {
             const parsed = new URL(urlStr);
             const internalOrigin = `http://localhost:${port}`;
-            // 如果目标 origin 是已知的外部自身 origin，重写为内部地址
-            if (parsed.origin !== internalOrigin && selfOrigins.has(parsed.origin)) {
+            if (parsed.origin !== internalOrigin && parsed.origin === origin) {
                 const newUrl = `${internalOrigin}${parsed.pathname}${parsed.search}`;
                 if (input instanceof Request) {
                     return originalFetch(new Request(newUrl, input), init);
@@ -233,19 +237,10 @@ async function executeChain(middlewares, handler, context) {
 /**
  * 处理 Functions 请求
  */
-async function handleFunctionRequest(originalRequest, pathname) {
+async function handleFunctionRequest(request, pathname) {
     // 查找对应的 function 文件
     const funcInfo = findFunctionFile(pathname);
     if (!funcInfo) return null;
-
-    // 记录外部 origin，供 fetch 拦截器使用
-    // 不再重写请求 URL，保持 url.origin 为外部 origin
-    const request = originalRequest;
-    const requestUrl = new URL(originalRequest.url);
-    const internalOrigin = `http://localhost:${port}`;
-    if (requestUrl.origin !== internalOrigin) {
-        selfOrigins.add(requestUrl.origin);
-    }
 
     // 导入模块
     const mod = await importModule(funcInfo.file);
@@ -313,7 +308,7 @@ async function handleFunctionRequest(originalRequest, pathname) {
     };
 
     // 执行中间件链和处理函数
-    return await executeChain(middlewares, handler, context);
+    return requestOrigin.run(new URL(request.url).origin, executeChain, middlewares, handler, context);
 }
 
 // ==================== Hono 应用 ====================
