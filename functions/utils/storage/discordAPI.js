@@ -47,7 +47,11 @@ export class DiscordAPI {
 
         const response = await fetch(`${this.baseURL}/channels/${channelId}/messages`, {
             method: 'POST',
-            redirect: 'error',
+            // Cloudflare Workers does not support the `error` redirect mode
+            // unless the fetch_redirect_error compatibility flag is enabled.
+            // Discord API calls must not follow redirects, so manual is the
+            // compatible equivalent and still lets the caller reject 3xx.
+            redirect: 'manual',
             headers: this.defaultHeaders,
             body: formData
         });
@@ -109,7 +113,9 @@ export class DiscordAPI {
                 signal?.throwIfAborted();
                 const response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
                     method: 'GET',
-                    redirect: 'error',
+                    // Keep redirect handling compatible with Cloudflare
+                    // Workers. A redirect response is rejected below.
+                    redirect: 'manual',
                     headers: this.defaultHeaders,
                     signal
                 });
