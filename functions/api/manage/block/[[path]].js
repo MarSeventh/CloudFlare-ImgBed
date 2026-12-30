@@ -12,13 +12,11 @@ export async function onRequest(context) {
       waitUntil, // same as ctx.waitUntil in existing Worker API
     } = context;
 
-    // 组装 CDN URL
     const url = new URL(request.url);
 
     if (params.path) {
       params.path = String(params.path).split(',').join('/');
     }
-    const cdnUrl = `https://${url.hostname}/file/${params.path}`;
 
     // 解码params.path
     params.path = decodeURIComponent(params.path);
@@ -37,7 +35,7 @@ export async function onRequest(context) {
     const info = JSON.stringify({ success: true, listType: metadata.ListType });
 
     // 清除CDN缓存
-    await purgeCFCache(env, cdnUrl);
+    await purgeCFCache(env, url.origin, params.path);
 
     // 清除 randomFileList 等API缓存
     const normalizedFolder = params.path.split('/').slice(0, -1).join('/');

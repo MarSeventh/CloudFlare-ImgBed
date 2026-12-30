@@ -58,9 +58,8 @@ function serializeConfig(config, path = []) {
     return { fields, tables };
 }
 
-let customConfig = { fields: '', tables: '' };
+let config = {};
 if (env.WRANGLER_CONFIG) {
-    let config;
     try {
         config = JSON.parse(env.WRANGLER_CONFIG);
     } catch {
@@ -71,13 +70,12 @@ if (env.WRANGLER_CONFIG) {
         console.error('Error: WRANGLER_CONFIG must be a JSON object.');
         process.exit(1);
     }
-    try {
-        customConfig = serializeConfig(config);
-    } catch (error) {
-        console.error(`Error: ${error.message}`);
-        process.exit(1);
-    }
 }
+if (!Object.hasOwn(config, 'cache')) config.cache = { enabled: true };
+if (typeof config.cache?.enabled !== 'boolean') {
+    throw new Error('WRANGLER_CONFIG cache.enabled must be a boolean.');
+}
+const customConfig = serializeConfig(config);
 
 // 先验证全部配置，避免错误的 secret 配置被降级成普通变量或被静默跳过。
 const textVars = Object.create(null);
@@ -96,6 +94,9 @@ if (env.WORKER_VARS) {
         process.exit(1);
     }
     for (const [key, entry] of Object.entries(vars)) {
+        if (key === 'WORKERS_CACHE_ENABLED') {
+            throw new Error('Use WRANGLER_CONFIG cache.enabled to configure Workers Cache.');
+        }
         let type = 'text';
         let value = entry;
         if (entry !== null && typeof entry === 'object') {
@@ -177,6 +178,7 @@ bucket_name = "${env.R2_BUCKET_NAME}"
 toml += `
 [vars]
 # Secret 类型的变量在部署后单独上传，不写入此配置。
+WORKERS_CACHE_ENABLED = "${config.cache.enabled}"
 `;
 
 const configWithoutVars = toml;

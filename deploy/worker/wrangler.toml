@@ -18,6 +18,9 @@ compatibility_date = "2024-08-21"
 # 让 Worker 对自身 zone 的 fetch() 走公网入口，不要直连 origin。
 compatibility_flags = ["global_fetch_strictly_public"]
 
+[cache]
+enabled = true
+
 # 静态资源（前端文件）
 [assets]
 directory = "../../frontend-dist"
@@ -30,6 +33,8 @@ run_worker_first = ["/*", "!/js/*", "!/css/*", "!/fonts/*", "!/img/*", "!/entry/
 binding = "IMAGES"
 
 [vars]
+# 手动部署时与 [cache].enabled 保持一致，关闭后使用原有 Cache API。
+WORKERS_CACHE_ENABLED = "true"
 # AI_CONFIG_SECRET 请配置为 Secret，值为至少 32 个字符的随机密钥。
 # TG_BOT_TOKEN = ""
 # TG_CHAT_ID = ""

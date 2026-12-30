@@ -58,11 +58,10 @@ export async function onRequest(context) {
         // 解码params.path
         params.path = decodeURIComponent(params.path);
         const fileId = params.path.split(',').join('/');
-        const cdnUrl = `https://${url.hostname}/file/${fileId}`;
 
         const db = getDatabase(env);
         const removals = fileRemovals(db);
-        const result = await deleteFile(env, fileId, cdnUrl, url, {
+        const result = await deleteFile(env, fileId, url, {
             db, removals, requestBudget: createDeleteRequestBudget(env, 1), force, sourceIdentity,
         });
         if (!result.deleted) {
@@ -130,7 +129,7 @@ async function deletePage(context, payload, budget, identities) {
     const removals = fileRemovals(db);
     const requestBudget = createDeleteRequestBudget(env, fileIds.length);
     const details = await mapConcurrent(fileIds, runtimeCapabilities(env).fileConcurrency, async fileId => {
-        const result = await deleteFile(env, fileId, null, url, {
+        const result = await deleteFile(env, fileId, url, {
             db, removals, requestBudget, batch, force: !!identities, sourceIdentity: identities?.get(fileId),
         });
         return {
@@ -193,7 +192,7 @@ export function createDeleteRequestBudget(env, fileCount) {
 }
 
 // Core function to delete one file; for options.requestBudget see deleteStoredFile
-async function deleteFile(env, fileId, cdnUrl, url, options) {
+async function deleteFile(env, fileId, url, options) {
     if (!isFileId(fileId)) {
         return { deleted: false, existed: false, code: 'INVALID_FILE' };
     }
@@ -239,7 +238,7 @@ async function deleteFile(env, fileId, cdnUrl, url, options) {
         }
 
         if (!options.batch) {
-            await purgeCFCache(env, cdnUrl);
+            await purgeCFCache(env, url.origin, fileId);
             const directory = fileId.split('/').slice(0, -1).join('/');
             await purgeRandomFileListCache(url.origin, directory);
             await purgePublicFileListCache(url.origin, directory);

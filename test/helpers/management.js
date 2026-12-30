@@ -28,7 +28,7 @@ export async function managementFixture() {
         purgeFileBatch: async (env, origin, ids) => {
             for (const id of ids) purges.push(['file', origin + '/file/' + id.split('/').map(encodeURIComponent).join('/')]);
         },
-        purgeCFCache: async (env, url) => { purges.push(['file', url]); },
+        purgeCFCache: async (env, origin, id) => { purges.push(['file', origin + '/file/' + id]); },
         purgeRandomFileListCache: async (...args) => { purges.push(['random', ...args]); },
         purgePublicFileListCache: async (...args) => { purges.push(['public', ...args]); },
         maybeCleanupExpiredFiles: () => {},

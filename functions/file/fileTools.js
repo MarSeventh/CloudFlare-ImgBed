@@ -147,6 +147,11 @@ export function isTgChannel(imgRecord) {
     return imgRecord.metadata?.Channel === 'Telegram' || imgRecord.metadata?.Channel === 'TelegramNew';
 }
 
+export function isFilePublic(metadata, whiteListMode) {
+    if (metadata == null || metadata.ListType === 'White') return true;
+    return metadata.ListType !== 'Block' && metadata.Label !== 'adult' && !whiteListMode;
+}
+
 // 图片可访问性检查
 export async function returnWithCheck(context, imgRecord) {
     const { url, securityConfig } = context;
@@ -159,32 +164,19 @@ export async function returnWithCheck(context, imgRecord) {
         return unauthorizedAdminPreviewResponse();
     }
 
-    const record = imgRecord;
-    if (record.metadata === null) {
-        context.fileAccess.cacheControl = isAdminPreview ? FILE_CACHE_CONTROL.PRIVATE : FILE_CACHE_CONTROL.PUBLIC;
-        return response;
-    }
-
     if (isAdminPreview) {
         context.fileAccess.cacheControl = FILE_CACHE_CONTROL.PRIVATE;
         return response;
     }
 
-    context.fileAccess.cacheControl = FILE_CACHE_CONTROL.PUBLIC;
-
-    if (record.metadata.ListType == "White") {
-        return response;
-    } else if (record.metadata.ListType == "Block") {
-        return await returnBlockImg(url);
-    } else if (record.metadata.Label == "adult") {
-        return await returnBlockImg(url);
-    }
-
-    if (whiteListMode) {
-        return await returnWhiteListImg(url);
-    }
-
-    return response;
+    // 按来源放行的响应不可共享，否则其他站点可能跳过 Referer 检查。
+    context.fileAccess.cacheControl = securityConfig.access.allowedDomains?.trim()
+        ? FILE_CACHE_CONTROL.NO_STORE
+        : FILE_CACHE_CONTROL.PUBLIC;
+    const { metadata } = imgRecord;
+    if (isFilePublic(metadata, whiteListMode)) return response;
+    if (metadata.ListType === 'Block' || metadata.Label === 'adult') return returnBlockImg(url);
+    return returnWhiteListImg(url);
 }
 
 function unauthorizedAdminPreviewResponse() {
@@ -205,7 +197,7 @@ export async function return404(url) {
             {
                 status: 404,
                 headers: {
-                    "Cache-Control": "public, max-age=86400"
+                    "Cache-Control": FILE_CACHE_CONTROL.NO_STORE
                 }
             }
         );
@@ -215,7 +207,7 @@ export async function return404(url) {
             headers: {
                 "Content-Type": "image/png",
                 "Content-Disposition": "inline",
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": FILE_CACHE_CONTROL.NO_STORE,
             },
         });
     }
@@ -228,7 +220,7 @@ export async function returnBlockImg(url) {
             status: 302,
             headers: {
                 "Location": url.origin + "/blockimg",
-                "Cache-Control": "public, max-age=86400"
+                "Cache-Control": FILE_CACHE_CONTROL.NO_STORE
             }
         })
     } else {
@@ -237,7 +229,7 @@ export async function returnBlockImg(url) {
             headers: {
                 "Content-Type": "image/png",
                 "Content-Disposition": "inline",
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": FILE_CACHE_CONTROL.NO_STORE,
             },
         });
     }
@@ -250,7 +242,7 @@ export async function returnWhiteListImg(url) {
             status: 302,
             headers: {
                 "Location": url.origin + "/whiteliston",
-                "Cache-Control": "public, max-age=86400"
+                "Cache-Control": FILE_CACHE_CONTROL.NO_STORE
             }
         })
     } else {
@@ -259,7 +251,7 @@ export async function returnWhiteListImg(url) {
             headers: {
                 "Content-Type": "image/png",
                 "Content-Disposition": "inline",
-                "Cache-Control": "public, max-age=86400",
+                "Cache-Control": FILE_CACHE_CONTROL.NO_STORE,
             },
         });
     }

@@ -175,14 +175,58 @@ describe('file expiry', () => {
             return route.onRequest(createContext(`https://test/file/${id}`, { method, headers, env, params: { path: id } }));
         }
 
-        it('serves expiring files with private caching limited to the remaining validity', async () => {
+        it('purges Pages file variants and access settings under the custom domain', async () => {
+            const requests = [];
+            const cache = await loadFunction('functions/utils/purgeCache.js', {
+                getDatabase: () => db,
+                getOthersConfig: async () => ({ cloudflareApiToken: {
+                    CF_ZONE_ID: 'zone', CF_EMAIL: 'test@example.com', CF_API_KEY: 'test',
+                } }),
+            }, {
+                fetch: async (url, options) => {
+                    requests.push(JSON.parse(options.body));
+                    return Response.json({ success: true });
+                },
+            });
+            await cache.purgeCFCache({}, 'https://img.test', ['folder/图.png', 'a#b.png']);
+            await cache.purgeFileAccessCache({}, 'img.test');
+            assert.deepEqual(requests, [
+                { prefixes: ['img.test/file/folder/%E5%9B%BE.png', 'img.test/file/a%23b.png'] },
+                { prefixes: ['img.test/file/'] },
+            ]);
+        });
+
+        it('does not serve a missing KV record or a file that expired during a storage read', async () => {
+            assert.equal((await request('missing.png')).status, 404);
+            const now = Date.now;
+            const started = now();
+            await db.put('slow.png', '', { metadata: { Channel: 'CloudflareR2', ExpiresAt: started + 60000 } });
+            const env = r2Env();
+            const get = env.img_r2.get;
+            env.img_r2.get = async id => {
+                Date.now = () => started + 60001;
+                return get(id);
+            };
+            try {
+                const response = await request('slow.png', { env });
+                assert.equal(response.status, 404);
+                assert.equal(response.headers.get('Cache-Control'), 'no-store');
+            } finally {
+                Date.now = now;
+            }
+        });
+
+        it('caps shared caching by both file lifetime and the normal public TTL', async () => {
             await db.put('soon.png', '', { metadata: { Channel: 'CloudflareR2', FileType: 'image/png', ExpiresAt: Date.now() + 120 * 1000 } });
             const response = await request('soon.png');
             assert.equal(response.status, 200);
             const cacheControl = response.headers.get('Cache-Control');
-            assert.match(cacheControl, /^private, max-age=\d+$/);
+            assert.match(cacheControl, /^public, max-age=\d+, must-revalidate$/);
             const maxAge = Number(/max-age=(\d+)/.exec(cacheControl)[1]);
             assert.ok(maxAge > 100 && maxAge <= 120, cacheControl);
+            assert.equal(helpers.capCacheControl(fileTools.FILE_CACHE_CONTROL.PUBLIC, NOW + 60 * DAY, NOW),
+                'public, max-age=2592000, must-revalidate');
+            assert.match(helpers.capCacheControl(fileTools.FILE_CACHE_CONTROL.PUBLIC, NOW + 999, NOW), /no-store/);
         });
 
         it('revalidates expiring files with an ETag and answers 304 without reading storage', async () => {
@@ -194,14 +238,14 @@ describe('file expiry', () => {
                 const response = await request('week.png', { method });
                 assert.equal(response.status, 200, method);
                 assert.equal(response.headers.get('ETag'), etag, method);
-                assert.equal(response.headers.get('Cache-Control'), 'private, max-age=3600', method);
+                assert.match(response.headers.get('Cache-Control'), /^public, max-age=604(799|800), must-revalidate$/, method);
             }
 
             const reads = [];
             const revalidated = await request('week.png', { headers: { 'If-None-Match': etag }, env: r2Env(reads) });
             assert.equal(revalidated.status, 304);
             assert.equal(revalidated.headers.get('ETag'), etag);
-            assert.equal(revalidated.headers.get('Cache-Control'), 'private, max-age=3600');
+            assert.match(revalidated.headers.get('Cache-Control'), /^public, max-age=604(799|800), must-revalidate$/);
             assert.deepEqual(reads, []);
 
             // Once expired, a matching ETag no longer helps
@@ -212,7 +256,10 @@ describe('file expiry', () => {
 
     it('refuses to serve a cached file after its KV record is deleted', async () => {
         const db = createDatabaseAdapter({ img_url: nativeKv() });
-        const route = await loadFunction('functions/file/[[path]].js', { getDatabase: () => db, ...helpers });
+        const route = await loadFunction('functions/file/[[path]].js', {
+            getDatabase: () => db, ...helpers, ...fileTools, ...imageTransform,
+            fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
+        });
         const context = createContext('https://test/file/photo.png', { params: { path: 'photo.png' } });
         await db.put('photo.png', '', { metadata: { FileType: 'image/png' } });
         assert.equal(await route.isCachedResponseServable(context), true);
@@ -294,7 +341,7 @@ describe('file expiry', () => {
                 assert.deepEqual(await service.cleanupExpiredFiles(context, { now: NOW }), { deleted: 1, failed: 0, hasMore: false });
                 assert.deepEqual([...objects.keys()].sort(), ['forever.png', 'later.png']);
                 assert.deepEqual(await service.countExpiredFiles(context.env, NOW), { count: 0, capped: false });
-                // Expiring files never enter shared caches, so cleanup does not need request-bound purges
+                // Cache entries are already stale by the time scheduled cleanup runs.
                 assert.deepEqual(purges, []);
             });
 

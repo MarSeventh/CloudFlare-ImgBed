@@ -10,7 +10,7 @@ import { HuggingFaceAPI } from "../utils/storage/huggingfaceAPI";
 import { buildWebDAVUrl, WebDAVAPI } from "../utils/storage/webdavAPI";
 import {
     setCommonHeaders, setRangeHeaders, handleHeadRequest, getFileContent, isTgChannel,
-    returnWithCheck, return404, returnBlockImg, isDomainAllowed, FILE_CACHE_CONTROL
+    returnWithCheck, return404, returnBlockImg, isDomainAllowed, isFilePublic, FILE_CACHE_CONTROL
 } from './fileTools';
 import { getDatabase } from '../utils/databaseAdapter.js';
 import { normalizeFileType } from '../utils/mimeTypes.js';
@@ -58,7 +58,10 @@ export async function onRequest(context) {  // Contents of context object
     const db = getDatabase(env);
     const snapshot = data?.fileSnapshot ? await db.readFileSnapshot(fileId) : null;
     context.fileSettings = snapshot?.settings ?? db;
-    const securityConfig = await fetchSecurityConfig(env, { settings: context.fileSettings });
+    const securityConfig = await fetchSecurityConfig(env, {
+        settings: context.fileSettings,
+        throwOnError: true,
+    });
     context.securityConfig = securityConfig;
 
     const url = new URL(request.url);
@@ -82,8 +85,8 @@ export async function onRequest(context) {  // Contents of context object
 
     // 从数据库中获取图片记录
     const imgRecord = snapshot ? snapshot.file : await db.getWithMetadata(fileId);
-    if (!imgRecord) {
-        return new Response('Error: Image Not Found', { status: 404 });
+    if (isMissingRecord(imgRecord)) {
+        return new Response('Error: Image Not Found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
     }
 
     // 如果metadata不存在，只可能是之前未设置KV，且存储在Telegraph上的图片
@@ -93,7 +96,7 @@ export async function onRequest(context) {  // Contents of context object
 
     // 已到期但尚未被清理的文件按不存在处理，不依赖清理任务是否准时
     if (isExpired(imgRecord.metadata)) {
-        return new Response('Error: Image Not Found', { status: 404 });
+        return new Response('Error: Image Not Found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
     }
     context.fileExpiresAt = getExpiresAt(imgRecord.metadata);
 
@@ -126,14 +129,29 @@ export async function onRequest(context) {  // Contents of context object
     const etag = context.fileExpiresAt !== null && !context.imageTransform.requested
         ? buildExpiringFileEtag(imgRecord.metadata)
         : null;
-    if (etag && etagMatches(request.headers.get('If-None-Match'), etag)) {
-        return new Response(null, {
-            status: 304,
-            headers: { 'ETag': etag, 'Cache-Control': getFileCacheControl(context) },
-        });
-    }
+    const unchanged = etag && etagMatches(request.headers.get('If-None-Match'), etag);
+    const response = unchanged
+        ? new Response(null, { status: 304, headers: { 'Cache-Control': getFileCacheControl(context) } })
+        : await serveFileContent(context, imgRecord, fileId, encodedFileName, fileType);
 
-    return withEtag(await serveFileContent(context, imgRecord, fileId, encodedFileName, fileType), etag);
+    // 文件读取和缩放可能耗时较长，返回时再按剩余有效期限制缓存。
+    if (isExpired(imgRecord.metadata)) {
+        response.body?.cancel().catch(() => {});
+        return new Response('Error: Image Not Found', { status: 404, headers: { 'Cache-Control': 'no-store' } });
+    }
+    const result = new Response(response.body, response);
+    result.headers.delete('Cloudflare-CDN-Cache-Control');
+    result.headers.delete('CDN-Cache-Control');
+    result.headers.delete('Cache-Tag');
+    if (![200, 206, 304].includes(response.status)) {
+        result.headers.set('Cache-Control', FILE_CACHE_CONTROL.NO_STORE);
+        return result;
+    }
+    if (data) data.file = { id: fileId, expiresAt: context.fileExpiresAt };
+    const control = result.headers.get('Cache-Control');
+    if (control) result.headers.set('Cache-Control', capCacheControl(control, context.fileExpiresAt));
+    if (etag) result.headers.set('ETag', etag);
+    return result;
 }
 
 // 按存储渠道读取文件内容
@@ -262,24 +280,20 @@ async function serveFileContent(context, imgRecord, fileId, encodedFileName, fil
     }
 }
 
-function withEtag(response, etag) {
-    if (!etag || (response.status !== 200 && response.status !== 206)) {
-        return response;
-    }
-    const tagged = new Response(response.body, response);
-    tagged.headers.set('ETag', etag);
-    return tagged;
-}
-
 /**
- * Worker 入口命中缓存后、返回前调用（见 deploy/worker/workerCache.js）
- * 只有仍存在且永久的文件可以使用共享缓存：缓存写入后文件可能已被删除、改为有期限或到期
+ * 仅供关闭前置缓存后的 Cache API 使用。命中旧副本时仍需确认文件及访问权限。
  */
 export async function isCachedResponseServable(context) {
     try {
         const fileId = decodeURIComponent(context.params.path).split(',').join('/');
-        const record = await getDatabase(context.env).getWithMetadata(fileId);
-        return !isMissingRecord(record) && getExpiresAt(record.metadata) === null;
+        const db = getDatabase(context.env);
+        const record = await db.getWithMetadata(fileId);
+        if (isMissingRecord(record) || getExpiresAt(record.metadata) !== null) return false;
+        const { access } = await fetchSecurityConfig(context.env, { settings: db, throwOnError: true });
+        if (access.allowedDomains?.trim() || !isFilePublic(record.metadata, access.whiteListMode)) return false;
+        const url = new URL(context.request.url);
+        if (url.searchParams.get('from') === 'admin') return false;
+        return !parseImageTransform(url, access).error;
     } catch (error) {
         console.warn('Failed to validate cached file response:', error.message);
         return false;
@@ -307,15 +321,14 @@ async function buildFileAccessContext(context) {
     return fileAccess;
 }
 
-// 带有效期的文件只允许私有缓存，且缓存时长不超过剩余有效时间
 function getFileCacheControl(context) {
-    return capCacheControl(context.fileAccess?.cacheControl, context.fileExpiresAt);
+    return context.fileAccess?.cacheControl;
 }
 
 function getChunkedFileCacheControl(context) {
     return getFileCacheControl(context) === FILE_CACHE_CONTROL.NO_STORE
         ? FILE_CACHE_CONTROL.NO_STORE
-        : capCacheControl(FILE_CACHE_CONTROL.PRIVATE, context.fileExpiresAt);
+        : FILE_CACHE_CONTROL.PRIVATE;
 }
 
 

@@ -21,6 +21,17 @@ for (const route of routes) {
 
 const HOUR = 60 * 60 * 1000;
 const entries = new Map();
+const purges = [];
+const workerCache = {
+    async purge(options) {
+        purges.push(options);
+        if (this.failNext) {
+            this.failNext = false;
+            return { success: false, errors: [{ message: 'Temporary failure' }] };
+        }
+        return { success: true };
+    },
+};
 globalThis.caches = { default: {
     async match(request) { return entries.get(request.url)?.clone(); },
     async put(request, response) { entries.set(request.url, response); },
@@ -51,6 +62,7 @@ async function setFile(id, metadata) {
 async function call(path, method = 'GET', headers = {}, body) {
     const tasks = [];
     const response = await worker.fetch(new Request(`https://img.test${path}`, { method, headers, body }), env, {
+        cache: workerCache,
         waitUntil: promise => tasks.push(promise),
     });
     await Promise.all(tasks);
@@ -154,7 +166,77 @@ assert.equal(await disabledSpa.text(), spaHtml);
 delete env.img_url;
 delete env.ASSETS;
 
-// Permanent file: cached publicly, then given an expiry, then due
+// Workers Cache runs outside the isolate. Exercise the actual headers and purge calls on misses.
+const photo = 'folder/测试.png';
+await setFile(photo, {});
+const original = await call('/file/' + photo);
+const tag = original.headers.get('Cache-Tag');
+assert.match(tag, /^file-[a-f0-9]{64}$/);
+assert.equal(original.headers.get('Cache-Control'), 'public, max-age=2592000');
+assert.equal((await call('/file/' + photo + '?v=2')).headers.get('Cache-Tag'), tag);
+assert.equal(entries.size, 0, 'no second file cache in caches.default');
+assert.match((await call('/api/userConfig')).headers.get('Cache-Control'), /no-store/);
+assert.match((await call('/file/' + photo, 'GET', { Range: 'bytes=0-0' })).headers.get('Cache-Control'), /no-store/);
+assert.equal((await call('/file/' + photo + '?from=admin')).headers.has('Cache-Tag'), false);
+
+const jsonHeaders = { 'Content-Type': 'application/json' };
+purges.length = 0;
+const patch = await call('/api/manage/metadata/' + photo, 'PATCH', jsonHeaders, JSON.stringify({ ExpiresAt: Date.now() + HOUR }));
+assert.equal(patch.status, 200, await patch.text());
+assert.deepEqual(purges, [{ tags: [tag] }]);
+const expiring = await call('/file/' + photo);
+const ttl = Number(expiring.headers.get('Cache-Control').match(/^public, max-age=(\d+), must-revalidate$/)?.[1]);
+assert.ok(ttl > 3500 && ttl <= 3600);
+assert.equal(expiring.headers.get('Cache-Tag'), tag);
+await setFile(photo, { ExpiresAt: Date.now() + 60 * 24 * HOUR });
+assert.equal((await call('/file/' + photo)).headers.get('Cache-Control'), 'public, max-age=2592000, must-revalidate');
+await setFile(photo, { ExpiresAt: Date.now() + 900 });
+assert.match((await call('/file/' + photo)).headers.get('Cache-Control'), /no-store/);
+await setFile(photo, { ExpiresAt: Date.now() - 1 });
+assert.equal((await call('/file/' + photo)).status, 404);
+
+await setFile(photo, {});
+for (const action of ['block', 'white']) {
+    purges.length = 0;
+    workerCache.failNext = action === 'block';
+    assert.equal((await call('/api/manage/' + action + '/' + photo)).status, 200);
+    const expected = { tags: [tag] };
+    assert.deepEqual(purges, action === 'block' ? [expected, expected] : [expected]);
+}
+purges.length = 0;
+const security = await call('/api/manage/sysConfig/security', 'POST', jsonHeaders, JSON.stringify({
+    access: { allowedDomains: 'allowed.test', whiteListMode: true },
+}));
+assert.equal(security.status, 200, await security.text());
+assert.deepEqual(purges, [{ pathPrefixes: ['/file/'] }]);
+const restricted = await call('/file/' + photo, 'GET', { Referer: 'https://allowed.test/' });
+assert.equal(restricted.status, 200);
+assert.equal(restricted.headers.has('Cache-Tag'), false);
+assert.match(restricted.headers.get('Cache-Control'), /no-store/);
+await setFile(photo, { ListType: 'White', ExpiresAt: Date.now() + HOUR });
+const referer = 'https://allowed.test/';
+const privateFile = await call('/file/' + photo, 'GET', { Referer: referer });
+const privateCheck = await call('/file/' + photo, 'GET', {
+    Referer: referer, 'If-None-Match': privateFile.headers.get('ETag'),
+});
+assert.equal(privateCheck.status, 304);
+assert.equal(privateCheck.headers.has('Cache-Tag'), false);
+assert.match(privateCheck.headers.get('Cache-Control'), /no-store/);
+const originalFetch = globalThis.fetch;
+try {
+    globalThis.fetch = async () => new Response('blocked');
+    const denied = await call('/file/' + photo, 'GET', { Referer: 'https://other.test/' });
+    assert.equal(denied.status, 403);
+    assert.match(denied.headers.get('Cache-Control'), /no-store/);
+    assert.equal(denied.headers.has('Cache-Tag'), false);
+} finally {
+    globalThis.fetch = originalFetch;
+}
+await getDatabase(env).delete(securityKey);
+
+// Disabling Workers Cache restores the original Cache API checks.
+env.WORKERS_CACHE_ENABLED = 'false';
+entries.clear();
 await setFile('photo.png', {});
 assert.equal((await call('/file/photo.png')).headers.get('Cache-Control'), 'public, max-age=2592000');
 assert.equal(entries.size, 1);
@@ -171,7 +253,7 @@ assert.equal(cached.headers.has('X-Project'), false, 'do not mutate the stored c
 await setFile('photo.png', { ExpiresAt: Date.now() + 7 * 24 * HOUR });
 const limited = await call('/file/photo.png');
 assert.equal(limited.status, 200);
-assert.equal(limited.headers.get('Cache-Control'), 'private, max-age=3600');
+assert.match(limited.headers.get('Cache-Control'), /^public, max-age=604(799|800), must-revalidate$/);
 assert.equal(entries.size, 0, 'stale public entry must be dropped');
 const etag = limited.headers.get('ETag');
 assert.equal((await call('/file/photo.png', 'GET', { 'If-None-Match': etag })).status, 304);

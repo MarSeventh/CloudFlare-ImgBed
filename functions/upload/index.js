@@ -259,7 +259,7 @@ async function finishUpload(context, fullId, metadata, returnLink, reviewViaSite
     if (reviewViaSite) {
         const savedAt = Date.now();
         const moderateUrl = `https://${url.hostname}/file/${fullId}`;
-        await purgeCDNCache(env, moderateUrl, url);
+        await purgeCDNCache(env, fullId, url);
         const label = await moderateContent(env, moderateUrl);
         if (label !== metadata.Label) {
             const updated = await fileDatabaseOperation('DATABASE_LABEL', () =>

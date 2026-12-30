@@ -165,11 +165,10 @@ export async function onRequest(context) {
         }
         waitUntil(changes.flush());
 
-        // 到期时间提前（含永久改为有期限）时，清除配置了 API Token 的 CDN 缓存；
-        // Worker 缓存在命中时校验，无需 Token
+        // 永久文件改为限时文件或提前到期时清除旧缓存。
         if ((newExpiresAt ?? Infinity) < (oldExpiresAt ?? Infinity)) {
             const url = new URL(request.url);
-            waitUntil(purgeCFCache(env, `https://${url.hostname}/file/${fileId}`));
+            waitUntil(purgeCFCache(env, url.origin, fileId));
         }
 
         return new Response(JSON.stringify({

@@ -1,6 +1,7 @@
 // 恢复一批文件记录或设置，批量写入策略由数据库适配器负责。
 import { getDatabase } from '../../../../utils/databaseAdapter.js';
 import { cleanPersistedMetadata } from '../../../../utils/metadata/metadataSecurity.js';
+import { purgeCFCache, purgeFileAccessCache } from '../../../../utils/purgeCache.js';
 
 // CORS 跨域响应头
 const corsHeaders = {
@@ -89,6 +90,15 @@ export async function onRequestPost(context) {
     const failures = await db.restoreBatch(type, records);
     for (const { record, error } of failures) {
       errors.push({ key: record.originalKey ?? record.key, error: error.message });
+    }
+    // 恢复可能覆盖原有文件的访问状态或站点访问规则，只清理写入成功的部分。
+    const failedKeys = new Set(failures.map(({ record }) => record.key));
+    const restored = records.map(record => record.key).filter(key => !failedKeys.has(key));
+    const url = new URL(request.url);
+    if (type === 'files' && restored.length) {
+      context.waitUntil(purgeCFCache(env, url.origin, restored));
+    } else if (type === 'settings' && restored.includes('manage@sysConfig@security')) {
+      context.waitUntil(purgeFileAccessCache(env, url.hostname));
     }
     return jsonResponse({
       success: true,

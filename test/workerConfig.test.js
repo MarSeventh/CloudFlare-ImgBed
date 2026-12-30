@@ -40,6 +40,8 @@ describe('Worker deployment config', function () {
         assert.equal(result.status, 0, result.stderr);
         const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
         assert.equal(config.assets.binding, 'ASSETS');
+        assert.equal(config.cache.enabled, true);
+        assert.equal(config.vars.WORKERS_CACHE_ENABLED, 'true');
         assert.ok(Array.isArray(config.assets.run_worker_first));
         assert.ok(config.assets.run_worker_first.includes('!/js/*'));
         assert.ok(config.assets.run_worker_first.includes('!/css/*'));
@@ -56,7 +58,16 @@ describe('Worker deployment config', function () {
         assert.deepEqual(JSON.parse(readFileSync(join(directory, 'worker-secrets.json'), 'utf8')), { SECRET: 'secret-value' });
     });
 
-    for (const [reason, config] of [['override of a managed binding', '{"assets":{}}'], ['inline triggers', '{"triggers":{}}'], ['malformed JSON', '{']]) {
+    it('can disable Workers Cache without losing other Wrangler settings', () => {
+        const result = generate(JSON.stringify({ cache: { enabled: false }, observability: { enabled: true } }));
+        assert.equal(result.status, 0, result.stderr);
+        const config = readWorkerConfig({ config: join(directory, 'wrangler.toml') }, { hideWarnings: true });
+        assert.equal(config.cache.enabled, false);
+        assert.equal(config.vars.WORKERS_CACHE_ENABLED, 'false');
+        assert.equal(config.observability.enabled, true);
+    });
+
+    for (const [reason, config] of [['invalid cache switch', '{"cache":{"enabled":"false"}}'], ['override of a managed binding', '{"assets":{}}'], ['inline triggers', '{"triggers":{}}'], ['malformed JSON', '{']]) {
         it(`refuses to deploy with ${reason}`, () => {
             const result = generate(config);
             assert.notEqual(result.status, 0);

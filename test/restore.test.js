@@ -10,9 +10,11 @@ import { sqliteDatabase } from './helpers/database.js';
 import { memoryDatabase } from './helpers/loadFunction.js';
 
 async function restore(env, type, data) {
-    const response = await onRequestPost(createContext('https://test/api/manage/batch/restore/chunk', {
+    const context = createContext('https://test/api/manage/batch/restore/chunk', {
         env, method: 'POST', body: JSON.stringify({ type, data }),
-    }));
+    });
+    const response = await onRequestPost(context);
+    await Promise.all(context.backgroundTasks);
     assert.equal(response.status, 200);
     return response.json();
 }
@@ -43,7 +45,7 @@ describe('Backup restore', () => {
                     };
                 },
             };
-            const env = { img_d1: metered };
+            const env = { img_d1: metered, purgeFileCache: async () => {} };
             const data = {};
             for (let i = 0; i < 100; i++) {
                 data['相册/' + i] = { metadata: {
@@ -128,7 +130,12 @@ describe('Backup restore', () => {
         };
         const ExpiresAt = Date.now() + 3600000;
         const item = { metadata: { TimeStamp: 1, ExpiresAt } };
-        const result = await restore({ img_url: kv }, 'files', { bad: item, good: item });
+        const purges = [];
+        const env = { img_url: kv, purgeFileCache: async ids => purges.push(ids) };
+        const result = await restore(env, 'files', { bad: item, good: item });
+        assert.deepEqual(purges, [['good']]);
+        await restore(env, 'settings', { 'sysConfig@security': { access: { whiteListMode: true } } });
+        assert.deepEqual(purges, [['good'], undefined]);
         assert.deepEqual(result, {
             success: true, restoredCount: 1, failedCount: 1, errors: [{ key: 'bad', error: 'rejected' }],
         });

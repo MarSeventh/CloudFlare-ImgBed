@@ -97,8 +97,7 @@ export async function onRequest(context) {
         waitUntil(batch.moves.flush());
 
         // 清除 CDN 缓存
-        const cdnUrl = `https://${url.hostname}/file/${fileId}`;
-        await purgeCFCache(env, cdnUrl);
+        await purgeCFCache(env, url.origin, fileId);
 
         // 清除 api/randomFileList 等 API 缓存
         const normalizedFolder = fileId.split('/').slice(0, -1).join('/');
