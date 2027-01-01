@@ -68,11 +68,23 @@ export async function onRequestPost(context) {
     for (const [key, item] of entries) {
       if (type === 'settings') {
         // 兼容含 manage@ 前缀的旧备份。错误信息仍使用备份中的键名。
-        records.push({
-          originalKey: key,
-          key: key.startsWith('manage@') ? key : 'manage@' + key,
-          value: typeof item === 'string' ? item : JSON.stringify(item),
-        });
+        const settingKey = key.startsWith('manage@') ? key : 'manage@' + key;
+        let value = typeof item === 'string' ? item : JSON.stringify(item);
+        if (settingKey === 'manage@sysConfig@security') {
+          // 保留账号 ID，但不能因恢复旧设置而让之前已撤销的会话重新生效。
+          try {
+            const settings = JSON.parse(value);
+            const accounts = settings?.auth?.user?.accounts;
+            if (Array.isArray(accounts) && accounts.length) {
+              for (const account of accounts) account.revision = crypto.randomUUID();
+              value = JSON.stringify(settings);
+            }
+          } catch {
+            errors.push({ key, error: 'Invalid security settings' });
+            continue;
+          }
+        }
+        records.push({ originalKey: key, key: settingKey, value });
         continue;
       }
 
