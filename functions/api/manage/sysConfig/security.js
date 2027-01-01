@@ -2,6 +2,7 @@ import { getDatabase } from '../../../utils/databaseAdapter.js';
 import { hashPassword, isHashed } from '../../../utils/auth/passwordHash.js';
 import { destroySessionsByAuthType } from '../../../utils/auth/sessionManager.js';
 import { normalizeSessionMaxAgeDays } from '../../../utils/auth/sessionConfig.js';
+import { prepareUploadAccounts } from '../../../utils/auth/uploadAccounts.js';
 import { purgeFileAccessCache } from '../../../utils/purgeCache.js';
 
 export async function onRequest(context) {
@@ -24,6 +25,10 @@ export async function onRequest(context) {
         // 对前端隐藏实际密码值，返回占位符
         // 前端只有在用户修改密码时才会发送新密码
         const maskedSettings = JSON.parse(JSON.stringify(settings));
+        maskedSettings.auth.user.accounts = settings.auth.user.accounts.map(({ username, enabled }) => ({
+            username,
+            enabled,
+        }));
         if (maskedSettings.auth.user?.authCode) {
             maskedSettings.auth.user._hasPassword = true;
             maskedSettings.auth.user.authCode = ''; // 不向前端暴露密码/哈希
@@ -76,19 +81,16 @@ export async function onRequest(context) {
         let adminPasswordChanged = false;
 
         if (newSettings.auth) {
-            if (newSettings.auth.user) {
-                if (newSettings.auth.user._clear) {
-                    // 显式清除密码
-                    newSettings.auth.user.authCode = '';
-                    userPasswordChanged = true;
-                } else if (newSettings.auth.user.authCode === '' || newSettings.auth.user.authCode === undefined) {
-                    // 密码为空，保留原密码
-                    newSettings.auth.user.authCode = settings.auth.user.authCode;
-                } else {
-                    userPasswordChanged = true;
+            const user = newSettings.auth.user ?? {};
+            if (user._clear) {
+                settings.auth.user.authCode = '';
+                userPasswordChanged = true;
+            } else if (user.authCode !== '' && user.authCode !== undefined) {
+                if (typeof user.authCode !== 'string' || !user.authCode.trim()) {
+                    return new Response('Invalid upload password', { status: 400 });
                 }
-                delete newSettings.auth.user._clear;
-                settings.auth.user = newSettings.auth.user;
+                settings.auth.user.authCode = user.authCode;
+                userPasswordChanged = true;
             }
             if (newSettings.auth.admin) {
                 if (newSettings.auth.admin._clear) {
@@ -108,6 +110,15 @@ export async function onRequest(context) {
                 }
                 settings.auth.admin.adminPassword = newSettings.auth.admin.adminPassword;
             }
+
+            const accounts = await prepareUploadAccounts(settings.auth.user, user, settings.auth.admin.adminPassword);
+            if (accounts.error) {
+                return new Response(JSON.stringify({ error: accounts.error }), {
+                    status: 400,
+                    headers: { 'content-type': 'application/json' },
+                });
+            }
+            Object.assign(settings.auth.user, accounts);
         }
 
         // 对密码进行哈希处理（如果是新的明文密码）
@@ -132,7 +143,7 @@ export async function onRequest(context) {
 
         // 密码变更后清除对应类型的所有会话
         if (userPasswordChanged) {
-            await destroySessionsByAuthType(env, 'user');
+            await destroySessionsByAuthType(env, 'user', { keepUploadAccounts: true });
         }
         if (adminPasswordChanged) {
             await destroySessionsByAuthType(env, 'admin');
@@ -159,9 +170,12 @@ export async function getSecurityConfig(db, env) {
 
     // 认证管理
     const kvAuth = settingsKV.auth || {}
+    const authCode = kvAuth.user?.authCode ?? env.AUTH_CODE ?? '';
     const auth = {
         user: {
-            authCode: kvAuth.user?.authCode ?? env.AUTH_CODE ?? '',
+            authCode: authCode.trim() ? authCode : '',
+            accountsEnabled: kvAuth.user?.accountsEnabled === true,
+            accounts: Array.isArray(kvAuth.user?.accounts) ? kvAuth.user.accounts : [],
         },
         admin: {
             adminUsername: kvAuth.admin?.adminUsername ?? env.BASIC_USER ?? '',

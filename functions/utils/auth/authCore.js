@@ -51,7 +51,7 @@ async function checkAdmin({ env, request, adminConfigured }) {
  * @returns {Promise<{authorized: boolean, authType: string|null}|null>}
  *          认证通过/失败返回结果，无法判定返回 null
  */
-async function checkUser({ env, request, url, authCodeConfigured, userAuthCode }) {
+async function checkUser({ env, request, url, user }) {
     // admin session（管理员身份也可访问用户资源）
     const adminSession = await validateSession(env, request, 'admin');
     if (adminSession.valid) {
@@ -59,19 +59,19 @@ async function checkUser({ env, request, url, authCodeConfigured, userAuthCode }
     }
 
     // user session
-    const userSession = await validateSession(env, request, 'user');
+    const userSession = await validateSession(env, request, 'user', user);
     if (userSession.valid) {
         return AUTHORIZED('user');
     }
 
     // authCode
-    if (!authCodeConfigured) {
-        return AUTHORIZED('user'); // 未配置用户认证，视为用户身份放行
+    if (!user.authCode?.trim()) {
+        return user.accountsEnabled ? UNAUTHORIZED : AUTHORIZED('user');
     }
 
     if (url) {
         const authCode = extractAuthCode(url, request);
-        if (authCode && await verifyPassword(authCode, userAuthCode)) {
+        if (authCode && await verifyPassword(authCode, user.authCode)) {
             return AUTHORIZED('user');
         }
     }
@@ -98,14 +98,13 @@ export async function authenticate({
     authScope = AUTH_SCOPE.EITHER,
 }) {
     // 读取安全配置
-    // 管理端必须能确认站点的认证设置，读取失败时不能按未设置密码处理。
-    const securityConfig = await fetchSecurityConfig(env, { throwOnError: authScope === AUTH_SCOPE.ADMIN });
+    // 管理和上传都必须能确认站点的认证设置，读取失败时不能按未设置密码处理。
+    const securityConfig = await fetchSecurityConfig(env, { throwOnError: true });
     const adminUsername = securityConfig.auth.admin.adminUsername;
     const adminPassword = securityConfig.auth.admin.adminPassword;
-    const userAuthCode = securityConfig.auth.user.authCode;
+    const user = securityConfig.auth.user;
 
     const adminConfigured = !!(adminUsername && adminUsername.trim()) || !!(adminPassword && adminPassword.trim());
-    const authCodeConfigured = !!(userAuthCode && userAuthCode.trim());
 
     // --- API Token 验证（公共层，所有 scope 通用） ---
     const db = getDatabase(env);
@@ -116,7 +115,7 @@ export async function authenticate({
 
     // --- 会话/凭据验证 ---
     const adminCtx = { env, request, adminConfigured };
-    const userCtx = { env, request, url, authCodeConfigured, userAuthCode };
+    const userCtx = { env, request, url, user };
 
     if (authScope === AUTH_SCOPE.ADMIN) {
         return (await checkAdmin(adminCtx)) || UNAUTHORIZED;

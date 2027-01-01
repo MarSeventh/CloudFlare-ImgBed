@@ -20,6 +20,19 @@ async function restore(env, type, data) {
 }
 
 describe('Backup restore', () => {
+    it('keeps account identities but rotates their session revisions when restoring settings', async () => {
+        const kv = memoryDatabase();
+        const env = { img_url: kv, purgeFileCache: async () => {} };
+        const saved = { auth: { user: { accounts: [{ id: 'member', revision: 'revoked' }] } } };
+        for (const [key, value] of [['sysConfig@security', saved], ['manage@sysConfig@security', JSON.stringify(saved)]]) {
+            const result = await restore(env, 'settings', { [key]: value });
+            assert.equal(result.restoredCount, 1);
+            const [account] = JSON.parse(await kv.get('manage@sysConfig@security')).auth.user.accounts;
+            assert.equal(account.id, 'member');
+            assert.ok(account.revision && account.revision !== 'revoked');
+        }
+    });
+
     it('restores a full page in one D1 statement and skips unchanged files on retry', async function () {
         this.timeout(30000);
         const mf = new Miniflare({ modules: true, script: 'export default {}', d1Databases: ['DB'] });

@@ -12,7 +12,7 @@ export async function onRequestGet(context) {
     let securityConfig, sessionResult;
     try {
         securityConfig = await fetchSecurityConfig(env, { throwOnError: true });
-        sessionResult = await validateAnySession(env, request);
+        sessionResult = await validateAnySession(env, request, securityConfig.auth.user);
     } catch (error) {
         console.error('Session check unavailable:', error);
         return new Response(JSON.stringify({ error: 'Session check unavailable' }), {
@@ -22,29 +22,19 @@ export async function onRequestGet(context) {
     }
     const adminUsername = securityConfig.auth.admin.adminUsername;
     const adminPassword = securityConfig.auth.admin.adminPassword;
-    const userAuthCode = securityConfig.auth.user.authCode;
+    const user = securityConfig.auth.user;
 
     const adminRequired = !!(adminUsername && adminUsername.trim()) || !!(adminPassword && adminPassword.trim());
-    const userRequired = !!(userAuthCode && userAuthCode.trim());
-
-    if (sessionResult.valid) {
-        return new Response(JSON.stringify({
-            valid: true,
-            authType: sessionResult.session.authType,
-            adminRequired,
-            userRequired,
-        }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' },
-        });
-    }
+    const authCodeEnabled = !!user.authCode?.trim();
+    const accountLoginEnabled = user.accountsEnabled === true;
 
     return new Response(JSON.stringify({
-        valid: false,
+        valid: sessionResult.valid,
+        ...(sessionResult.valid && { authType: sessionResult.session.authType }),
         adminRequired,
-        userRequired,
+        userRequired: authCodeEnabled || accountLoginEnabled,
+        ...(accountLoginEnabled && { accountLoginEnabled, authCodeEnabled }),
     }), {
-        status: 200, // 不再返回 401，让前端根据字段判断
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' },
     });
 }
