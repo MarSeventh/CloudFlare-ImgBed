@@ -45,6 +45,8 @@ function listOptions(params) {
     const count = parseInt(params.get('count'), 10) || 50;
     const fast = params.get('fast');
     const filesOnly = count > 0 && params.get('filesOnly') === 'true';
+    const includeSubdirFiles = params.get('recursive') === 'true';
+    const withDirectoryCounts = params.get('directoryCounts') === 'true';
     const fromTime = Number(params.get('fromTime'));
     const fromId = params.get('fromId');
     const values = name => (params.get(name) || '').split(',').map(value => value.trim()).filter(Boolean);
@@ -66,8 +68,8 @@ function listOptions(params) {
         channelName: values('channelName'),
         includeTags: values('includeTags'),
         excludeTags: values('excludeTags'),
-        includeSubdirFiles: params.get('recursive') === 'true',
-        withDirectoryCounts: params.get('directoryCounts') === 'true',
+        includeSubdirFiles, withDirectoryCounts,
+        includeDirectories: !includeSubdirFiles || withDirectoryCounts || params.get('includeDirectories') !== 'false',
         countOnly: count === -1 && params.get('sum') === 'true',
         fallbackToDatabase: true,
     };
@@ -139,11 +141,11 @@ export async function onRequest(context) {
 
         return Response.json({
             files: compatibleFiles,
-            directories: result.directories,
+            directories: options.includeDirectories ? result.directories : [],
             directoryCounts: result.directoryCounts,
             totalCount: result.totalCount,
-            directFileCount: result.directFileCount,
-            directFolderCount: result.directFolderCount,
+            directFileCount: options.includeDirectories ? result.directFileCount : undefined,
+            directFolderCount: options.includeDirectories ? result.directFolderCount : undefined,
             returnedCount: result.returnedCount,
             indexLastUpdated: result.indexLastUpdated,
             indexSyncing: result.indexSyncing,

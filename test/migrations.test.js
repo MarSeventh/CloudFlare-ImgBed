@@ -12,7 +12,7 @@ import { loadFunction } from './helpers/loadFunction.js';
 describe('Background database migrations', () => {
     it('registers structure and data work together and keeps historical task versions', () => {
         const plan = migrationPlan(sqlVersions);
-        assert.equal(plan.targetVersion, '2.8.3-2');
+        assert.equal(plan.targetVersion, '2.8.3-3');
         assert.deepEqual(plan.tasks.map(task => [task.id, task.version]), [
             ['fileQueries', '2.8.3'],
             ['fileStatus', '2.8.3-1'],
@@ -43,7 +43,7 @@ describe('Background database migrations', () => {
             assert.match(queries[0], /FROM database_schema/);
             queries.length = 0;
             const status = await databaseStatus(env);
-            assert.equal(status.version, '2.8.3-2');
+            assert.equal(status.version, '2.8.3-3');
             assert.equal(status.status, 'ready');
             assert.ok(queries.every(sql => sql.includes('FROM database_migrations')));
             await runDatabaseMigrations(env);
@@ -125,7 +125,7 @@ describe('Background database migrations', () => {
             const run = () => runDatabaseMigrations(env);
             let info = await run();
             assert.equal(info.status, 'retrying');
-            assert.equal(info.version, '2.8.3-2');
+            assert.equal(info.version, '2.8.3-3');
             assert.equal(info.error, 'quota');
             assert.ok(info.retryAt > now);
             assert.deepEqual(await run(), info);
@@ -135,7 +135,7 @@ describe('Background database migrations', () => {
                 info = await run();
             }
             assert.equal(info.status, 'failed');
-            assert.equal(info.version, '2.8.3-2');
+            assert.equal(info.version, '2.8.3-3');
             sqlite.exec('DROP TRIGGER quota');
             assert.deepEqual(await run(), info);
 
@@ -146,7 +146,7 @@ describe('Background database migrations', () => {
             assert.equal(response.status, 200);
             const { database } = await response.json();
             assert.equal(database.processed, 1);
-            assert.equal(database.version, '2.8.3-2');
+            assert.equal(database.version, '2.8.3-3');
             assert.equal((await run()).status, 'ready');
             assert.equal(await sqlite.prepare('SELECT directory FROM files').first('directory'), 'album/');
         } finally {

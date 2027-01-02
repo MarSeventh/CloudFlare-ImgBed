@@ -53,7 +53,12 @@ CREATE TABLE IF NOT EXISTS other_data (
 
 CREATE INDEX IF NOT EXISTS idx_files_timestamp_id ON files(timestamp DESC, id);
 CREATE INDEX IF NOT EXISTS idx_files_directory_timestamp_id ON files(directory, timestamp DESC, id);
-CREATE INDEX IF NOT EXISTS idx_files_channel ON files(channel);
+-- 渠道筛选和旧记录使用相同的字段表达式，单渠道可直接按上传顺序翻页。
+CREATE INDEX IF NOT EXISTS idx_files_channel_time ON files(
+    coalesce(channel, json_extract(metadata, '$.Channel')),
+    coalesce(channel_name, json_extract(metadata, '$.ChannelName')),
+    timestamp DESC, id
+);
 -- 文件有效期：只索引设置了 ExpiresAt 的文件
 CREATE INDEX IF NOT EXISTS idx_files_expires ON files(json_extract(metadata, '$.ExpiresAt'))
     WHERE json_extract(metadata, '$.ExpiresAt') IS NOT NULL;

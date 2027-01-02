@@ -57,6 +57,36 @@ describe('native file queries', () => {
         }
     });
 
+    it('counts expanded results across page boundaries, legacy rows and combined filters', async () => {
+        const channel = { Channel: 'TelegramNew', ChannelName: 'Telegram_env' };
+        const expanded = { includeSubdirFiles: true, includeDirectories: false, count: 1 };
+        const selected = { ...expanded, channelName: ['TelegramNew:Telegram_env'] };
+        sqlite.exec('DELETE FROM file_summary_state');
+        sqlite.db.prepare('INSERT INTO files(id, metadata) VALUES (?, ?)').run('sub/old', JSON.stringify({
+            ...channel, TimeStamp: 1, FileName: '100%.jpg'
+        }));
+        await db.put('sub/100%.png', '', { metadata: { ...channel, TimeStamp: 2, Directory: 'sub/' } });
+        await db.put('root', '', { metadata: { ...channel, TimeStamp: 3 } });
+        await db.put('other', '', { metadata: { ...channel, Channel: 'S3', TimeStamp: 4 } });
+        for (const ready of [false, true]) {
+            if (ready) sqlite.exec('INSERT INTO file_summary_state (ready) VALUES (1)');
+            const page = await db.queryFiles(selected);
+            assert.equal(page.totalCount, 3);
+            assert.deepEqual(page.files.map(file => file.id), ['root']);
+            assert.equal(page.directories, undefined);
+            assert.equal((await db.queryFiles({ ...selected, countOnly: true })).totalCount, 3);
+            assert.equal((await db.queryFiles({ ...selected, directory: 'sub/' })).totalCount, 2);
+            assert.equal((await db.queryFiles({ ...selected, search: '%' })).totalCount, 2);
+            assert.equal((await db.queryFiles({ ...selected, count: 3 })).returnedCount, 3);
+            assert.equal((await db.queryFiles({ ...expanded, channelName: 'Telegram_env' })).totalCount, 4);
+            const multi = await db.queryFiles({ ...expanded, channelName: ['TelegramNew:Telegram_env', 'S3:Telegram_env'] });
+            assert.equal(multi.totalCount, 4);
+            const more = await db.queryFiles({ ...selected, filesOnly: true, count: 2, from: { id: 'sub/100%.png', uploaded: 2 } });
+            assert.deepEqual(more.files.map(file => file.id), ['sub/100%.png', 'sub/old']);
+            assert.equal(more.totalCount, undefined);
+        }
+    });
+
     it('orders folders by the latest matching file before and after enabling access summaries', async () => {
         const files = [
             { id: 'a/new', metadata: { TimeStamp: 8, Directory: 'a/', Label: 'adult' } },

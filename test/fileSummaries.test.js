@@ -198,6 +198,28 @@ describe('SQL file summaries', () => {
         }
     });
 
+    it('replaces the channel index on 2.8.3-2 without rebuilding file usage', async () => {
+        const sqlite = new SqliteD1(':memory:');
+        try {
+            sqlite.exec(schema);
+            sqlite.exec(`
+                DROP INDEX idx_files_channel_time;
+                CREATE INDEX idx_files_channel ON files(channel);
+                INSERT INTO database_schema VALUES ('2.8.3'), ('2.8.3-1'), ('2.8.3-2');
+                INSERT INTO files(id, metadata) VALUES ('old', '{"TimeStamp":1,"Channel":"S3","ChannelName":"photos"}');
+            `);
+            await ensureRuntimeSchema(sqlite, schema, migration);
+            const indexes = sqlite.db.pragma('index_list(files)').map(index => index.name);
+            assert.ok(indexes.includes('idx_files_channel_time'));
+            assert.ok(!indexes.includes('idx_files_channel'));
+            assert.equal(await prepareDatabase(sqlite), 0);
+            const usage = await sqlite.prepare("SELECT count FROM file_usage WHERE kind='S3' AND name='photos'").first();
+            assert.equal(usage.count, 1);
+        } finally {
+            sqlite.db.close();
+        }
+    });
+
     it('keeps upload rankings correct during an interrupted IP backfill, moves and deletes', async () => {
         const sqlite = new SqliteD1(':memory:');
         const env = { img_d1: sqlite };
@@ -283,11 +305,11 @@ describe('SQL file summaries', () => {
             assert.equal(pending.processed, 1000);
             assert.equal(await sqlite.prepare('SELECT count(*) FROM files WHERE timestamp IS NULL').first('count(*)'), 2);
             await prepareDatabase(sqlite);
-            assert.deepEqual(await databaseStatus(env), { ...pending, version: '2.8.3-2' });
+            assert.deepEqual(await databaseStatus(env), { ...pending, version: '2.8.3-3' });
             await runDatabaseMigrations(env);
             assert.equal(await sqlite.prepare("SELECT directory FROM files WHERE id='real/photo'").first('directory'), 'real/');
             assert.equal(await sqlite.prepare("SELECT count(*) AS n FROM files WHERE directory='old/' AND value='kept'").first('n'), 1001);
-            assert.equal((await databaseStatus(env)).version, '2.8.3-2');
+            assert.equal((await databaseStatus(env)).version, '2.8.3-3');
             assert.equal(await sqlite.prepare(
                 "SELECT json_extract(state, '$.version') AS version FROM database_migrations WHERE id='uploadIPs'"
             ).first('version'), '2.8.3-1');
@@ -453,6 +475,28 @@ describe('SQL file summaries', () => {
             assert.deepEqual(chart.uploadTrend, overview.uploadTrend);
             assert.ok(reads < 30, `chart: ${reads}`);
             assert.ok(overviewReads < 100, `overview: ${overviewReads}, chart: ${reads}`);
+
+            // A rare substring needs one scan. A channel page should read only the page and its usage row.
+            await binding.prepare("UPDATE files SET file_name = '100%.jpg' WHERE id = '1.jpg'").run();
+            const expanded = { includeSubdirFiles: true, includeDirectories: false, count: 60 };
+            reads = 0;
+            const rare = await db.queryFiles({ ...expanded, search: '%' });
+            assert.deepEqual(rare.files.map(file => file.id), ['1.jpg']);
+            assert.equal(rare.totalCount, 1);
+            assert.ok(reads < 6100, `literal search: ${reads}`);
+
+            await binding.prepare("UPDATE files SET channel_name = 'photos' WHERE channel = 'S3'").run();
+            const channel = { ...expanded, channelName: ['S3:photos'] };
+            reads = 0;
+            const selected = await db.queryFiles(channel);
+            assert.equal(selected.totalCount, 3002);
+            assert.equal(selected.returnedCount, 60);
+            assert.equal(selected.files.length, 60);
+            assert.ok(reads < 100, `channel: ${reads}`);
+            reads = 0;
+            const combined = await db.queryFiles({ ...channel, search: '%' });
+            assert.equal(combined.totalCount, 0);
+            assert.ok(reads < 3100, `channel with search: ${reads}`);
         } finally {
             await mf.dispose();
         }

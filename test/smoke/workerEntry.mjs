@@ -104,7 +104,7 @@ assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='legacy.
 const overview = await (await call('/api/manage/list?action=info')).json();
 assert.equal(overview.totalFiles, 2);
 assert.equal(overview.database.status, 'pending');
-assert.equal(overview.database.version, '2.8.3-2');
+assert.equal(overview.database.version, '2.8.3-3');
 assert.equal(await sqlite.prepare("SELECT timestamp FROM files WHERE id='legacy.png'").first('timestamp'), 1);
 const checkpoint = JSON.parse(await sqlite.prepare("SELECT state FROM database_migrations WHERE id='fileQueries'").first('state'));
 assert.equal(checkpoint.status, 'ready');

@@ -19,6 +19,10 @@ export const sqlVersions = [
         filename: 'v2.8.3-2_directory_access.sql',
         refreshTriggers: ['apply_file_delta', 'initialize_file_summaries'],
     },
+    {
+        version: '2.8.3-3',
+        filename: 'v2.8.3-3_channel_time.sql',
+    },
 ];
 
 export const kvVersions = [];

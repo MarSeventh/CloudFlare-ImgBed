@@ -4,6 +4,7 @@ import { installedVersions, sqlVersions } from './versions.js';
 const scripts = {
     'v2.8.3_file_structure.sql': () => import('./migrations/v2.8.3_file_structure.sql'),
     'v2.8.3-2_directory_access.sql': () => import('./migrations/v2.8.3-2_directory_access.sql'),
+    'v2.8.3-3_channel_time.sql': () => import('./migrations/v2.8.3-3_channel_time.sql'),
 };
 const latestVersion = sqlVersions.at(-1).version;
 

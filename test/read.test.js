@@ -93,6 +93,12 @@ describe('read and list files', () => {
         assert.equal(more.returnedCount, 1);
         const recursive = await list('dir=album&count=-1&recursive=true');
         assert.deepEqual(recursive.files.map(file => file.name), ['album/a.png', 'album/b.png', 'album/sub/c.png']);
+        assert.deepEqual(recursive.directories, ['album/sub']);
+        const expanded = await list('dir=album&recursive=true&includeDirectories=false&count=2');
+        assert.deepEqual(expanded.files, recursive.files.slice(0, 2));
+        assert.deepEqual(expanded.directories, []);
+        assert.equal(expanded.totalCount, 3);
+        assert.equal(expanded.directFileCount, undefined);
         assert.equal((await list('dir=album&count=-1&sum=true')).sum, 3);
         assert.deepEqual((await list('dir=album&search=B.PNG')).files.map(file => file.name), ['album/b.png']);
         const special = await list(new URLSearchParams({ dir: 'A&B+#%/', search: '100%' }));

@@ -29,21 +29,6 @@ export function filters(options) {
     const channels = values(options.channel);
     if (channels.length) clauses.push(oneOf(`lower(${FILE_CHANNEL})`, channels.map(ch => ch.toLowerCase())));
 
-    const names = values(options.channelName);
-    if (names.length) {
-        const simple = names.filter(name => !name.includes(':'));
-        const qualified = names.filter(name => name.includes(':')).map(name => name.split(':', 2).join(':'));
-        const matches = [];
-        if (!simple.length) {
-            // 渠道类型可以直接使用 files.channel 索引，保留未拆分字段的旧记录。
-            const kinds = [...new Set(qualified.map(value => value.split(':', 1)[0]))];
-            clauses.push(`(${oneOf('channel', kinds)} OR channel IS NULL)`);
-        }
-        if (simple.length) matches.push(oneOf(FILE_CHANNEL_NAME, simple));
-        if (qualified.length) matches.push(oneOf(`${FILE_CHANNEL} || ':' || ${FILE_CHANNEL_NAME}`, qualified));
-        clauses.push(`(${matches.join(' OR ')})`);
-    }
-
     const lists = values(options.listType);
     if (lists.length) clauses.push(oneOf(`coalesce(nullif(${FILE_LIST_TYPE}, ''), 'None')`, lists));
 
@@ -95,7 +80,29 @@ export function filters(options) {
         if (!normal) scope = DIRECTORY_SCOPES.blocked;
         if (scope.predicate) clauses.push(scope.predicate);
     }
-    return { clauses, params, scope: canSummarize ? scope : null };
+    const names = values(options.channelName);
+    if (!names.length) return { clauses, params, scope: canSummarize ? scope : null };
+
+    if (names.length === 1 && names[0].includes(':')) {
+        const [kind, name] = names[0].split(':', 2);
+        // 分别匹配联合索引的前两列，后两列直接提供分页顺序。
+        const usageKey = clauses.length === 1 && kind && name ? { kind, name } : null;
+        clauses.push(`${FILE_CHANNEL} = ?`, `${FILE_CHANNEL_NAME} = ?`);
+        params.push(kind, name);
+        return { clauses, params, scope: null, usageKey };
+    }
+
+    const simple = names.filter(name => !name.includes(':'));
+    const qualified = names.filter(name => name.includes(':')).map(name => name.split(':', 2).join(':'));
+    const matches = [];
+    if (!simple.length) {
+        const kinds = [...new Set(qualified.map(value => value.split(':', 1)[0]))];
+        clauses.push(oneOf(FILE_CHANNEL, kinds));
+    }
+    if (simple.length) matches.push(oneOf(FILE_CHANNEL_NAME, simple));
+    if (qualified.length) matches.push(oneOf(`${FILE_CHANNEL} || ':' || ${FILE_CHANNEL_NAME}`, qualified));
+    clauses.push(`(${matches.join(' OR ')})`);
+    return { clauses, params, scope: null };
 }
 
 export function subtree(query, directory, prefix) {
@@ -125,6 +132,13 @@ export async function summarize(db, query, prefix, withDirectoryCounts, countOnl
         }
     }
     if (countOnly) {
+        // file_usage 只统计全库的渠道用量。限定目录或叠加其他筛选时要按实际条件计数。
+        if (!prefix && query.usageKey && await hasFileSummaries(db)) {
+            const { kind, name } = query.usageKey;
+            const row = await db.prepare('SELECT count FROM file_usage WHERE kind = ? AND name = ?')
+                .bind(kind, name).first();
+            return { totalCount: row?.count ?? 0 };
+        }
         return db.prepare(`SELECT count(*) AS totalCount FROM files WHERE ${query.clauses.join(' AND ')}`)
             .bind(...query.params).first();
     }
@@ -355,11 +369,25 @@ export async function readNativeFiles(db, options = {}) {
     const base = filters(options);
     const tree = subtree(base, directory, prefix);
     const indexLastUpdated = Date.now();
-    if (options.filesOnly) {
-        // 续页跳过目录统计，直接读取旧记录的部分索引，省去一次探测。
+    const flatPage = includeSubdirFiles && options.includeDirectories === false && !options.withDirectoryCounts
+        && !options.countOnly && start === 0 && count > 0;
+    if (options.filesOnly || flatPage) {
+        // 展开结果和续页都不需要目录统计。旧记录通过部分索引参与排序。
         const query = pageQuery(base, tree, prefix, includeSubdirFiles, true);
-        const files = await fetchFiles(db, query, 'timestamp', Math.max(0, start), count, options.projection, options.from);
-        return { success: true, files, returnedCount: files.length, indexLastUpdated, isIndexedResponse: true };
+        const limit = options.filesOnly ? count : count + 1;
+        const files = await fetchFiles(db, query, 'timestamp', Math.max(0, start), limit, options.projection, options.from);
+        const page = { success: true, files, indexLastUpdated, isIndexedResponse: true };
+        if (!options.filesOnly) {
+            // 多取一条判断是否还有下一页。首屏已包含全部结果时无需再次扫描。
+            if (files.length > count) {
+                files.pop();
+                const summary = await summarize(db, tree, prefix, false, true);
+                page.totalCount = summary.totalCount;
+            } else {
+                page.totalCount = files.length;
+            }
+        }
+        return { ...page, returnedCount: files.length };
     }
     const summary = await summarize(db, tree, prefix, options.withDirectoryCounts, options.countOnly);
     if (options.countOnly) return { success: true, totalCount: summary.totalCount, indexLastUpdated };
