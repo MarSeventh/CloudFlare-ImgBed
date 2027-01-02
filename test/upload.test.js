@@ -168,6 +168,24 @@ describe('upload', () => {
         await Promise.all(waits);
     });
 
+    it('accepts filenames with a literal percent sign and still decodes encoded ones', async () => {
+        const route = await loadFunction('functions/upload/index.js', mocks);
+        for (const [name, id] of [
+            ['100%.png', '100_.png'],
+            ['%zz.png', '_zz.png'],
+            ['%E7%8C%AB 100%.png', '_E7_8C_AB_100_.png'],
+            ['%E7%8C%AB.png', '猫.png'],
+        ]) {
+            const form = new FormData();
+            form.set('file', new File([png()], name, { type: 'image/png' }));
+            const response = await route.onRequest(context('https://test/upload?uploadChannel=cfr2&uploadNameType=origin', form));
+            assert.equal(response.status, 200, name);
+            assert.equal(decodeURI((await response.json())[0].src), `/file/${id}`);
+            assert.equal((await db.getWithMetadata(id)).metadata.FileName, name);
+        }
+        await Promise.all(waits);
+    });
+
     it('returns the upload result before the real background tail finishes AI tagging', async () => {
         let release, started = false, finished = false;
         const gate = new Promise(resolve => { release = resolve; });

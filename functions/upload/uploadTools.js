@@ -153,7 +153,11 @@ async function queryIpLocation(ip, customApi) {
 
 // 处理文件名中的特殊字符
 export function sanitizeFileName(fileName) {
-    fileName = decodeURIComponent(fileName);
+    try {
+        fileName = decodeURIComponent(fileName);
+    } catch (e) {
+        // 解码失败（如 100%.png 中的裸 %）则使用原始值
+    }
     fileName = fileName.split('/').pop();
 
     const unsafeCharsRe = /[\\\/:\*\?"'<>\| \(\)\[\]\{\}#%\^`~;@&=\+\$,]/g;
