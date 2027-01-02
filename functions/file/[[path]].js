@@ -9,7 +9,7 @@ import { DiscordAPI } from "../utils/storage/discordAPI";
 import { HuggingFaceAPI } from "../utils/storage/huggingfaceAPI";
 import { buildWebDAVUrl, WebDAVAPI } from "../utils/storage/webdavAPI";
 import {
-    setCommonHeaders, setRangeHeaders, handleHeadRequest, getFileContent, isTgChannel,
+    setCommonHeaders, setRangeHeaders, parseRangeHeader, handleHeadRequest, getFileContent, isTgChannel,
     returnWithCheck, return404, returnBlockImg, isDomainAllowed, isFilePublic, FILE_CACHE_CONTROL
 } from './fileTools';
 import { getDatabase } from '../utils/databaseAdapter.js';
@@ -396,16 +396,14 @@ async function handleTelegramChunkedFile(context, imgRecord, encodedFileName, fi
     let isRangeRequest = false;
 
     if (range) {
-        const matches = range.match(/bytes=(\d+)-(\d*)/);
-        if (matches) {
-            rangeStart = parseInt(matches[1]);
-            rangeEnd = matches[2] ? parseInt(matches[2]) : totalSize - 1;
+        const parsedRange = parseRangeHeader(range, totalSize);
+        if (parsedRange === false) {
+            return new Response('Range Not Satisfiable', { status: 416 });
+        }
+        if (parsedRange) {
+            rangeStart = parsedRange.start;
+            rangeEnd = parsedRange.end;
             isRangeRequest = true;
-
-            // 验证范围有效性
-            if (rangeStart >= totalSize || rangeEnd >= totalSize || rangeStart > rangeEnd) {
-                return new Response('Range Not Satisfiable', { status: 416 });
-            }
         }
     }
 
@@ -587,16 +585,14 @@ async function handleDiscordChunkedFile(context, imgRecord, encodedFileName, fil
     let isRangeRequest = false;
 
     if (range) {
-        const matches = range.match(/bytes=(\d+)-(\d*)/);
-        if (matches) {
-            rangeStart = parseInt(matches[1]);
-            rangeEnd = matches[2] ? parseInt(matches[2]) : totalSize - 1;
+        const parsedRange = parseRangeHeader(range, totalSize);
+        if (parsedRange === false) {
+            return new Response('Range Not Satisfiable', { status: 416 });
+        }
+        if (parsedRange) {
+            rangeStart = parsedRange.start;
+            rangeEnd = parsedRange.end;
             isRangeRequest = true;
-
-            // 验证范围有效性
-            if (rangeStart >= totalSize || rangeEnd >= totalSize || rangeStart > rangeEnd) {
-                return new Response('Range Not Satisfiable', { status: 416 });
-            }
         }
     }
 

@@ -75,6 +75,36 @@ export function setRangeHeaders(headers, rangeStart, rangeEnd, totalSize) {
     headers.set('Content-Range', `bytes ${rangeStart}-${rangeEnd}/${totalSize}`);
 }
 
+// 解析Range请求头：不支持的范围返回 null，不可满足返回 false，其他情况返回闭区间起止位置
+export function parseRangeHeader(range, totalSize) {
+    if (!range) {
+        return null;
+    }
+
+    const matches = range.match(/bytes=(\d+)-(\d*)/);
+    if (matches) {
+        const start = parseInt(matches[1], 10);
+        if (start >= totalSize) {
+            return false;
+        }
+        // RFC 7233: 超出文件末尾的 last-byte-pos 截断到最后一个字节
+        const end = matches[2] ? Math.min(parseInt(matches[2], 10), totalSize - 1) : totalSize - 1;
+        return start > end ? false : { start, end };
+    }
+
+    // 后缀范围 bytes=-N 表示最后 N 个字节
+    const suffix = range.match(/bytes=-(\d+)/);
+    if (suffix) {
+        const length = parseInt(suffix[1], 10);
+        if (length === 0 || totalSize === 0) {
+            return false;
+        }
+        return { start: Math.max(0, totalSize - length), end: totalSize - 1 };
+    }
+
+    return null;
+}
+
 // 处理HEAD请求的公共函数
 export function handleHeadRequest(headers, etag = null) {
     const responseHeaders = new Headers();

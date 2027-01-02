@@ -562,4 +562,50 @@ describe('read and list files', () => {
             }
         }
     });
+
+    for (const channel of ['TelegramNew', 'Discord']) {
+        it(`clamps oversized and supports suffix byte ranges for ${channel} chunked files`, async () => {
+            const content = new TextEncoder().encode('0123456789');
+            const chunks = [
+                { index: 0, fileId: 'first', messageId: 'first', size: 5 },
+                { index: 1, fileId: 'last', messageId: 'last', size: 5 },
+            ];
+            const fetchChunk = id => new Response(id === 'first' ? content.slice(0, 5) : content.slice(5));
+            const creds = { botToken: 'bot', channelId: 'channel', proxyUrl: '' };
+            const route = await loadFunction('functions/file/[[path]].js', {
+                ...mocks, ...fileTools, ...imageTransform,
+                fetchSecurityConfig: async () => ({ access: { whiteListMode: false } }),
+                resolveTelegramCredentials: async () => creds,
+                resolveDiscordCredentials: async () => creds,
+                TelegramAPI: class {
+                    getFileContent(id) { return fetchChunk(id); }
+                },
+                DiscordAPI: class {
+                    getFileContent(channelId, id) {
+                        assert.equal(channelId, 'channel');
+                        return fetchChunk(id);
+                    }
+                },
+            });
+            await db.put('chunks.bin', JSON.stringify(chunks), {
+                metadata: { Channel: channel, IsChunked: true, TotalChunks: 2, FileName: 'chunks.bin', FileType: 'application/octet-stream' },
+            });
+            for (const [range, status, body, contentRange] of [
+                ['bytes=0-99999999', 206, '0123456789', 'bytes 0-9/10'],
+                ['bytes=5-999', 206, '56789', 'bytes 5-9/10'],
+                ['bytes=5-', 206, '56789', 'bytes 5-9/10'],
+                ['bytes=-3', 206, '789', 'bytes 7-9/10'],
+                ['bytes=-500', 206, '0123456789', 'bytes 0-9/10'],
+                ['bytes=10-', 416, 'Range Not Satisfiable', null],
+                ['bytes=-0', 416, 'Range Not Satisfiable', null],
+            ]) {
+                const response = await route.onRequest(createContext('https://test/file/chunks.bin', {
+                    headers: { Range: range }, params: { path: 'chunks.bin' },
+                }));
+                assert.equal(response.status, status, range);
+                assert.equal(await response.text(), body, range);
+                assert.equal(response.headers.get('Content-Range'), contentRange, range);
+            }
+        });
+    }
 });
